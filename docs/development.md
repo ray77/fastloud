@@ -7,8 +7,8 @@ Messwerte: [`measurements.md`](measurements.md). CLI-Referenzanalyse: [`ffmpeg-c
 
 | Stufe (Readme §10) | Status |
 |---|---|
-| 1. Grundprogramm mit originalem Loudnorm | **fertig** – Referenz-Backend über libavfilter, bitidentisch zum CLI verifiziert |
-| 2. Referenztests und Benchmark-Tools | begonnen – `scripts/ffref.py`, `pcmdiff`; Benchmark-Harness fehlt |
+| 1. Grundprogramm mit originalem Loudnorm | **fertig** – Referenz-Backend über libavfilter; bitidentisch zum CLI verifiziert (ganzer Film, 3 Ausschnitte, 39 synthetische Fälle) |
+| 2. Referenztests und Benchmark-Tools | begonnen – `scripts/ffref.py`, `scripts/synth.py`, `pcmdiff`; Benchmark-Harness fehlt |
 | 3.–10. | offen |
 
 ## Voraussetzungen

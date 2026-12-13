@@ -46,8 +46,25 @@ Laufzeiten aus denselben Läufen (2 min Audio, gleiche Maschine):
 Erwartungsgemäß ist Stufe 1 so schnell wie FFmpeg (gleicher Filtercode). Auffällig und für Stufe 3
 vorgemerkt: der **lineare Pass ist bei FastLoud langsamer** (2,2 s vs. 1,3 s, inkl. `--hash-pcm`).
 
-## M3 – Ganzer Film
-Wird nach Abschluss des Laufs ergänzt.
+## M3 – Ganzer Film: testmovie1 (2026-12-13)
+`testmovie1.mkv`, 2:08:44 (7724,7 s), HEVC + 1× AC3 5.1 384 kbit/s, 36 Kapitel;
+`scripts/ffref.py --lufs -16 --lra 11 --tp -1.5 --passes 2`.
+
+Ergebnis: Pass-1- und Pass-2-Statistik, **PCM-SHA-256 des ganzen Films**, Paketdaten aller Streams,
+Audio-Zeitstempel, Dispositionen/Tags und alle 36 Kapitel **identisch**. Einzige Abweichung im ersten
+Lauf: globales `creation_time`-Tag (das CLI entfernt `creation_time`, `company_name`, `product_name`,
+`product_version`); korrigiert und an einem Ausschnitt mit diesen Tags verifiziert.
+
+| Lauf | Zeit | Faktor Echtzeit |
+|---|---|---|
+| FastLoud Pass 1 (Analyse) | 703,4 s | 11,0× |
+| FastLoud Pass 2 (Normalisierung + Mux) | 891,5 s | 8,7× |
+| FastLoud gesamt | 1594,9 s (26,6 min) | 4,8× |
+| ffmpeg Pass 1 | 687,2 s | 11,2× |
+| ffmpeg Pass 2 (+ zweite loudnorm-Instanz für den PCM-Hash, parallel) | 961,6 s | 8,0× |
+
+Einschränkung: während FastLoud Pass 1 lief rund 10 min parallel die synthetische Suite. Die Zahlen
+bestätigen nur die Größenordnung (Stufe 1 ≈ FFmpeg); belastbare Benchmarks folgen mit dem Harness.
 
 ## M4 – Erstes Profil des dynamischen Modus (2026-12-13)
 `/usr/bin/sample` (6 s, 1 ms Intervall) auf `fastloud pcm` (testmovie1-120s, I=-16/LRA=11/TP=-1.5),

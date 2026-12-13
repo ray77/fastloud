@@ -166,6 +166,12 @@ impl OutputFile {
                 ),
                 || "av_dict_copy".into(),
             )?;
+            // Same tags the ffmpeg CLI drops after copying (copy_meta in
+            // fftools/ffmpeg_mux_init.c): they describe the source file.
+            for key in ["creation_time", "company_name", "product_name", "product_version"] {
+                let k = cstring(key)?;
+                ff::av_dict_set(&mut (*self.ctx).metadata, k.as_ptr(), ptr::null(), 0);
+            }
             for i in 0..(*ic).nb_chapters as usize {
                 let ich = *(*ic).chapters.add(i);
                 let ch = ff::av_mallocz(std::mem::size_of::<ff::AVChapter>()) as *mut ff::AVChapter;
