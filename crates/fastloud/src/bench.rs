@@ -413,6 +413,12 @@ pub fn benchmark(
     progress: Option<&BenchProgressFn>,
 ) -> Result<BenchReport> {
     opts.params.validate()?;
+    // The dynamic stages (loudnorm, chain, e2e) run without measurements;
+    // given measurements only feed `linear`.
+    let dyn_params = LoudnormParams {
+        measured: None,
+        ..opts.params.clone()
+    };
     if opts.repeat == 0 {
         return invalid("repeat must be at least 1");
     }
@@ -516,7 +522,16 @@ pub fn benchmark(
                 }
                 Stage::Up | Stage::Down | Stage::Chain | Stage::Loudnorm | Stage::Linear => {
                     let mut lin_params = None;
-                    if stage == Stage::Linear {
+                    if stage == Stage::Linear && opts.params.measured.is_some() {
+                        if !opts.params.expects_linear() {
+                            skipped.push(Skipped {
+                                stage,
+                                reason: "loudnorm would not use linear mode with the given measurements and targets".into(),
+                            });
+                            continue;
+                        }
+                        lin_params = Some(opts.params.clone());
+                    } else if stage == Stage::Linear {
                         let Some(st) = &stats else {
                             skipped.push(Skipped {
                                 stage,
@@ -597,14 +612,14 @@ pub fn benchmark(
                                 Stage::Loudnorm => LoudnormGraph::new(
                                     f0,
                                     ftb,
-                                    &opts.params,
+                                    &dyn_params,
                                     &sink(ff::AV_SAMPLE_FMT_DBL, 192_000),
                                     None,
                                 )?,
                                 Stage::Chain => LoudnormGraph::new(
                                     f0,
                                     ftb,
-                                    &opts.params,
+                                    &dyn_params,
                                     &sink(in_fmt.0, in_fmt.1),
                                     stats_path.as_deref(),
                                 )?,
@@ -644,7 +659,7 @@ pub fn benchmark(
                 pipeline::normalize(
                     input_path,
                     &out,
-                    &opts.params,
+                    &dyn_params,
                     opts.passes,
                     &EncodeOptions::default(),
                     &CommonOptions {

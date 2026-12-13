@@ -82,3 +82,23 @@ Fälle, in denen schon das CLI scheitert und FastLoud identisch scheitert (gewol
 Ein Ergebnis gilt nur als korrekt, wenn `scripts/ffref.py` gegen das CLI „identical“ meldet
 (Statistik-Strings, PCM-SHA-256, Paketdaten aller Streams, Audio-Zeitstempel, Tags, Kapitel).
 Für bitgenaue Lokalisierung von Abweichungen: `fastloud pcm` + `pcmdiff`.
+
+## D9 – Bitgenau heißt: wie der Referenz-Build gerechnet hat (2026-12-13)
+Die Bits hängen nicht nur vom C-Quelltext ab: clang fasst `a*b+c` innerhalb eines Ausdrucks zu FMA
+zusammen, die Fenstersummen, K-Filter, Gauß-Glättung und Limiter-Hüllkurven sind im Homebrew-Binary
+fusioniert, die Histogrammsummen nicht (docs/loudnorm-algorithm.md §5). Homebrew baut FFmpeg über
+seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheidung:
+* Referenz = FFmpeg n9.0.2 auf arm64/macOS wie von Homebrew gebaut (System-libm).
+* `scripts/build-ffmpeg.sh` baut denselben Stand mit `-Os` und Symbolen nach `work/ffmpeg/n9.0.2`;
+  geprüft bitidentisch zu Homebrew (loudnorm-PCM, reiner Decode, aresample 192 kHz; FastLoud gegen
+  diese Bibliotheken: ffref identisch). Er dient für Profiling und als Teilstufen-Orakel.
+* Andere Plattformen/Compiler bekommen einen eigenen Referenzsatz, bevor dort „bitidentisch“
+  behauptet wird.
+
+## D10 – Weg zur eigenen Engine (2026-12-13)
+* Portieren statt einbinden: `ebur128.c`, `af_loudnorm.c` und die zwei benutzten swresample-Kernel
+  werden aus dem fixierten FFmpeg (LGPL-2.1+) nach Rust portiert, mit Herkunftsangabe.
+  sdroege/ebur128 (MIT) nur als Vergleich, nicht als Basis (Flush-to-Zero, gebackene Tabellen).
+* Reihenfolge: Teilstufen-Orakel → treuer skalarer Port → Verifikation → erst dann optimieren
+  (docs/optimization-plan.md). Kein Optimierungsschritt ohne erneuten Bitvergleich.
+* Unabhängig davon und sofort: Encoder/Decoder je Stream in eigene Threads (bitneutral, M5).

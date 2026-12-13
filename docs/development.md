@@ -8,8 +8,9 @@ Messwerte: [`measurements.md`](measurements.md). CLI-Referenzanalyse: [`ffmpeg-c
 | Stufe (Readme §10) | Status |
 |---|---|
 | 1. Grundprogramm mit originalem Loudnorm | **fertig** – Referenz-Backend über libavfilter; bitidentisch zum CLI verifiziert (ganzer Film, 3 Ausschnitte, 39 synthetische Fälle) |
-| 2. Referenztests und Benchmark-Tools | begonnen – `scripts/ffref.py`, `scripts/synth.py`, `pcmdiff`; Benchmark-Harness fehlt |
-| 3.–10. | offen |
+| 2. Referenztests und Benchmark-Tools | **fertig** – `scripts/ffref.py`, `scripts/synth.py`, `pcmdiff`, `fastloud benchmark`, `scripts/bench.py`, `scripts/profile.py`, `scripts/build-ffmpeg.sh` |
+| 3. Flaschenhalsanalyse | **fertig** – Profil mit Symbolen (M5), Rechenmodell `docs/loudnorm-algorithm.md`, Recherche `docs/prior-art.md`, Plan `docs/optimization-plan.md` |
+| 4.–10. | offen – nächster Schritt: Teilstufen-Orakel + treuer Port (D10) |
 
 ## Voraussetzungen
 

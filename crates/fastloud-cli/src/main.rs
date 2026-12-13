@@ -204,6 +204,9 @@ struct BenchArgs {
     input: PathBuf,
     #[command(flatten)]
     ln: LoudnormArgs,
+    /// Pass-1 measurements for `linear` (otherwise taken from stage `chain`).
+    #[command(flatten)]
+    measured: MeasuredArgs,
     /// Audio streams for `e2e`; the in-memory stages use the first selected one.
     #[arg(long, default_value = "all")]
     audio: String,
@@ -628,7 +631,11 @@ fn cmd_benchmark(a: BenchArgs, quiet: bool) -> Result<()> {
         warmup: a.warmup,
         repeat: a.repeat,
         stages,
-        params: a.ln.params(),
+        params: {
+            let mut p = a.ln.params();
+            a.measured.apply(&mut p);
+            p
+        },
         passes: a.passes,
         e2e_output,
     };

@@ -1,0 +1,95 @@
+# Optimierungsplan (Stand 2026-12-13, nach Stufe 2/3)
+
+Grundlage: Messungen M5 (docs/measurements.md), Rechenmodell docs/loudnorm-algorithm.md,
+Recherche docs/prior-art.md. Alle Prozentangaben sind gemessene Profilanteile; Beschleunigungen
+unten sind **Erwartungen**, keine Messergebnisse – sie werden erst nach der Umsetzung gemessen.
+
+## 1. Ausgangslage (gemessen)
+
+* Kette pro Audiostream (dynamisch): ≈ 10× Echtzeit auf einem M1-Kern, FastLoud = ffmpeg-CLI (±3 %).
+* Ende zu Ende 2 Pässe: FastLoud = ffmpeg-CLI (±2 %); 2:08-h-Film 26,6 min (M3).
+* Zeitverteilung dynamischer Pass 2 (M5):
+
+| Block | Anteil | seriell gebunden? |
+|---|---|---|
+| 3-s-Fenstersummen (Ein- und Ausgang) | 44 % | je Fenster eine FMA-Kette; Fenster untereinander unabhängig |
+| 400-ms-Blöcke + 3-s-LRA-Fenster | ~16 % | dto. |
+| K-Filter (IIR 4. Ordnung, Ein- und Ausgang) | 14 % | rekursiv je Kanal; Kanäle unabhängig |
+| 192 → 48 kHz (swresample, double) | 14 % | nein (jede Ausgabe unabhängig) |
+| 48 → 192 kHz (swresample, float, NEON) | 4 % | nein |
+| Limiter | 3 % | ja, Zustandsautomat |
+| Rest (Konvertierung, Gain, Decode, Encode) | ~5 % | Encode läuft heute im selben Thread |
+
+* Linearer Modus: die Audioausgabe ist `Eingang × Konstante`; die gesamte loudnorm-Arbeit
+  (K-Filter + Blöcke) ist Statistik. Engpass im Ende-zu-Ende-Lauf ist dort der nicht überlappte Encoder.
+
+## 2. Was „bitidentisch“ konkret verlangt (D9)
+
+Referenz ist FFmpeg 9.0.2 **wie gebaut** (arm64, clang, `-Os`, FMA-Kontraktion innerhalb von
+Ausdrücken). Die eigene Engine muss reproduzieren:
+* jede Summationsreihenfolge (Fenstersummen nach Ringpuffer-Slot, nicht nach Zeit),
+* jedes fusionierte und jedes nicht fusionierte Multiply-Add genau an derselben Stelle
+  (`f64::mul_add` in Rust explizit, sonst getrennt; Rust kontrahiert nie selbst),
+* dieselben libm-Funktionen (`pow`, `log10`, `exp`, `tan`, `sin` aus der System-libm),
+* die Aufrufgrößen von `add_frames` (Denormal-Flush am Aufrufende), Ringpuffer-Reset, Spezialfälle
+  (kurze Eingänge, FINAL-Replay in `r128_in`), die Limiter-Eigenheiten (docs/loudnorm-algorithm.md §1.4),
+* die swresample-Kernel: 48 → 192 kHz in float mit NEON-Lane-Reihenfolge, 192 → 48 kHz in double mit
+  zwei 66-Glied-Ketten; Koeffizienten als aus dem Referenz-Build gedumpte Konstanten.
+
+Auf x86/Linux ist die Referenz selbst anders (andere Kontraktion, AVX-Kernel, glibc-libm) und braucht
+einen eigenen Referenzsatz (später).
+
+## 3. Stufe 4 – eigene bitidentische Engine (`--backend native`)
+
+Vorgehen: **erst treu portieren, dann optimieren.** Jede Teilstufe wird vor der nächsten bitgenau
+verifiziert.
+
+1. **Orakel für Teilstufen:** Testcrate, das die Objektdateien des eigenen FFmpeg-Builds
+   (`work/ffmpeg/build-n9.0.2/libavfilter/ebur128.o` usw., `-Os` wie Homebrew) linkt und
+   `ff_ebur128_*` direkt aufruft (die Funktionen sind in den dylibs nicht exportiert).
+   Differenztests auf zufälligen, stillen, denormalen, 5.1/7.1/Mono-Signalen mit variierter
+   Aufrufzerlegung; Dumps je Stufe (gefilterte Samples, Blockenergien, Histogramme, Gainverlauf).
+2. **ebur128-Port** (K-Filter, Blöcke, Kurzzeit, Histogramme, LRA) skalar, mit den FMA-Mustern aus
+   der Disassembly; Tabellen (Histogramm, K-Filter-Koeffizienten je Rate) gegen Referenz-Dumps.
+3. **loudnorm-Port** (Zustandsautomat, Gauß-Glättung, Limiter) – zunächst mit swresample aus
+   libswresample; Vergleich auf Filterebene (PCM-SHA-256) für dynamisch/linear/kurz/alle
+   synthetischen Fälle.
+4. **swresample-Kernel-Port** für die beiden verwendeten Konfigurationen (andere Raten/Formate
+   bleiben bei libswresample).
+5. Umschalten: `--backend native` wird Standard erst, wenn ffref, synth.py (39 Fälle) und alle drei
+   Filme identisch sind; `reference` bleibt als Prüfpfad.
+
+## 4. Stufe 5 – Optimierungen in gemessener Reihenfolge
+
+Klasse A = bitidentisch durch Konstruktion (Details: docs/loudnorm-algorithm.md §6).
+
+| # | Maßnahme | adressiert | Klasse |
+|---|---|---|---|
+| 1 | Encoder (und Decoder) je Stream in eigenen Thread; Pipeline-Überlappung | Encode ≈ 0,6 s/120 s im Pass 2; linearer Pass 2 1,94 → ~1,3 s (Erwartung) | A, unabhängig vom Backend, sofort machbar |
+| 2 | `r128_in` komplett vorab parallel berechnen (K-Filter, Blöcke, 3-s-Fenster hängen nur vom Eingang ab) | ~30 % aus dem kritischen Pfad | A |
+| 3 | Gemeinsamer Präfix der 3-s-Fenster im selben Ringumlauf (identische Kette `[0,p)`) | halbiert Fensterarbeit (~15–20 %) | A |
+| 4 | Kanäle als SIMD-Lanes (NEON f64×2) für K-Filter und Ketten, je Lane unveränderte Reihenfolge | Latenz → Durchsatz bei den seriellen Ketten | A |
+| 5 | `r128_out` vom kritischen Pfad: asynchron, sobald `above_threshold == 1`; davor bis 10 Frames Verzögerung zulässig | bis ~30 % | A |
+| 6 | Resampler blockweise/kanalweise parallel mit Überlappung | ~18 % | A |
+| 7 | Limiter-Scan mit SIMD-Vorfilter | ~3 % | A |
+| 8 | `r128_out` ganz weglassen, wenn keine Statistik gebraucht wird und `above_threshold == 1` bzw. linear | bis ~40 % im Pass 2 | B (Bedingung) |
+
+Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
+`r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
+nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).
+
+## 5. Später / nur nicht-strikt
+
+* Klasse C (eigener Schalter, nie Standard): laufende Summen/Prefix-Sums für Fenster, float32-DSP,
+  FFT/polyphase-Oversampling, schnellere `log10`/`pow`. Messen, wie oft `%.2f`-Statistik und PCM
+  vom strikten Modus abweichen.
+* GPU: zurückgestellt. Apple-GPUs ohne f64 ⇒ für den strikten Pfad ungeeignet; höchstens
+  ordnungsunabhängige Operationen (Peak-Maxima) oder float32 im nicht-strikten Modus (wgpu).
+* x86-/Linux-Referenzsatz, CI.
+
+## 6. Risiken
+
+* Entwurfszeit-Code (K-Filter-Design, swr-Filterbank, `av_bessel_i0`) könnte im Homebrew-Binary anders
+  kontrahiert sein als im eigenen Build ⇒ Konstanten gegen Homebrew-Ergebnisse (Golden-Tests) prüfen.
+* libm: Rust ruft auf macOS dieselbe System-libm; andere Plattformen ⇒ eigener Referenzsatz.
+* Limiter- und Chunking-Eigenheiten sind leicht falsch zu portieren ⇒ Teilstufen-Orakel zuerst.
