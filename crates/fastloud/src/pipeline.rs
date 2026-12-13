@@ -20,6 +20,7 @@ use crate::graph::{LoudnormGraph, SinkSpec};
 use crate::mux::OutputFile;
 use crate::params::{LoudnormParams, Measured};
 use crate::stats::LoudnormStats;
+use crate::timing::{AudioTs, Slicer};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use fastloud_ffi as ff;
 use serde::Serialize;
@@ -71,17 +72,22 @@ impl AudioSelection {
         }
         match self {
             AudioSelection::All => Ok(audio),
-            AudioSelection::Indices(ix) => ix
-                .iter()
-                .map(|&n| {
-                    audio.get(n).copied().ok_or_else(|| {
+            AudioSelection::Indices(ix) => {
+                let mut out = Vec::with_capacity(ix.len());
+                for &n in ix {
+                    let si = audio.get(n).copied().ok_or_else(|| {
                         Error::Invalid(format!(
                             "audio stream a:{n} does not exist ({} audio streams)",
                             audio.len()
                         ))
-                    })
-                })
-                .collect(),
+                    })?;
+                    if out.contains(&si) {
+                        return invalid(format!("audio stream a:{n} selected twice"));
+                    }
+                    out.push(si);
+                }
+                Ok(out)
+            }
         }
     }
 }
@@ -165,8 +171,10 @@ enum Sink {
         out_index: usize,
         tx: Sender<MuxMsg>,
         encoder: Option<Encoder>,
+        /// Re-slicing to the encoder frame size (CLI sync queue).
+        slicer: Option<Slicer>,
         next_pts: i64,
-        /// Encoder time base.
+        /// Filter output / encoder time base (`1/sample_rate`, as in the CLI).
         tb: ff::AVRational,
         /// Time base of the graph output link.
         sink_tb: ff::AVRational,
@@ -191,7 +199,7 @@ struct Worker {
     stats_path: PathBuf,
     // per-stream bookkeeping
     in_fmt: Option<(ff::AVSampleFormat, i32, usize)>,
-    next_in_pts: i64,
+    ts: AudioTs,
     samples_in: u64,
     samples_out: u64,
     decode_errors: u64,
@@ -330,16 +338,9 @@ impl Worker {
             }
             _ => {}
         }
-        // Timestamps in 1/sample_rate, continuous when the decoder gives none.
+        // Sample-accurate timestamps in 1/sample_rate, exactly like the CLI.
         let tb = ff::av_make_q(1, rate);
-        let bets = unsafe { (*frame.as_ptr()).best_effort_timestamp };
-        let pts = if bets != ff::AV_NOPTS_VALUE {
-            rescale(bets, self.pkt_tb, tb)
-        } else {
-            self.next_in_pts
-        };
-        frame.set_pts(pts);
-        self.next_in_pts = pts + n as i64;
+        self.ts.process(frame, self.pkt_tb);
         self.samples_in += n as u64;
 
         if self.graph.is_none() {
@@ -358,12 +359,13 @@ impl Worker {
             } => {
                 let rate = sample_rate.unwrap_or(first.sample_rate());
                 if let Some(rates) = av::encoder_sample_rates(*codec)
-                    && !rates.contains(&rate) {
-                        return invalid(format!(
-                            "encoder {} does not support {rate} Hz (supported: {rates:?})",
-                            encoder_name(*codec)
-                        ));
-                    }
+                    && !rates.contains(&rate)
+                {
+                    return invalid(format!(
+                        "encoder {} does not support {rate} Hz (supported: {rates:?})",
+                        encoder_name(*codec)
+                    ));
+                }
                 SinkSpec {
                     sample_fmts: av::encoder_sample_fmts(*codec),
                     sample_rate: Some(rate),
@@ -380,7 +382,7 @@ impl Worker {
                 ch_layout: Some(layout.describe()),
             },
         };
-        let mut graph = LoudnormGraph::new(first, tb, &self.params, &spec, Some(&self.stats_path))?;
+        let graph = LoudnormGraph::new(first, tb, &self.params, &spec, Some(&self.stats_path))?;
         let sf = graph.sink_format()?;
         self.output_pcm = Some(format!(
             "{}@{}",
@@ -388,38 +390,9 @@ impl Worker {
             sf.sample_rate
         ));
 
-        if let Sink::Encode {
-            codec,
-            bit_rate,
-            global_header,
-            out_index,
-            tx,
-            encoder,
-            tb: enc_tb,
-            sink_tb,
-            ..
-        } = &mut self.sink
-        {
+        if let Sink::Encode { tb, sink_tb, .. } = &mut self.sink {
             *sink_tb = sf.time_base;
-            let enc = Encoder::open(&EncoderSetup {
-                codec: *codec,
-                sample_fmt: sf.sample_fmt,
-                sample_rate: sf.sample_rate,
-                ch_layout: sf.ch_layout.clone(),
-                bit_rate: *bit_rate,
-                global_header: *global_header,
-            })?;
-            if let Some(n) = enc.fixed_frame_size() {
-                graph.set_frame_size(n);
-            }
-            *enc_tb = enc.time_base();
-            tx.send(MuxMsg::Ready {
-                out_index: *out_index,
-                par: enc.params()?,
-                time_base: enc.time_base(),
-            })
-            .map_err(|_| Error::Cancelled)?;
-            *encoder = Some(enc);
+            *tb = ff::av_make_q(1, sf.sample_rate);
         }
         self.graph = Some(graph);
         Ok(())
@@ -459,23 +432,76 @@ impl Worker {
         match &mut self.sink {
             Sink::Discard => Ok(()),
             Sink::Pcm { out: w, .. } => Ok(w.write_all(&self.pcm_buf)?),
-            Sink::Encode {
-                encoder,
-                tx,
-                out_index,
-                next_pts,
-                tb,
-                sink_tb,
-                ..
-            } => {
-                let enc = encoder.as_mut().expect("encoder opened in init_graph");
-                let pts = if out.pts() != ff::AV_NOPTS_VALUE {
-                    rescale(out.pts(), *sink_tb, *tb)
-                } else {
-                    *next_pts
-                };
-                out.set_pts(pts);
-                *next_pts = pts + out.nb_samples() as i64;
+            Sink::Encode { .. } => self.encode_frame(out),
+        }
+    }
+
+    /// Timestamps like the CLI's filter output stage, opens the encoder on the
+    /// first frame (as `enc_open`), re-slices like the CLI sync queue.
+    fn encode_frame(&mut self, out: &mut Frame) -> Result<()> {
+        let dec_bprs = unsafe { (*self.decoder.as_ptr()).bits_per_raw_sample };
+        let Sink::Encode {
+            codec,
+            bit_rate,
+            global_header,
+            out_index,
+            tx,
+            encoder,
+            slicer,
+            next_pts,
+            tb,
+            sink_tb,
+            ..
+        } = &mut self.sink
+        else {
+            unreachable!()
+        };
+        let pts = if out.pts() != ff::AV_NOPTS_VALUE {
+            rescale(out.pts(), *sink_tb, *tb)
+        } else {
+            *next_pts
+        };
+        let dur = rescale(
+            out.nb_samples() as i64,
+            ff::av_make_q(1, out.sample_rate()),
+            *tb,
+        );
+        out.set_pts(pts);
+        out.set_duration(dur);
+        out.set_time_base(*tb);
+        *next_pts = pts + dur;
+
+        if encoder.is_none() {
+            let enc = Encoder::open(&EncoderSetup {
+                codec: *codec,
+                sample_fmt: out.format(),
+                sample_rate: out.sample_rate(),
+                ch_layout: unsafe { av::ChannelLayout::copy_from(&(*out.as_ptr()).ch_layout)? },
+                bit_rate: *bit_rate,
+                global_header: *global_header,
+                first_frame_samples: out.nb_samples() as i32,
+                decoder_bits_per_raw_sample: dec_bprs,
+            })?;
+            *slicer = enc.frame_samples().map(Slicer::new);
+            tx.send(MuxMsg::Ready {
+                out_index: *out_index,
+                par: enc.params()?,
+                time_base: enc.time_base(),
+            })
+            .map_err(|_| Error::Cancelled)?;
+            *encoder = Some(enc);
+        }
+        let enc = encoder.as_mut().unwrap();
+        match slicer {
+            Some(sl) => {
+                sl.push(out.take());
+                while let Some(f) = sl.pop(false)? {
+                    enc.send(Some(&f))?;
+                    drain_encoder(enc, &mut self.pkt, tx, *out_index)?;
+                }
+                Ok(())
+            }
+            None => {
                 enc.send(Some(out))?;
                 drain_encoder(enc, &mut self.pkt, tx, *out_index)
             }
@@ -488,8 +514,15 @@ impl Worker {
                 encoder: Some(enc),
                 tx,
                 out_index,
+                slicer,
                 ..
             } => {
+                if let Some(sl) = slicer {
+                    while let Some(f) = sl.pop(true)? {
+                        enc.send(Some(&f))?;
+                        drain_encoder(enc, &mut self.pkt, tx, *out_index)?;
+                    }
+                }
                 enc.send(None)?;
                 drain_encoder(enc, &mut self.pkt, tx, *out_index)
             }
@@ -563,7 +596,7 @@ fn make_worker(
         graph: None,
         stats_path: stats_tmp_path(spec.input_index),
         in_fmt: None,
-        next_in_pts: 0,
+        ts: AudioTs::default(),
         samples_in: 0,
         samples_out: 0,
         decode_errors: 0,
@@ -641,24 +674,25 @@ fn run_demux(
             }
             pkt.shift_ts(offsets[si]);
             if let Some((cb, pass, passes)) = progress
-                && last_report.elapsed() >= Duration::from_millis(200) {
-                    last_report = Instant::now();
-                    let ts = if pkt.dts() != ff::AV_NOPTS_VALUE {
-                        pkt.dts()
-                    } else {
-                        pkt.pts()
-                    };
-                    if ts != ff::AV_NOPTS_VALUE {
-                        let position = ts as f64 * ff::av_q2d(input.stream_time_base(si));
-                        cb(&Progress {
-                            pass,
-                            passes,
-                            position,
-                            duration,
-                            elapsed: start.elapsed().as_secs_f64(),
-                        });
-                    }
+                && last_report.elapsed() >= Duration::from_millis(200)
+            {
+                last_report = Instant::now();
+                let ts = if pkt.dts() != ff::AV_NOPTS_VALUE {
+                    pkt.dts()
+                } else {
+                    pkt.pts()
+                };
+                if ts != ff::AV_NOPTS_VALUE {
+                    let position = ts as f64 * ff::av_q2d(input.stream_time_base(si));
+                    cb(&Progress {
+                        pass,
+                        passes,
+                        position,
+                        duration,
+                        elapsed: start.elapsed().as_secs_f64(),
+                    });
                 }
+            }
             let ok = match routes[si] {
                 Route::Drop => {
                     pkt.unref();
@@ -892,6 +926,7 @@ pub fn normalize_pass(
                         out_index,
                         tx: mux_tx.clone(),
                         encoder: None,
+                        slicer: None,
                         next_pts: 0,
                         tb: ff::av_make_q(1, 1),
                         sink_tb: ff::av_make_q(1, 1),
@@ -1040,8 +1075,9 @@ pub fn render_pcm(
 
 fn check_distinct(input: &Path, output: &Path) -> Result<()> {
     if let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output))
-        && a == b {
-            return invalid("output must not be the input file");
-        }
+        && a == b
+    {
+        return invalid("output must not be the input file");
+    }
     Ok(())
 }

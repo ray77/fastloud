@@ -14,6 +14,7 @@ pub mod params;
 pub mod pipeline;
 pub mod probe;
 pub mod stats;
+pub mod timing;
 
 pub use error::{Error, Result};
 pub use params::{LoudnormParams, Measured};

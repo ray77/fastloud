@@ -223,9 +223,11 @@ fn main() {
     };
     let pos = args.iter().skip(1).position(|a| !is_global(a));
     if let Some(p) = pos.map(|p| p + 1)
-        && !known.contains(&args[p].as_str()) && !args[p].starts_with('-') {
-            args.insert(p, "normalize".into());
-        }
+        && !known.contains(&args[p].as_str())
+        && !args[p].starts_with('-')
+    {
+        args.insert(p, "normalize".into());
+    }
     let cli = Cli::parse_from(args);
     init_logging(cli.verbose);
     if let Err(e) = run(cli) {

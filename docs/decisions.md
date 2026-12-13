@@ -60,11 +60,23 @@ Mux-Thread. Video/Untertitel/Anhänge gehen ohne Dekodierung direkt zum Muxer. A
 Encoder initialisiert sind (Parameter stehen erst nach dem ersten dekodierten Frame fest, wie im CLI).
 Mehrere Audiospuren werden bereits parallel verarbeitet.
 
+Exakt vom CLI übernommen (`crates/fastloud/src/timing.rs`, `pipeline.rs`), nachdem die synthetische
+Suite Abweichungen in Paketierung und Zeitstempeln gezeigt hatte:
+* Decoder-Zeitstempel wie `audio_ts_process()` (ffmpeg_dec.c): stichprobengenaue, geglättete pts in `1/rate`.
+* Encoder wird erst beim **ersten gefilterten Frame** geöffnet (`enc_open`, ffmpeg_enc.c): Format, Rate,
+  Layout aus dem Frame; bei Encodern ohne variable Framegröße `frame_size = nb_samples` des ersten Frames
+  (relevant z. B. für FLAC); `bits_per_raw_sample = min(Decoder, Bytes×8)`; Flags `FRAME_DURATION`,
+  `GLOBAL_HEADER` (mkv), `thread_count = 0`.
+* Frames werden wie in der Sync-Queue des CLI (sync_queue.c) auf `frame_size` zerlegt; jedes Frame trägt
+  `duration` – sonst stimmt die Dauer des letzten AC3/E-AC3-Pakets nicht.
+
 Bekannte Abweichungen vom CLI (bewusst, ohne Einfluss auf die Vergleichsfälle):
 * Formatwechsel mitten im Stream ⇒ Fehler (CLI baut den Graphen neu auf und verliert dabei den loudnorm-Zustand).
-* Encoder bekommt Frames exakter Größe über `av_buffersink_set_frame_size` statt über die Sync-Queue des CLI
-  (gleiche Samples, gleiche Paketgrenzen – verifiziert).
 * Downmix-Side-Data wird nicht an `abuffer` übergeben; relevant nur bei Kanal-Remix, den FastLoud nicht macht.
+
+Fälle, in denen schon das CLI scheitert und FastLoud identisch scheitert (gewollt, 1:1):
+* Eingang < 3 s mit FLAC: loudnorm gibt alles als ein Frame aus, FLAC lehnt die Blockgröße ab.
+* Two-Pass mit gemessener Lautheit > 0 LUFS: `measured_I` liegt außerhalb [-99, 0].
 
 ## D8 – Validierungsprinzip (2026-12-13)
 Ein Ergebnis gilt nur als korrekt, wenn `scripts/ffref.py` gegen das CLI „identical“ meldet

@@ -33,6 +33,7 @@ crates/fastloud       Bibliothek: Pipeline, Referenz-Backend (loudnorm via libav
 crates/fastloud-cli   Programm `fastloud`
 tools/pcmdiff         bitweiser PCM-Vergleich (Streaming, SHA-256, Lokalisierung von Abweichungen)
 scripts/ffref.py      Referenzvergleich FastLoud vs. ffmpeg-CLI
+scripts/synth.py      synthetische Grenzfall-Suite (ruft ffref.py)
 third_party/FFmpeg    fixierter FFmpeg-Quellstand n9.0.2 (Submodul, nur Referenz)
 work/                 Testergebnisse und erzeugte Medien (nicht versioniert)
 Samples/              Original-Testfilme (nicht versioniert, niemals verändern)
@@ -63,6 +64,13 @@ python3 -I scripts/ffref.py work/clips/clip.mkv --lufs -16 --lra 11 --tp -1.5 --
 
 Vergleicht Statistik (Pass 1 und 2), PCM-SHA-256, Paketdaten aller Ausgabestreams, Audio-Zeitstempel,
 Tags/Dispositionen und Kapitel gegen das ffmpeg-CLI. Bericht unter `work/ref/<name>-<zeit>/report.json`.
+
+Synthetische Grenzfälle erzeugen und alle prüfen (Ergebnis in `work/synth/summary.json`):
+
+```bash
+python3 -I scripts/synth.py            # erzeugt work/synth/*.mkv und vergleicht alles
+python3 -I scripts/synth.py --no-generate --only flac,short
+```
 
 Abweichungen lokalisieren:
 

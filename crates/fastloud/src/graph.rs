@@ -200,11 +200,6 @@ impl LoudnormGraph {
         }
     }
 
-    /// Makes the sink deliver frames of exactly `n` samples (last may be shorter).
-    pub fn set_frame_size(&mut self, n: u32) {
-        unsafe { ff::av_buffersink_set_frame_size(self.sink, n) }
-    }
-
     /// Feeds a frame (takes its data), or signals EOF with `None`.
     pub fn push(&mut self, frame: Option<&mut Frame>) -> Result<()> {
         let f = frame.map_or(ptr::null_mut(), |f| f.as_mut_ptr());

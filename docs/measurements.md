@@ -25,6 +25,14 @@ Quelle: `testmovie1.mkv`, deutsche AC3-5.1-Spur, erste 600 s.
 | testmovie3 (ab 15:00) | 2× AC3 5.1, SRT + PGS, Kapitel | 2-Pass, dynamisch | identisch (11/11) |
 | testmovie3 | | 1-Pass, dynamisch | identisch (9/9) |
 
+Synthetische Suite (`scripts/synth.py`, 39 Fälle, 125 Läufe, je bis 20 s): Mono/Stereo/5.1/7.1,
+22,05/44,1/48/96 kHz, AC3/E-AC3/AAC/FLAC/PCM s16/s24/Opus, MKV und MP4, Stille, 0,5/2,9/3,0/3,1 s,
+−60 LUFS, übersteuert (TP +4,3 dBTP), linearer Modus, Mehrspur mit Video/SRT/Kapiteln; je 1- und 2-Pass
+mit loudnorm-Standardzielen und I=-16/LRA=11/TP=-1.5:
+**119 identisch, 6 erwartete Fehler (CLI scheitert identisch), 0 Abweichungen** (2026-12-13, nach den
+Korrekturen in D7; der erste Lauf zeigte 69 Abweichungen in Paketierung/Zeitstempeln, PCM und Statistik
+waren schon damals überall identisch).
+
 Zusätzlich `fastloud pcm` gegen `ffmpeg ... -c:a pcm_f64le/pcm_f32le -ar 48000`: SHA-256 identisch.
 
 Laufzeiten aus denselben Läufen (2 min Audio, gleiche Maschine):
@@ -39,4 +47,27 @@ Erwartungsgemäß ist Stufe 1 so schnell wie FFmpeg (gleicher Filtercode). Auff�
 vorgemerkt: der **lineare Pass ist bei FastLoud langsamer** (2,2 s vs. 1,3 s, inkl. `--hash-pcm`).
 
 ## M3 – Ganzer Film
-Siehe Abschnitt wird nach Abschluss des Laufs ergänzt.
+Wird nach Abschluss des Laufs ergänzt.
+
+## M4 – Erstes Profil des dynamischen Modus (2026-12-13)
+`/usr/bin/sample` (6 s, 1 ms Intervall) auf `fastloud pcm` (testmovie1-120s, I=-16/LRA=11/TP=-1.5),
+Homebrew-Bibliotheken ohne Symbole, Zuordnung per Bibliothek und Disassembly. Parallel lief ein
+weiterer Prozess (Vollfilm-Validierung) – Anteile, keine absoluten Zeiten.
+
+| Bereich | Anteil an CPU-Samples |
+|---|---|
+| libavfilter (loudnorm + ebur128) | 80,0 % |
+| libswresample (48→192 kHz float, 192→48 kHz double) | 18,8 % |
+| libavcodec (AC3-Decode) | ≈ 0 % |
+
+Heißeste Schleife in libavfilter (Disassembly `ldr d3; fmadd d2,d3,d3,d2` mit Stride = Kanalzahl) ist
+`ebur128_calc_gating_block` (ebur128.c:391–431): sequentielle Quadratsumme je Kanal über das Fenster.
+loudnorm ruft im dynamischen Modus pro 100-ms-Frame `ff_ebur128_loudness_shortterm` für Ein- **und**
+Ausgang auf (af_loudnorm.c:546, 555) – jedes Mal 3 s × 192 000 × Kanäle Multiply-Adds neu, mit einer
+einzigen seriellen Abhängigkeitskette (latenzgebunden).
+
+Folgerungen für Stufe 3/4 (noch zu verifizieren):
+* Bitgenau beschleunigbar: Kanäle sind unabhängige Akkumulatoren ⇒ SIMD über Kanäle, Reihenfolge je Kanal unverändert.
+* Die Eingangs-Fenstersummen hängen nur vom (bekannten) Eingangssignal ab ⇒ können vorab und parallel
+  über Threads berechnet werden; nur die Ausgangsseite ist an die sequentielle Gain-Kette gebunden.
+* Laufende Summen (Prefix-Sums) wären schneller, ändern aber die Rundung ⇒ nur als nicht-strikte Option.

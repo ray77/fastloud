@@ -184,6 +184,24 @@ impl Frame {
     pub fn unref(&mut self) {
         unsafe { ff::av_frame_unref(self.0) }
     }
+    pub fn duration(&self) -> i64 {
+        unsafe { (*self.0).duration }
+    }
+    pub fn set_duration(&mut self, d: i64) {
+        unsafe { (*self.0).duration = d }
+    }
+    pub fn time_base(&self) -> ff::AVRational {
+        unsafe { (*self.0).time_base }
+    }
+    pub fn set_time_base(&mut self, tb: ff::AVRational) {
+        unsafe { (*self.0).time_base = tb }
+    }
+    /// Moves the frame's references into a new frame, leaving `self` blank.
+    pub fn take(&mut self) -> Frame {
+        let new = Frame::new();
+        unsafe { ff::av_frame_move_ref(new.0, self.0) };
+        new
+    }
 
     /// Appends the samples of this audio frame to `out` as packed
     /// little-endian bytes (interleaving planar formats). Values are copied
@@ -459,6 +477,10 @@ impl Drop for Decoder {
 
 // --------------------------------------------------------------- Encoder ---
 
+/// Encoder parameters. Like the ffmpeg CLI (`enc_open` in fftools/ffmpeg_enc.c),
+/// the encoder is opened on the first filtered frame and takes format, rate,
+/// layout and — for encoders without variable frame size — the frame size
+/// from that frame.
 pub struct EncoderSetup {
     pub codec: *const ff::AVCodec,
     pub sample_fmt: ff::AVSampleFormat,
@@ -466,6 +488,10 @@ pub struct EncoderSetup {
     pub ch_layout: ChannelLayout,
     pub bit_rate: i64,
     pub global_header: bool,
+    /// `nb_samples` of the first filtered frame.
+    pub first_frame_samples: i32,
+    /// `bits_per_raw_sample` reported by the decoder.
+    pub decoder_bits_per_raw_sample: i32,
 }
 
 pub struct Encoder {
@@ -490,9 +516,20 @@ impl Encoder {
                 (*ctx).bit_rate = s.bit_rate;
             }
             (*ctx).thread_count = 0; // "auto", as the ffmpeg CLI sets it
+            let caps = (*s.codec).capabilities as u32;
+            if caps & ff::AV_CODEC_CAP_VARIABLE_FRAME_SIZE == 0 {
+                (*ctx).frame_size = s.first_frame_samples;
+            }
+            (*ctx).bits_per_raw_sample = s
+                .decoder_bits_per_raw_sample
+                .min(ff::av_get_bytes_per_sample(s.sample_fmt) << 3);
             if s.global_header {
                 (*ctx).flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
             }
+            if caps & ff::AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE != 0 {
+                (*ctx).flags |= ff::AV_CODEC_FLAG_COPY_OPAQUE as c_int;
+            }
+            (*ctx).flags |= ff::AV_CODEC_FLAG_FRAME_DURATION as c_int;
             check(ff::avcodec_open2(ctx, s.codec, ptr::null_mut()), || {
                 format!(
                     "cannot open encoder {}",
@@ -508,13 +545,10 @@ impl Encoder {
     pub fn time_base(&self) -> ff::AVRational {
         unsafe { (*self.ctx).time_base }
     }
-    /// Fixed frame size required by the encoder, or `None` if it accepts any.
-    pub fn fixed_frame_size(&self) -> Option<u32> {
-        unsafe {
-            let caps = (*(*self.ctx).codec).capabilities as u32;
-            let fs = (*self.ctx).frame_size;
-            (caps & ff::AV_CODEC_CAP_VARIABLE_FRAME_SIZE == 0 && fs > 0).then_some(fs as u32)
-        }
+    /// Frame size the CLI re-slices to (`enc_ctx->frame_size` after opening), if any.
+    pub fn frame_samples(&self) -> Option<usize> {
+        let fs = unsafe { (*self.ctx).frame_size };
+        (fs > 0).then_some(fs as usize)
     }
     pub fn send(&mut self, frame: Option<&Frame>) -> Result<()> {
         let r =

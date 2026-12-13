@@ -34,6 +34,12 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# Reference encoder name per source codec where the CLI's default encoder for the
+# name differs from the one FastLoud selects by codec id (native `opus` is experimental).
+ENC_NAME = {"opus": "libopus"}
+# Raw PCM codec used to hash the encoder input in the sample format the encoder consumes.
+HASH_PCM = {"u8": "pcm_u8", "s16": "pcm_s16le", "s32": "pcm_s32le", "s64": "pcm_s64le",
+            "flt": "pcm_f32le", "dbl": "pcm_f64le"}
 STALE = ("BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_")
 
 
@@ -170,14 +176,18 @@ def main():
         cmd += ["-map", "0", "-c", "copy"]
         for n in sel:
             s = audio[n]
-            cmd += [f"-c:a:{n}", s["codec_name"], f"-ar:a:{n}", s["sample_rate"], f"-filter:a:{n}", filters[n]]
+            cmd += [f"-c:a:{n}", ENC_NAME.get(s["codec_name"], s["codec_name"]), f"-ar:a:{n}", s["sample_rate"], f"-filter:a:{n}", filters[n]]
             if s.get("bit_rate"):
                 cmd += [f"-b:a:{n}", s["bit_rate"]]
         cmd += [str(ff_out)]
     for n in sel:
         s = audio[n]
+        # FastLoud hashes the encoder input; use the matching sample format (planar -> packed)
+        efmt = ffprobe_json(fl_out, "-show_entries", "stream=sample_fmt", "-select_streams", f"a:{n}")
+        efmt = efmt["streams"][0]["sample_fmt"].rstrip("p") if efmt["streams"] else "flt"
+        pcm_codec = HASH_PCM.get(efmt, "pcm_f32le")
         cmd += ["-map", f"0:a:{n}", "-af", filters[n] + f":print_format=json:stats_file={wd}/ff-pass2-a{n}.json",
-                "-ar", s["sample_rate"], "-c:a", "pcm_f32le", "-f", "hash", "-hash", "sha256",
+                "-ar", s["sample_rate"], "-c:a", pcm_codec, "-f", "hash", "-hash", "sha256",
                 str(wd / f"ff-pcm-a{n}.sha256")]
     print("ffmpeg pass 2 ...")
     _, dt = run(cmd)
