@@ -1,2 +1,2381 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! Port of libavfilter/af_loudnorm.c (FFmpeg n9.0.2). Not implemented yet.
+//! Port of libavfilter/af_loudnorm.c (FFmpeg n9.0.2) **and** of the part of the
+//! libavfilter framework that decides what the filter sees: how many samples
+//! each `activate()` consumes, what happens at EOF, which pts/duration the
+//! output frames carry.
+//!
+//! Source references are `af_loudnorm.c:<line>` (and `avfilter.c`,
+//! `framequeue.c`, `filters.h` for the framework), all of n9.0.2.
+//!
+//! # Floating point
+//!
+//! The reference binary (`work/ffmpeg/build-n9.0.2/libavfilter/af_loudnorm.o`,
+//! Apple clang `-Os`, arm64) contains exactly six fused multiply-adds
+//! (`otool -tV`: six `fmadd`, no `fmsub`/`fnmadd`/`fnmsub`):
+//!
+//! | C expression                                                 | asm     | here |
+//! |--------------------------------------------------------------|---------|------|
+//! | `gaussian_filter`: `result += delta[..] * weights[i]` (x3 inlined: 2x INNER, 1x FINAL) | `fmadd` | `mul_add` |
+//! | INNER ramp: `gain + (n / nb) * (gain_next - gain)`            | `fmadd` | `mul_add` |
+//! | ATTACK: `gr0 - (cnt / (len-1) * (gr0 - gr1))`                 | `fneg`+`fdiv`+`fmadd` = `fma(-(cnt/(len-1)), gr0-gr1, gr0)` | `mul_add` |
+//! | RELEASE: `gr0 + (cnt / (len-1)) * (gr1 - gr0)`                | `fmadd` | `mul_add` |
+//!
+//! Everything else is unfused (`fmul`/`fadd` pairs, e.g. `buf * ramp * offset`).
+//! `pow(10., x)` is `__exp10(x)` ([`libm::exp10`]), `exp` and `log10` are the
+//! system functions; `init_gaussian_filter` was constant-folded by clang
+//! (`pow(x, 2.0)` -> `x*x`, `c2 = 24.5`, `c1 = 1/(3.5*sqrt(2*pi))`, the
+//! negation folded into the divisor -- all exact transformations).
+//!
+//! # Framework semantics that are modelled
+//!
+//! loudnorm is an `activate()` filter; its input link is a frame queue
+//! (`FFFrameQueue`) filled by `ff_filter_frame()` and drained by
+//! `ff_inlink_consume_samples()` / `ff_inlink_consume_frame()`:
+//!
+//! * `ff_filter_frame` (avfilter.c:1068) only appends the frame to the link's
+//!   fifo (the audio frames are *not* re-chunked on input, `min_samples` of the
+//!   link is 0). The output `duration` is recomputed there for every frame
+//!   that leaves loudnorm: `av_rescale_q(nb_samples, 1/sample_rate, link->time_base)`
+//!   (avfilter.c:1090).
+//! * `activate` runs repeatedly while it makes progress (the buffersink keeps
+//!   requesting frames until `EAGAIN`/`EOF`); the *amount* consumed by one
+//!   activation does not depend on when it runs, only on the fifo content and
+//!   on whether EOF was already queued, so the model is a plain loop
+//!   ([`Loudnorm::run`]).
+//! * `ff_inlink_consume_samples(min, max)` (avfilter.c:1537): returns nothing
+//!   unless `samples >= min || (status_in && samples > 0)`
+//!   (`ff_inlink_check_available_samples`, avfilter.c:1495); at EOF
+//!   (`status_in`) `min` is lowered to the number of queued samples, which is
+//!   how the partial last chunk is delivered. `take_samples` (avfilter.c:1131):
+//!   if the first queued frame is untouched (`!samples_skipped`) and its size is
+//!   within `[min, max]` it is handed over as is; otherwise a fresh buffer of
+//!   `nb_samples` is assembled from whole frames while they fit in `max`, the
+//!   rest being taken from the front of the next frame, which is then trimmed
+//!   with `ff_framequeue_skip_samples` (framequeue.c:133: `pts += rescale_q(n,
+//!   1/sr, tb)`, `nb_samples -= n`, `samples_skipped = 1` until the next
+//!   `ff_framequeue_take`, framequeue.c:104). The assembled frame gets the
+//!   props -- in particular the `pts` -- of the first queued frame at that time
+//!   (`av_frame_copy_props(buf, frame0)`).
+//! * `ff_inlink_consume_frame` (LINEAR_MODE, avfilter.c:1517): the next whole
+//!   frame; if the head was partially consumed, the remaining samples as one
+//!   frame via `ff_inlink_consume_samples(n, n)`.
+//! * `ff_inlink_acknowledge_status` (avfilter.c:1464) reports EOF only when
+//!   the fifo is empty; then `ff_outlink_set_status` + `flush_frame()`
+//!   (af_loudnorm.c:725-728). After that `FF_FILTER_FORWARD_STATUS_BACK`
+//!   (filters.h:639) makes every further activation a no-op.
+//!
+//! Frames in the C code are written in place when writable (`out = in`); the
+//! port keeps separate buffers except in FINAL_FRAME, where the C code writes
+//! `dst` over `src` (see [`Loudnorm::filter_frame`]).
+
+use super::Ebur128Api;
+use super::libm;
+use super::{channel, mode};
+use crate::av::{ChannelLayout, Frame};
+use crate::error::{Result, check, invalid};
+use crate::params::LoudnormParams;
+use crate::stats::LoudnormStats;
+use fastloud_ffi as ff;
+use std::collections::VecDeque;
+
+const AV_NOPTS_VALUE: i64 = i64::MIN;
+
+/// `enum FrameType` (af_loudnorm.c:32).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FrameType {
+    First,
+    Inner,
+    Final,
+    Linear,
+}
+
+/// `enum LimiterState` (af_loudnorm.c:40).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LimiterState {
+    Out,
+    Attack,
+    Sustain,
+    Release,
+}
+
+/// `frame_size()` (af_loudnorm.c:133). `round()` is `fcvtas` (ties away).
+fn frame_size(sample_rate: i32, frame_len_msec: i32) -> i32 {
+    let frame_size = (sample_rate as f64 * (frame_len_msec as f64 / 1000.0)).round() as i32;
+    frame_size + (frame_size % 2)
+}
+
+/// `av_rescale_q(a, bq, cq)`: `a * bq / cq` rounded to nearest, ties away
+/// from zero (`AV_ROUND_NEAR_INF`).
+fn rescale_q(a: i64, bq: (i64, i64), cq: (i64, i64)) -> i64 {
+    let b = bq.0 as i128 * cq.1 as i128;
+    let c = bq.1 as i128 * cq.0 as i128;
+    let r = c / 2;
+    if a < 0 {
+        -(((-(a as i128)) * b + r) / c) as i64
+    } else {
+        ((a as i128 * b + r) / c) as i64
+    }
+}
+
+/// Parsed filter options (`loudnorm_options`, af_loudnorm.c:106) with the
+/// same ranges libavfilter enforces when they are set.
+struct Options {
+    target_i: f64,
+    target_lra: f64,
+    target_tp: f64,
+    measured_i: f64,
+    measured_lra: f64,
+    measured_tp: f64,
+    measured_thresh: f64,
+    offset: f64,
+    linear: bool,
+    dual_mono: bool,
+}
+
+impl Options {
+    fn from_params(p: &LoudnormParams) -> Result<Self> {
+        fn parse(name: &str, s: &str, lo: f64, hi: f64) -> Result<f64> {
+            let v: f64 = s
+                .trim()
+                .parse()
+                .map_err(|_| crate::error::Error::Invalid(format!("{name}: bad number {s:?}")))?;
+            check_range(name, v, lo, hi)
+        }
+        fn check_range(name: &str, v: f64, lo: f64, hi: f64) -> Result<f64> {
+            // av_opt: `!(d >= min && d <= max)` is an error (NaN included).
+            if !(v >= lo && v <= hi) {
+                return invalid(format!("{name} = {v} is out of range [{lo}, {hi}]"));
+            }
+            Ok(v)
+        }
+        let mut o = Options {
+            target_i: check_range("I", p.target_i, -70., -5.)?,
+            target_lra: check_range("LRA", p.target_lra, 1., 50.)?,
+            target_tp: check_range("TP", p.target_tp, -9., 0.)?,
+            measured_i: 0.,
+            measured_lra: 0.,
+            measured_tp: 99.,
+            measured_thresh: -70.,
+            offset: 0.,
+            linear: p.linear,
+            dual_mono: p.dual_mono,
+        };
+        if let Some(m) = &p.measured {
+            o.measured_i = parse("measured_I", &m.i, -99., 0.)?;
+            o.measured_lra = parse("measured_LRA", &m.lra, 0., 99.)?;
+            o.measured_tp = parse("measured_TP", &m.tp, -99., 99.)?;
+            o.measured_thresh = parse("measured_thresh", &m.thresh, -99., 0.)?;
+            o.offset = parse("offset", &m.offset, -99., 99.)?;
+        } else if let Some(off) = p.offset {
+            o.offset = check_range("offset", off, -99., 99.)?;
+        }
+        Ok(o)
+    }
+
+    /// The linear-mode decision of `init()` (af_loudnorm.c:815-826).
+    /// Returns the `offset` (in dB) if LINEAR_MODE is chosen.
+    fn linear_offset(&self) -> Option<f64> {
+        if self.linear {
+            let offset = self.target_i - self.measured_i;
+            let offset_tp = self.measured_tp + offset;
+
+            if self.measured_tp != 99.
+                && self.measured_thresh != -70.
+                && self.measured_lra != 0.
+                && self.measured_i != 0.
+                && (offset_tp <= self.target_tp)
+                && (self.measured_lra <= self.target_lra)
+            {
+                return Some(offset);
+            }
+        }
+        None
+    }
+}
+
+/// The sample rate loudnorm demands on its input (`query_formats`,
+/// af_loudnorm.c:735-755): 192000 Hz, unless `init()` chose LINEAR_MODE, in
+/// which case any rate (the source rate is kept).
+///
+/// Panics-free: invalid parameter strings (which libavfilter rejects when
+/// setting the options) fall back to the dynamic-mode answer; [`Loudnorm::new`]
+/// reports them as errors.
+pub fn input_sample_rate(params: &LoudnormParams, source_rate: i32) -> i32 {
+    match Options::from_params(params) {
+        Ok(o) if o.linear_offset().is_some() => source_rate,
+        _ => 192_000,
+    }
+}
+
+/// One frame in the input fifo (`FFFrameQueue` bucket). `data` holds the
+/// whole interleaved frame; `off` samples at the front were already skipped.
+struct QFrame {
+    data: Vec<f64>,
+    off: usize,
+    nb: usize,
+    pts: i64,
+}
+
+/// A frame as handed to `filter_frame()`.
+struct Chunk {
+    data: Vec<f64>,
+    nb: usize,
+    pts: i64,
+}
+
+/// Test-only branch coverage counters (which limiter/gain paths ran).
+#[cfg(test)]
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Cov {
+    first_clip: u32,
+    out_detect: u32,
+    attack_done: u32,
+    sustain_none: u32,
+    sustain_reattack: u32,
+    sustain_hold: u32,
+    release_done: u32,
+    below_thresh_boost: u32,
+    delta_hold: u32,
+    delta_new: u32,
+    lra_clamp: u32,
+    detect_rejected: u32,
+}
+
+#[cfg(test)]
+macro_rules! cov {
+    ($s:ident . $f:ident) => {
+        $s.cov.$f += 1
+    };
+}
+#[cfg(not(test))]
+macro_rules! cov {
+    ($s:ident . $f:ident) => {};
+}
+
+/// af_loudnorm.c `LoudNormContext` + the state of its input link.
+pub struct Loudnorm<E: Ebur128Api> {
+    #[cfg(test)]
+    pub(crate) cov: Cov,
+    // options
+    target_i: f64,
+    target_lra: f64,
+    target_tp: f64,
+    measured_i: f64,
+    measured_thresh: f64,
+    offset: f64,
+    print_json: bool,
+
+    buf: Vec<f64>,
+    buf_size: i32,
+    buf_index: i32,
+    prev_buf_index: i32,
+
+    delta: [f64; 30],
+    weights: [f64; 21],
+    prev_delta: f64,
+    index: i32,
+
+    gain_reduction: [f64; 2],
+    limiter_buf: Vec<f64>,
+    prev_smp: Vec<f64>,
+    limiter_buf_index: i32,
+    limiter_buf_size: i32,
+    limiter_state: LimiterState,
+    peak_index: i32,
+    env_index: i32,
+    env_cnt: i32,
+    attack_length: i32,
+    release_length: i32,
+
+    pts: [i64; 30],
+    frame_type: FrameType,
+    above_threshold: bool,
+    prev_nb_samples: i32,
+    channels: i32,
+
+    r128_in: E,
+    r128_out: E,
+
+    // --- the link: format and input fifo (FilterLinkInternal)
+    sample_rate: i32,
+    time_base: ff::AVRational,
+    layout: ChannelLayout,
+    fifo: VecDeque<QFrame>,
+    queued_samples: usize,
+    samples_skipped: bool,
+    /// EOF was queued on the input link (`status_in`).
+    status_in: bool,
+    /// loudnorm acknowledged EOF and set the status on its output link.
+    status_out: bool,
+    out: VecDeque<Frame>,
+}
+
+impl<E: Ebur128Api> Loudnorm<E> {
+    /// `init()` + `config_input()` (af_loudnorm.c:757-829) for packed `dbl`
+    /// input of the given layout/rate. `time_base` is the link time base
+    /// (only used for the output `duration` and for pts adjustments of
+    /// partially consumed frames). `wants_stats`: `print_format=json`.
+    pub fn new(
+        params: &LoudnormParams,
+        wants_stats: bool,
+        layout: &ChannelLayout,
+        sample_rate: i32,
+        time_base: ff::AVRational,
+    ) -> Result<Self> {
+        let opt = Options::from_params(params)?;
+        let nb_channels = layout.nb_channels() as i32;
+        if nb_channels < 1 {
+            return invalid("loudnorm: no channels");
+        }
+        if sample_rate < 1 {
+            return invalid("loudnorm: bad sample rate");
+        }
+
+        // init() (af_loudnorm.c:805)
+        let mut frame_type = FrameType::First;
+        let mut offset = opt.offset;
+        if let Some(o) = opt.linear_offset() {
+            frame_type = FrameType::Linear;
+            offset = o;
+        }
+        if frame_type != FrameType::Linear && sample_rate != 192_000 {
+            return invalid(format!(
+                "loudnorm: dynamic mode needs 192000 Hz input, got {sample_rate} Hz"
+            ));
+        }
+
+        // config_input() (af_loudnorm.c:757)
+        let ebur_mode = mode::I | mode::S | mode::LRA | mode::SAMPLE_PEAK;
+        let mut r128_in = E::init(nb_channels as u32, sample_rate as u64, 0, ebur_mode)
+            .ok_or_else(|| crate::error::Error::Invalid("ff_ebur128_init failed".into()))?;
+        let mut r128_out = E::init(nb_channels as u32, sample_rate as u64, 0, ebur_mode)
+            .ok_or_else(|| crate::error::Error::Invalid("ff_ebur128_init failed".into()))?;
+
+        if nb_channels == 1 && opt.dual_mono {
+            r128_in.set_channel(0, channel::DUAL_MONO);
+            r128_out.set_channel(0, channel::DUAL_MONO);
+        }
+
+        let buf_size = frame_size(sample_rate, 3000) * nb_channels;
+        let limiter_buf_size = frame_size(sample_rate, 210) * nb_channels;
+
+        let mut s = Loudnorm {
+            #[cfg(test)]
+            cov: Cov::default(),
+            target_i: opt.target_i,
+            target_lra: opt.target_lra,
+            target_tp: opt.target_tp,
+            measured_i: opt.measured_i,
+            measured_thresh: opt.measured_thresh,
+            offset,
+            print_json: wants_stats,
+            buf: vec![0.0; buf_size as usize],
+            buf_size,
+            buf_index: 0,
+            prev_buf_index: 0,
+            delta: [0.0; 30],
+            weights: [0.0; 21],
+            prev_delta: 0.0,
+            index: 1,
+            gain_reduction: [0.0; 2],
+            limiter_buf: vec![0.0; limiter_buf_size as usize],
+            prev_smp: vec![0.0; nb_channels as usize],
+            limiter_buf_index: 0,
+            limiter_buf_size,
+            limiter_state: LimiterState::Out,
+            peak_index: 0,
+            env_index: 0,
+            env_cnt: 0,
+            attack_length: 0,
+            release_length: 0,
+            pts: [0; 30],
+            frame_type,
+            above_threshold: false,
+            prev_nb_samples: 0,
+            channels: nb_channels,
+            r128_in,
+            r128_out,
+            sample_rate,
+            time_base,
+            layout: layout.clone(),
+            fifo: VecDeque::new(),
+            queued_samples: 0,
+            samples_skipped: false,
+            status_in: false,
+            status_out: false,
+            out: VecDeque::new(),
+        };
+        s.init_gaussian_filter();
+        // af_loudnorm.c:797-800
+        s.offset = libm::exp10(s.offset / 20.);
+        s.target_tp = libm::exp10(s.target_tp / 20.);
+        s.attack_length = frame_size(sample_rate, 10);
+        s.release_length = frame_size(sample_rate, 100);
+        Ok(s)
+    }
+
+    /// Whether `init()` selected LINEAR_MODE (before any input is seen).
+    pub fn is_linear_mode_at_start(&self) -> bool {
+        self.frame_type == FrameType::Linear
+    }
+
+    // ----------------------------------------------------------- the filter
+
+    /// af_loudnorm.c:139. Folded by clang as described in the module docs.
+    fn init_gaussian_filter(&mut self) {
+        let mut total_weight = 0.0;
+        let sigma = 3.5f64;
+
+        let offset = 21 / 2;
+        let c1 = 1.0 / (sigma * (2.0 * std::f64::consts::PI).sqrt());
+        let c2 = 2.0 * (sigma * sigma);
+
+        for i in 0..21 {
+            let x = i as i32 - offset;
+            let xf = x as f64;
+            self.weights[i] = c1 * libm::exp(-((xf * xf) / c2));
+            total_weight += self.weights[i];
+        }
+
+        let adjust = 1.0 / total_weight;
+        for i in 0..21 {
+            self.weights[i] *= adjust;
+        }
+    }
+
+    /// af_loudnorm.c:161. Fused (`fmadd`).
+    fn gaussian_filter(&self, mut index: i32) -> f64 {
+        let mut result = 0.;
+
+        index = if index - 10 > 0 {
+            index - 10
+        } else {
+            index + 20
+        };
+        for i in 0..21i32 {
+            let k = if (index + i) < 30 {
+                index + i
+            } else {
+                index + i - 30
+            };
+            result = self.delta[k as usize].mul_add(self.weights[i as usize], result);
+        }
+
+        result
+    }
+
+    /// af_loudnorm.c:173. Returns `(peak_delta, peak_value)`; `peak_value`
+    /// is only meaningful if `peak_delta != -1`.
+    fn detect_peak(&mut self, offset: i32, nb_samples: i32, channels: i32) -> (i32, f64) {
+        let ceiling = self.target_tp;
+        let size = self.limiter_buf_size;
+        // `x < size ? x : x - size`
+        let wrap = |x: i32| if x < size { x } else { x - size };
+
+        let mut index = self.limiter_buf_index + (offset * channels) + (1920 * channels);
+        if index >= size {
+            index -= size;
+        }
+
+        if self.frame_type == FrameType::First {
+            for c in 0..channels {
+                self.prev_smp[c as usize] = self.limiter_buf[(index + c - channels) as usize].abs();
+            }
+        }
+
+        for n in 0..nb_samples {
+            let mut c = 0;
+            while c < channels {
+                let this = self.limiter_buf[wrap(index + c) as usize].abs();
+                let mut next = self.limiter_buf[wrap(index + c + channels) as usize].abs();
+
+                if (self.prev_smp[c as usize] <= this)
+                    && (next <= this)
+                    && (this > ceiling)
+                    && (n > 0)
+                {
+                    let mut detected = true;
+                    for i in 2..12 {
+                        next = self.limiter_buf[wrap(index + c + (i * channels)) as usize].abs();
+                        if next > this {
+                            detected = false;
+                            break;
+                        }
+                    }
+
+                    if !detected {
+                        cov!(self.detect_rejected);
+                        // `continue` of the `for c` loop: skips prev_smp[c] = this.
+                        c += 1;
+                        continue;
+                    }
+
+                    let mut max_peak = 0.0;
+                    for c2 in 0..channels {
+                        if c2 == 0 || self.limiter_buf[(index + c2) as usize].abs() > max_peak {
+                            max_peak = self.limiter_buf[(index + c2) as usize].abs();
+                        }
+
+                        self.prev_smp[c2 as usize] =
+                            self.limiter_buf[wrap(index + c2) as usize].abs();
+                    }
+
+                    self.peak_index = index;
+                    return (n, max_peak);
+                }
+
+                self.prev_smp[c as usize] = this;
+                c += 1;
+            }
+
+            index += channels;
+            if index >= size {
+                index -= size;
+            }
+        }
+        (-1, 0.0)
+    }
+
+    /// af_loudnorm.c:236. Writes `nb_samples * channels` values to `out`.
+    fn true_peak_limiter(&mut self, out: &mut [f64], nb_samples: i32, channels: i32) {
+        let ceiling = self.target_tp;
+        let mut index = self.limiter_buf_index;
+        let mut smp_cnt: i32 = 0;
+
+        if self.frame_type == FrameType::First {
+            let mut max = 0.;
+            let mut b = 0usize;
+            for _n in 0..1920 {
+                for c in 0..channels as usize {
+                    let v = self.limiter_buf[b + c].abs();
+                    max = if v > max { v } else { max };
+                }
+                b += channels as usize;
+            }
+
+            if max > ceiling {
+                cov!(self.first_clip);
+                self.gain_reduction[1] = ceiling / max;
+                self.limiter_state = LimiterState::Sustain;
+                b = 0;
+
+                for _n in 0..1920 {
+                    for c in 0..channels as usize {
+                        let env = self.gain_reduction[1];
+                        self.limiter_buf[b + c] *= env;
+                    }
+                    b += channels as usize;
+                }
+            }
+        }
+
+        loop {
+            match self.limiter_state {
+                LimiterState::Out => {
+                    let (peak_delta, peak_value) =
+                        self.detect_peak(smp_cnt, nb_samples - smp_cnt, channels);
+                    if peak_delta != -1 {
+                        cov!(self.out_detect);
+                        self.env_cnt = 0;
+                        smp_cnt += peak_delta - self.attack_length;
+                        self.gain_reduction[0] = 1.;
+                        self.gain_reduction[1] = ceiling / peak_value;
+                        self.limiter_state = LimiterState::Attack;
+
+                        self.env_index = self.peak_index - (self.attack_length * channels);
+                        if self.env_index < 0 {
+                            self.env_index += self.limiter_buf_size;
+                        }
+
+                        self.env_index += self.env_cnt * channels;
+                        if self.env_index > self.limiter_buf_size {
+                            self.env_index -= self.limiter_buf_size;
+                        }
+                    } else {
+                        smp_cnt = nb_samples;
+                    }
+                }
+
+                LimiterState::Attack => {
+                    while self.env_cnt < self.attack_length {
+                        for c in 0..channels {
+                            // fma(-(cnt / (len - 1)), gr0 - gr1, gr0)
+                            let ratio = -(self.env_cnt as f64) / (self.attack_length - 1) as f64;
+                            let env = ratio.mul_add(
+                                self.gain_reduction[0] - self.gain_reduction[1],
+                                self.gain_reduction[0],
+                            );
+                            self.limiter_buf[(self.env_index + c) as usize] *= env;
+                        }
+
+                        self.env_index += channels;
+                        if self.env_index >= self.limiter_buf_size {
+                            self.env_index -= self.limiter_buf_size;
+                        }
+
+                        smp_cnt += 1;
+                        if smp_cnt >= nb_samples {
+                            self.env_cnt += 1;
+                            break;
+                        }
+                        self.env_cnt += 1;
+                    }
+
+                    if smp_cnt < nb_samples {
+                        cov!(self.attack_done);
+                        self.env_cnt = 0;
+                        self.attack_length = 1920;
+                        self.limiter_state = LimiterState::Sustain;
+                    }
+                }
+
+                LimiterState::Sustain => {
+                    let (peak_delta, peak_value) = self.detect_peak(smp_cnt, nb_samples, channels);
+                    if peak_delta == -1 {
+                        cov!(self.sustain_none);
+                        self.limiter_state = LimiterState::Release;
+                        self.gain_reduction[0] = self.gain_reduction[1];
+                        self.gain_reduction[1] = 1.;
+                        self.env_cnt = 0;
+                    } else {
+                        let gain_reduction = ceiling / peak_value;
+
+                        if gain_reduction < self.gain_reduction[1] {
+                            cov!(self.sustain_reattack);
+                            self.limiter_state = LimiterState::Attack;
+
+                            self.attack_length = peak_delta;
+                            if self.attack_length <= 1 {
+                                self.attack_length = 2;
+                            }
+
+                            self.gain_reduction[0] = self.gain_reduction[1];
+                            self.gain_reduction[1] = gain_reduction;
+                            self.env_cnt = 0;
+                        } else {
+                            cov!(self.sustain_hold);
+                            self.env_cnt = 0;
+                            while self.env_cnt < peak_delta {
+                                for c in 0..channels {
+                                    let env = self.gain_reduction[1];
+                                    self.limiter_buf[(self.env_index + c) as usize] *= env;
+                                }
+
+                                self.env_index += channels;
+                                if self.env_index >= self.limiter_buf_size {
+                                    self.env_index -= self.limiter_buf_size;
+                                }
+
+                                smp_cnt += 1;
+                                if smp_cnt >= nb_samples {
+                                    self.env_cnt += 1;
+                                    break;
+                                }
+                                self.env_cnt += 1;
+                            }
+                        }
+                    }
+                }
+
+                LimiterState::Release => {
+                    while self.env_cnt < self.release_length {
+                        for c in 0..channels {
+                            // fma(cnt / (len - 1), gr1 - gr0, gr0)
+                            let ratio = self.env_cnt as f64 / (self.release_length - 1) as f64;
+                            let env = ratio.mul_add(
+                                self.gain_reduction[1] - self.gain_reduction[0],
+                                self.gain_reduction[0],
+                            );
+                            self.limiter_buf[(self.env_index + c) as usize] *= env;
+                        }
+
+                        self.env_index += channels;
+                        if self.env_index >= self.limiter_buf_size {
+                            self.env_index -= self.limiter_buf_size;
+                        }
+
+                        smp_cnt += 1;
+                        if smp_cnt >= nb_samples {
+                            self.env_cnt += 1;
+                            break;
+                        }
+                        self.env_cnt += 1;
+                    }
+
+                    if smp_cnt < nb_samples {
+                        cov!(self.release_done);
+                        self.env_cnt = 0;
+                        self.limiter_state = LimiterState::Out;
+                    }
+                }
+            }
+
+            if smp_cnt >= nb_samples {
+                break;
+            }
+        }
+
+        let mut o = 0usize;
+        for _n in 0..nb_samples {
+            for c in 0..channels as usize {
+                out[o + c] = self.limiter_buf[index as usize + c];
+                if out[o + c].abs() > ceiling {
+                    out[o + c] = ceiling * (if out[o + c] < 0. { -1. } else { 1. });
+                }
+            }
+            o += channels as usize;
+            index += channels;
+            if index >= self.limiter_buf_size {
+                index -= self.limiter_buf_size;
+            }
+        }
+    }
+
+    /// `filter_frame()` (af_loudnorm.c:415). The result is queued in
+    /// `self.out`.
+    fn filter_frame(&mut self, input: Chunk) -> Result<()> {
+        let ch = self.channels;
+        let chu = ch as usize;
+        let in_nb = input.nb as i32;
+        let src: &[f64] = &input.data;
+
+        // In C `out = in` if writable (always the case for frames coming from
+        // libavfilter's buffer pool / the flush frame), otherwise a fresh
+        // buffer; the only place where the aliasing is observable is
+        // FINAL_FRAME, handled below.
+        let mut dst: Vec<f64> = if self.frame_type == FrameType::Final {
+            src.to_vec()
+        } else {
+            vec![0.0; src.len()]
+        };
+        let mut out_nb = in_nb;
+
+        let out_pts = self.pts[0];
+        self.pts.copy_within(1..30, 0);
+
+        self.r128_in.add_frames_double(src, input.nb);
+
+        if self.frame_type == FrameType::First && in_nb < frame_size(self.sample_rate, 3000) {
+            let mut global = 0.0;
+            let mut true_peak = 0.0;
+
+            self.r128_in.loudness_global(&mut global);
+            for c in 0..ch {
+                let mut tmp = 0.0;
+                self.r128_in.sample_peak(c as u32, &mut tmp);
+                if c == 0 || tmp > true_peak {
+                    true_peak = tmp;
+                }
+            }
+
+            let offset = libm::exp10((self.target_i - global) / 20.);
+            let offset_tp = true_peak * offset;
+            self.offset = if offset_tp < self.target_tp {
+                offset
+            } else {
+                self.target_tp / true_peak
+            };
+            self.frame_type = FrameType::Linear;
+        }
+
+        match self.frame_type {
+            FrameType::First => {
+                let mut s_off = 0usize;
+                for _n in 0..in_nb {
+                    for c in 0..chu {
+                        self.buf[self.buf_index as usize + c] = src[s_off + c];
+                    }
+                    s_off += chu;
+                    self.buf_index += ch;
+                }
+
+                let mut shortterm = 0.0;
+                self.r128_in.loudness_shortterm(&mut shortterm);
+
+                let env_shortterm = if shortterm < self.measured_thresh {
+                    self.above_threshold = false;
+                    if shortterm <= -70. {
+                        0.
+                    } else {
+                        self.target_i - self.measured_i
+                    }
+                } else {
+                    self.above_threshold = true;
+                    if shortterm <= -70. {
+                        0.
+                    } else {
+                        self.target_i - shortterm
+                    }
+                };
+
+                for n in 0..30 {
+                    self.delta[n] = libm::exp10(env_shortterm / 20.);
+                }
+                self.prev_delta = self.delta[self.index as usize];
+
+                self.buf_index = 0;
+                self.limiter_buf_index = 0;
+
+                for _n in 0..(self.limiter_buf_size / ch) {
+                    for c in 0..chu {
+                        self.limiter_buf[self.limiter_buf_index as usize + c] = self.buf
+                            [self.buf_index as usize + c]
+                            * self.delta[self.index as usize]
+                            * self.offset;
+                    }
+                    self.limiter_buf_index += ch;
+                    if self.limiter_buf_index >= self.limiter_buf_size {
+                        self.limiter_buf_index -= self.limiter_buf_size;
+                    }
+
+                    self.buf_index += ch;
+                }
+
+                let subframe_length = frame_size(self.sample_rate, 100);
+                self.true_peak_limiter(&mut dst, subframe_length, ch);
+                self.r128_out.add_frames_double(
+                    &dst[..subframe_length as usize * chu],
+                    subframe_length as usize,
+                );
+
+                out_nb = subframe_length;
+
+                self.frame_type = FrameType::Inner;
+            }
+
+            FrameType::Inner => {
+                let gain = self.gaussian_filter(if self.index + 10 < 30 {
+                    self.index + 10
+                } else {
+                    self.index + 10 - 30
+                });
+                let gain_next = self.gaussian_filter(if self.index + 11 < 30 {
+                    self.index + 11
+                } else {
+                    self.index + 11 - 30
+                });
+
+                let mut s_off = 0usize;
+                for n in 0..in_nb {
+                    for c in 0..chu {
+                        self.buf[self.prev_buf_index as usize + c] = src[s_off + c];
+                        // gain + (n / nb) * (gain_next - gain): fused.
+                        let ramp = ((n as f64) / (in_nb as f64)).mul_add(gain_next - gain, gain);
+                        self.limiter_buf[self.limiter_buf_index as usize + c] =
+                            self.buf[self.buf_index as usize + c] * ramp * self.offset;
+                    }
+                    s_off += chu;
+
+                    self.limiter_buf_index += ch;
+                    if self.limiter_buf_index >= self.limiter_buf_size {
+                        self.limiter_buf_index -= self.limiter_buf_size;
+                    }
+
+                    self.prev_buf_index += ch;
+                    if self.prev_buf_index >= self.buf_size {
+                        self.prev_buf_index -= self.buf_size;
+                    }
+
+                    self.buf_index += ch;
+                    if self.buf_index >= self.buf_size {
+                        self.buf_index -= self.buf_size;
+                    }
+                }
+
+                let subframe_length = (frame_size(self.sample_rate, 100) - in_nb) * ch;
+                self.limiter_buf_index =
+                    if self.limiter_buf_index + subframe_length < self.limiter_buf_size {
+                        self.limiter_buf_index + subframe_length
+                    } else {
+                        self.limiter_buf_index + subframe_length - self.limiter_buf_size
+                    };
+
+                self.true_peak_limiter(&mut dst, in_nb, ch);
+                self.r128_out.add_frames_double(&dst, input.nb);
+
+                let mut lra = 0.0;
+                let mut global = 0.0;
+                let mut shortterm = 0.0;
+                let mut relative_threshold = 0.0;
+                self.r128_in.loudness_range(&mut lra);
+                self.r128_in.loudness_global(&mut global);
+                self.r128_in.loudness_shortterm(&mut shortterm);
+                self.r128_in.relative_threshold(&mut relative_threshold);
+
+                if !self.above_threshold {
+                    let mut shortterm_out = 0.0;
+
+                    if shortterm > self.measured_thresh {
+                        cov!(self.below_thresh_boost);
+                        self.prev_delta *= 1.0058;
+                    }
+
+                    self.r128_out.loudness_shortterm(&mut shortterm_out);
+                    if shortterm_out >= self.target_i {
+                        self.above_threshold = true;
+                    }
+                }
+
+                if shortterm < relative_threshold || shortterm <= -70. || !self.above_threshold {
+                    cov!(self.delta_hold);
+                    self.delta[self.index as usize] = self.prev_delta;
+                } else {
+                    cov!(self.delta_new);
+                    let env_global = if (shortterm - global).abs() < (self.target_lra / 2.) {
+                        shortterm - global
+                    } else {
+                        cov!(self.lra_clamp);
+                        (self.target_lra / 2.) * (if (shortterm - global) < 0. { -1. } else { 1. })
+                    };
+                    let env_shortterm = self.target_i - shortterm;
+                    self.delta[self.index as usize] =
+                        libm::exp10((env_global + env_shortterm) / 20.);
+                }
+
+                self.prev_delta = self.delta[self.index as usize];
+                self.index += 1;
+                if self.index >= 30 {
+                    self.index -= 30;
+                }
+                self.prev_nb_samples = in_nb;
+            }
+
+            FrameType::Final => {
+                let gain = self.gaussian_filter(if self.index + 10 < 30 {
+                    self.index + 10
+                } else {
+                    self.index + 10 - 30
+                });
+                self.limiter_buf_index = 0;
+                let mut src_index: i32 = 0;
+
+                for _n in 0..(self.limiter_buf_size / ch) {
+                    for c in 0..chu {
+                        self.limiter_buf[self.limiter_buf_index as usize + c] =
+                            src[src_index as usize + c] * gain * self.offset;
+                    }
+                    src_index += ch;
+
+                    self.limiter_buf_index += ch;
+                    if self.limiter_buf_index >= self.limiter_buf_size {
+                        self.limiter_buf_index -= self.limiter_buf_size;
+                    }
+                }
+
+                let subframe_length = frame_size(self.sample_rate, 100);
+                let mut d_off = 0usize;
+                for _i in 0..(in_nb / subframe_length) {
+                    self.true_peak_limiter(&mut dst[d_off..], subframe_length, ch);
+
+                    for _n in 0..subframe_length {
+                        for c in 0..chu {
+                            if src_index < (in_nb * ch) {
+                                self.limiter_buf[self.limiter_buf_index as usize + c] =
+                                    src[src_index as usize + c] * gain * self.offset;
+                            } else {
+                                self.limiter_buf[self.limiter_buf_index as usize + c] = 0.;
+                            }
+                        }
+
+                        if src_index < (in_nb * ch) {
+                            src_index += ch;
+                        }
+
+                        self.limiter_buf_index += ch;
+                        if self.limiter_buf_index >= self.limiter_buf_size {
+                            self.limiter_buf_index -= self.limiter_buf_size;
+                        }
+                    }
+
+                    d_off += subframe_length as usize * chu;
+                }
+
+                self.r128_out.add_frames_double(&dst, input.nb);
+            }
+
+            FrameType::Linear => {
+                for i in 0..input.nb * chu {
+                    dst[i] = src[i] * self.offset;
+                }
+
+                self.r128_out.add_frames_double(&dst, input.nb);
+            }
+        }
+
+        // ff_filter_frame(outlink, out): duration is recomputed there.
+        dst.truncate(out_nb as usize * chu);
+        let duration = rescale_q(
+            out_nb as i64,
+            (1, self.sample_rate as i64),
+            (self.time_base.num as i64, self.time_base.den as i64),
+        );
+        let frame = make_dbl_frame(
+            &self.layout,
+            self.sample_rate,
+            self.time_base,
+            out_pts,
+            duration,
+            out_nb as usize,
+            &dst,
+        )?;
+        self.out.push_back(frame);
+        Ok(())
+    }
+
+    /// `flush_frame()` (af_loudnorm.c:638).
+    fn flush_frame(&mut self) -> Result<()> {
+        if self.frame_type == FrameType::Inner {
+            let ch = self.channels;
+            let chu = ch as usize;
+
+            let mut nb_samples = (self.buf_size / ch) - self.prev_nb_samples;
+            nb_samples -= frame_size(self.sample_rate, 100) - self.prev_nb_samples;
+
+            let mut src = vec![0.0f64; nb_samples as usize * chu];
+
+            let mut offset = ((self.limiter_buf_size / ch) - self.prev_nb_samples) * ch;
+            offset -= (frame_size(self.sample_rate, 100) - self.prev_nb_samples) * ch;
+            self.buf_index = if self.buf_index - offset < 0 {
+                self.buf_index - offset + self.buf_size
+            } else {
+                self.buf_index - offset
+            };
+
+            let mut s_off = 0usize;
+            for _n in 0..nb_samples {
+                for c in 0..chu {
+                    src[s_off + c] = self.buf[self.buf_index as usize + c];
+                }
+                s_off += chu;
+                self.buf_index += ch;
+                if self.buf_index >= self.buf_size {
+                    self.buf_index -= self.buf_size;
+                }
+            }
+
+            self.frame_type = FrameType::Final;
+            self.filter_frame(Chunk {
+                data: src,
+                nb: nb_samples as usize,
+                pts: AV_NOPTS_VALUE,
+            })?;
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------- framework
+
+    /// `ff_inlink_check_available_samples(link, min)` (avfilter.c:1495).
+    fn check_available_samples(&self, min: usize) -> bool {
+        self.queued_samples >= min || (self.status_in && self.queued_samples > 0)
+    }
+
+    /// `ff_framequeue_take`: the head frame (complete part).
+    fn fifo_take(&mut self) -> QFrame {
+        let f = self.fifo.pop_front().expect("fifo not empty");
+        self.queued_samples -= f.nb;
+        self.samples_skipped = false;
+        f
+    }
+
+    /// `ff_framequeue_skip_samples(fq, n, time_base)` (framequeue.c:133).
+    fn fifo_skip_samples(&mut self, n: usize) {
+        let f = self.fifo.front_mut().expect("fifo not empty");
+        assert!(n < f.nb);
+        if f.pts != AV_NOPTS_VALUE {
+            f.pts += rescale_q(
+                n as i64,
+                (1, self.sample_rate as i64),
+                (self.time_base.num as i64, self.time_base.den as i64),
+            );
+        }
+        f.nb -= n;
+        f.off += n;
+        self.queued_samples -= n;
+        self.samples_skipped = true;
+    }
+
+    /// `take_samples()` (avfilter.c:1131).
+    fn take_samples(&mut self, min: usize, max: usize) -> Chunk {
+        let chu = self.channels as usize;
+        let frame0 = &self.fifo[0];
+        if !self.samples_skipped && frame0.nb >= min && frame0.nb <= max {
+            let f = self.fifo_take();
+            return Chunk {
+                data: f.data[f.off * chu..(f.off + f.nb) * chu].to_vec(),
+                nb: f.nb,
+                pts: f.pts,
+            };
+        }
+        let pts = frame0.pts;
+        let mut nb_frames = 0usize;
+        let mut nb_samples = 0usize;
+        let mut idx = 0usize;
+        loop {
+            let fnb = self.fifo[idx].nb;
+            if nb_samples + fnb > max {
+                if nb_samples < min {
+                    nb_samples = max;
+                }
+                break;
+            }
+            nb_samples += fnb;
+            nb_frames += 1;
+            if nb_frames == self.fifo.len() {
+                break;
+            }
+            idx = nb_frames;
+        }
+
+        let mut data = vec![0.0f64; nb_samples * chu];
+        let mut p = 0usize;
+        for _ in 0..nb_frames {
+            let f = self.fifo_take();
+            data[p * chu..(p + f.nb) * chu]
+                .copy_from_slice(&f.data[f.off * chu..(f.off + f.nb) * chu]);
+            p += f.nb;
+        }
+        if p < nb_samples {
+            let n = nb_samples - p;
+            let f = &self.fifo[0];
+            data[p * chu..(p + n) * chu].copy_from_slice(&f.data[f.off * chu..(f.off + n) * chu]);
+            self.fifo_skip_samples(n);
+        }
+        Chunk {
+            data,
+            nb: nb_samples,
+            pts,
+        }
+    }
+
+    /// `ff_inlink_consume_samples()` (avfilter.c:1537).
+    fn consume_samples(&mut self, mut min: usize, max: usize) -> Option<Chunk> {
+        if !self.check_available_samples(min) {
+            return None;
+        }
+        if self.status_in {
+            min = min.min(self.queued_samples);
+        }
+        Some(self.take_samples(min, max))
+    }
+
+    /// `ff_inlink_consume_frame()` (avfilter.c:1517).
+    fn consume_frame(&mut self) -> Option<Chunk> {
+        if self.fifo.is_empty() {
+            return None;
+        }
+        if self.samples_skipped {
+            let n = self.fifo[0].nb;
+            return self.consume_samples(n, n);
+        }
+        let chu = self.channels as usize;
+        let f = self.fifo_take();
+        Some(Chunk {
+            data: f.data[f.off * chu..(f.off + f.nb) * chu].to_vec(),
+            nb: f.nb,
+            pts: f.pts,
+        })
+    }
+
+    /// `activate()` (af_loudnorm.c:682). Returns whether anything happened
+    /// (a frame was consumed or EOF was forwarded), i.e. whether the
+    /// framework would schedule the filter again.
+    fn activate(&mut self) -> Result<bool> {
+        // FF_FILTER_FORWARD_STATUS_BACK(outlink, inlink): the status of the
+        // output link is set once EOF was forwarded; later calls do nothing
+        // (the queued frames, none, would be dropped).
+        if self.status_out {
+            return Ok(false);
+        }
+
+        let mut progress = false;
+        let r = if self.frame_type != FrameType::Linear {
+            let nb_samples = if self.frame_type == FrameType::First {
+                frame_size(self.sample_rate, 3000)
+            } else {
+                frame_size(self.sample_rate, 100)
+            } as usize;
+            self.consume_samples(nb_samples, nb_samples)
+        } else {
+            self.consume_frame()
+        };
+
+        if let Some(input) = r {
+            progress = true;
+            if self.frame_type == FrameType::First {
+                let nb_samples = frame_size(self.sample_rate, 100);
+
+                for i in 0..self.pts.len() {
+                    self.pts[i] = input.pts.wrapping_add(i as i64 * nb_samples as i64);
+                }
+            } else if self.frame_type == FrameType::Linear {
+                self.pts[0] = input.pts;
+            } else {
+                self.pts[29] = input.pts;
+            }
+            self.filter_frame(input)?;
+        }
+
+        // ff_inlink_acknowledge_status: only when the fifo is empty.
+        if self.fifo.is_empty() && self.status_in {
+            self.status_out = true;
+            self.flush_frame()?;
+            progress = true;
+        }
+        Ok(progress)
+    }
+
+    /// Runs `activate()` until the framework would stop scheduling it.
+    fn run(&mut self) -> Result<()> {
+        while self.activate()? {}
+        Ok(())
+    }
+
+    /// Feeds one input frame (packed `dbl`, the layout/rate given to
+    /// [`Loudnorm::new`]) or signals EOF with `None`; processes everything
+    /// that becomes possible. Output frames are collected for [`Loudnorm::pull`].
+    pub fn push(&mut self, frame: Option<&Frame>) -> Result<()> {
+        match frame {
+            Some(f) => {
+                let samples = frame_samples(f, self.channels as usize, self.sample_rate)?;
+                let nb = f.nb_samples();
+                if self.status_in {
+                    return invalid("loudnorm: frame after EOF");
+                }
+                self.fifo.push_back(QFrame {
+                    data: samples.to_vec(),
+                    off: 0,
+                    nb,
+                    pts: f.pts(),
+                });
+                self.queued_samples += nb;
+            }
+            None => self.status_in = true,
+        }
+        self.run()
+    }
+
+    /// Next output frame (packed `dbl`), if any.
+    pub fn pull(&mut self) -> Option<Frame> {
+        self.out.pop_front()
+    }
+
+    /// `uninit()` (af_loudnorm.c:831): the statistics loudnorm prints with
+    /// `print_format=json`; `None` if statistics were not requested.
+    pub fn finish(mut self) -> Option<LoudnormStats> {
+        if !self.print_json {
+            return None;
+        }
+        let ch = self.channels;
+        let (mut lra_in, mut i_in, mut thresh_in) = (0.0, 0.0, 0.0);
+        let (mut lra_out, mut i_out, mut thresh_out) = (0.0, 0.0, 0.0);
+        let (mut tp_in, mut tp_out) = (0.0, 0.0);
+
+        self.r128_in.loudness_range(&mut lra_in);
+        self.r128_in.loudness_global(&mut i_in);
+        self.r128_in.relative_threshold(&mut thresh_in);
+        for c in 0..ch {
+            let mut tmp = 0.0;
+            self.r128_in.sample_peak(c as u32, &mut tmp);
+            if (c == 0) || (tmp > tp_in) {
+                tp_in = tmp;
+            }
+        }
+
+        self.r128_out.loudness_range(&mut lra_out);
+        self.r128_out.loudness_global(&mut i_out);
+        self.r128_out.relative_threshold(&mut thresh_out);
+        for c in 0..ch {
+            let mut tmp = 0.0;
+            self.r128_out.sample_peak(c as u32, &mut tmp);
+            if (c == 0) || (tmp > tp_out) {
+                tp_out = tmp;
+            }
+        }
+
+        Some(LoudnormStats {
+            input_i: c_format("%.2f", i_in),
+            input_tp: c_format("%.2f", 20. * libm::log10(tp_in)),
+            input_lra: c_format("%.2f", lra_in),
+            input_thresh: c_format("%.2f", thresh_in),
+            output_i: c_format("%.2f", i_out),
+            output_tp: c_format("%+.2f", 20. * libm::log10(tp_out)),
+            output_lra: c_format("%.2f", lra_out),
+            output_thresh: c_format("%.2f", thresh_out),
+            normalization_type: if self.frame_type == FrameType::Linear {
+                "linear"
+            } else {
+                "dynamic"
+            }
+            .to_string(),
+            target_offset: c_format("%.2f", self.target_i - i_out),
+        })
+    }
+}
+
+/// `snprintf(buf, .., fmt, v)` with a single `double` conversion, so that
+/// rounding and the spelling of `inf`/`nan` are the C library's.
+fn c_format(fmt: &str, v: f64) -> String {
+    let f = std::ffi::CString::new(fmt).expect("format without NUL");
+    let mut buf = vec![0u8; 512];
+    let n = unsafe {
+        libc::snprintf(
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            f.as_ptr(),
+            v,
+        )
+    };
+    assert!(n >= 0 && (n as usize) < buf.len(), "snprintf failed");
+    buf.truncate(n as usize);
+    String::from_utf8(buf).expect("ASCII")
+}
+
+/// The interleaved `dbl` samples of an audio frame.
+fn frame_samples(f: &Frame, channels: usize, rate: i32) -> Result<&[f64]> {
+    if f.format() != ff::AV_SAMPLE_FMT_DBL {
+        return invalid("loudnorm: input frames must be packed dbl");
+    }
+    if f.channels() != channels || f.sample_rate() != rate {
+        return invalid("loudnorm: input frame layout/rate changed");
+    }
+    let n = f.nb_samples();
+    if n == 0 {
+        return Ok(&[]);
+    }
+    unsafe {
+        let p = *(*f.as_ptr()).extended_data as *const f64;
+        Ok(std::slice::from_raw_parts(p, n * channels))
+    }
+}
+
+/// Builds a packed `dbl` audio frame (`ff_get_audio_buffer` + props).
+pub fn make_dbl_frame(
+    layout: &ChannelLayout,
+    rate: i32,
+    time_base: ff::AVRational,
+    pts: i64,
+    duration: i64,
+    nb: usize,
+    data: &[f64],
+) -> Result<Frame> {
+    let ch = layout.nb_channels();
+    assert_eq!(data.len(), nb * ch);
+    let mut f = Frame::new();
+    unsafe {
+        let p = f.as_mut_ptr();
+        (*p).format = ff::AV_SAMPLE_FMT_DBL;
+        (*p).nb_samples = nb as i32;
+        (*p).sample_rate = rate;
+        check(
+            ff::av_channel_layout_copy(&mut (*p).ch_layout, layout.as_ptr()),
+            || "av_channel_layout_copy".into(),
+        )?;
+        check(ff::av_frame_get_buffer(p, 0), || {
+            "av_frame_get_buffer".into()
+        })?;
+        std::ptr::copy_nonoverlapping(
+            data.as_ptr() as *const u8,
+            *(*p).extended_data,
+            data.len() * 8,
+        );
+    }
+    f.set_pts(pts);
+    f.set_duration(duration);
+    f.set_time_base(time_base);
+    Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cref_impl::CRef;
+    use super::*;
+    use crate::av::Recv;
+    use crate::graph::{LoudnormGraph, SinkSpec};
+    use crate::params::Measured;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    macro_rules! require_cref {
+        () => {
+            if !fastloud_cref::AVAILABLE {
+                eprintln!("fastloud-cref not available, skipping");
+                return;
+            }
+        };
+    }
+
+    // ------------------------------------------------------------ sources
+
+    fn default_layout(ch: usize) -> ChannelLayout {
+        let mut l = ff::AVChannelLayout::default();
+        unsafe { ff::av_channel_layout_default(&mut l, ch as i32) };
+        ChannelLayout(l)
+    }
+
+    /// xorshift64* uniform in [-1, 1).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            let v = self.0.wrapping_mul(0x2545F4914F6CDD1D);
+            (v >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (((self.next() + 1.0) / 2.0 * n as f64) as usize).min(n - 1)
+        }
+    }
+
+    /// Synthetic programme: sines + noise with a slowly varying level that
+    /// includes loud bursts (limiter), quiet stretches and optional digital
+    /// silence. Interleaved, `secs` seconds.
+    fn synth(ch: usize, rate: i32, secs: f64, seed: u64, kind: Synth) -> Vec<f64> {
+        let n = (secs * rate as f64) as usize;
+        let mut rng = Rng(seed | 1);
+        let mut v = Vec::with_capacity(n * ch);
+        for i in 0..n {
+            let t = i as f64 / rate as f64;
+            let env = match kind {
+                Synth::Silence => 0.0,
+                Synth::Steady => 0.2,
+                Synth::Music => {
+                    // 0.5 s bursts every 4 s, level wobble, quiet start.
+                    let wob = 0.35 + 0.3 * (t * 0.37).sin();
+                    let burst = if (t % 4.0) < 0.5 { 2.2 } else { 1.0 };
+                    let ramp = (t / 6.0).min(1.0);
+                    wob * burst * (0.15 + 0.85 * ramp)
+                }
+                Synth::QuietThenLoud => {
+                    if t < secs / 2.0 {
+                        0.003
+                    } else {
+                        0.5
+                    }
+                }
+                Synth::Clipping => 1.0,
+            };
+            for c in 0..ch {
+                let f0 = 110.0 * (c as f64 + 1.0);
+                let tone = (2.0 * std::f64::consts::PI * f0 * t).sin()
+                    + 0.5 * (2.0 * std::f64::consts::PI * f0 * 7.3 * t).sin();
+                let x = env * (0.6 * tone + 0.4 * rng.next());
+                v.push(x);
+            }
+        }
+        v
+    }
+
+    #[derive(Clone, Copy)]
+    enum Synth {
+        Silence,
+        Steady,
+        Music,
+        QuietThenLoud,
+        Clipping,
+    }
+
+    /// Cuts `data` (interleaved) into frames of the given size pattern
+    /// (cycled), pts in `tb` from `pts0` (contiguous, rescaled).
+    #[derive(Clone)]
+    struct Framing {
+        sizes: Vec<usize>,
+        tb: ff::AVRational,
+        pts0: i64,
+    }
+
+    impl Framing {
+        fn fixed(n: usize) -> Self {
+            Framing {
+                sizes: vec![n],
+                tb: ff::av_make_q(1, 192_000),
+                pts0: 0,
+            }
+        }
+        fn with_tb(mut self, tb: (i32, i32), pts0: i64) -> Self {
+            self.tb = ff::av_make_q(tb.0, tb.1);
+            self.pts0 = pts0;
+            self
+        }
+        fn rate_tb(mut self, rate: i32) -> Self {
+            self.tb = ff::av_make_q(1, rate);
+            self
+        }
+    }
+
+    /// Iterator of `dbl` frames over an interleaved buffer.
+    struct VecSource {
+        data: Vec<f64>,
+        ch: usize,
+        rate: i32,
+        layout: ChannelLayout,
+        fr: Framing,
+        pos: usize,
+        k: usize,
+    }
+
+    impl VecSource {
+        fn new(data: Vec<f64>, ch: usize, rate: i32, fr: Framing) -> Self {
+            VecSource {
+                data,
+                ch,
+                rate,
+                layout: default_layout(ch),
+                fr,
+                pos: 0,
+                k: 0,
+            }
+        }
+    }
+
+    impl Iterator for VecSource {
+        type Item = Frame;
+        fn next(&mut self) -> Option<Frame> {
+            let total = self.data.len() / self.ch;
+            if self.pos >= total {
+                return None;
+            }
+            let want = self.fr.sizes[self.k % self.fr.sizes.len()];
+            self.k += 1;
+            let n = want.min(total - self.pos);
+            let pts = self.fr.pts0
+                + rescale_q(
+                    self.pos as i64,
+                    (1, self.rate as i64),
+                    (self.fr.tb.num as i64, self.fr.tb.den as i64),
+                );
+            let f = make_dbl_frame(
+                &self.layout,
+                self.rate,
+                self.fr.tb,
+                pts,
+                0,
+                n,
+                &self.data[self.pos * self.ch..(self.pos + n) * self.ch],
+            )
+            .unwrap();
+            self.pos += n;
+            Some(f)
+        }
+    }
+
+    // ------------------------------------------------------------ harness
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn stats_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "fastloud-ln-test-{}-{}.json",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[derive(Default, Debug)]
+    struct Report {
+        out_frames: usize,
+        out_samples: u64,
+        stats: Option<LoudnormStats>,
+        cov: Cov,
+    }
+
+    fn frame_bytes(f: &Frame) -> Vec<u8> {
+        let mut v = Vec::new();
+        f.append_packed_bytes(&mut v);
+        v
+    }
+
+    fn compare_frames(ctx: &str, k: usize, a: &Frame, b: &Frame) {
+        assert_eq!(
+            a.nb_samples(),
+            b.nb_samples(),
+            "{ctx}: frame {k} nb_samples"
+        );
+        assert_eq!(a.pts(), b.pts(), "{ctx}: frame {k} pts");
+        assert_eq!(a.duration(), b.duration(), "{ctx}: frame {k} duration");
+        let (x, y) = (frame_bytes(a), frame_bytes(b));
+        if x != y {
+            let i = x.iter().zip(&y).position(|(p, q)| p != q).unwrap();
+            panic!(
+                "{ctx}: frame {k} ({} samples) differs at byte {i} (sample {})",
+                a.nb_samples(),
+                i / 8
+            );
+        }
+    }
+
+    /// Runs the real libavfilter loudnorm and the port on the same frames and
+    /// compares everything. `tb`: time base of the input frames.
+    fn diff_run(
+        ctx: &str,
+        params: &LoudnormParams,
+        tb: ff::AVRational,
+        source: impl Iterator<Item = Frame>,
+    ) -> Report {
+        let mut source = source.peekable();
+        let first = source.peek().expect("no input frames");
+        let rate_in = first.sample_rate();
+        let layout = default_layout(first.channels());
+        let rate = input_sample_rate(params, rate_in);
+        assert_eq!(rate, rate_in, "{ctx}: test feeds the wrong rate");
+        let path = stats_path();
+        let mut graph = LoudnormGraph::new(
+            first,
+            tb,
+            params,
+            &SinkSpec {
+                sample_fmts: Some(vec![ff::AV_SAMPLE_FMT_DBL]),
+                sample_rate: Some(rate),
+                ch_layout: None,
+            },
+            Some(&path),
+        )
+        .unwrap();
+        let mut ln = Loudnorm::<CRef>::new(params, true, &layout, rate, tb).unwrap();
+
+        let mut rep = Report::default();
+        let mut gq: VecDeque<Frame> = VecDeque::new();
+        let mut k = 0usize;
+        let mut out = Frame::new();
+
+        let mut drain = |graph: &mut LoudnormGraph,
+                         ln: &mut Loudnorm<CRef>,
+                         gq: &mut VecDeque<Frame>,
+                         rep: &mut Report,
+                         k: &mut usize| {
+            while let Recv::Got = graph.pull(&mut out).unwrap() {
+                gq.push_back(out.take());
+            }
+            while let Some(m) = ln.pull() {
+                let g = gq
+                    .pop_front()
+                    .unwrap_or_else(|| panic!("{ctx}: port produced frame {k} before libavfilter"));
+                compare_frames(ctx, *k, &g, &m);
+                rep.out_frames += 1;
+                rep.out_samples += m.nb_samples() as u64;
+                *k += 1;
+            }
+        };
+
+        for f in source {
+            graph.push_ref(&f).unwrap();
+            ln.push(Some(&f)).unwrap();
+            drain(&mut graph, &mut ln, &mut gq, &mut rep, &mut k);
+        }
+        graph.push(None).unwrap();
+        ln.push(None).unwrap();
+        drain(&mut graph, &mut ln, &mut gq, &mut rep, &mut k);
+        assert!(
+            gq.is_empty(),
+            "{ctx}: libavfilter produced {} more frames",
+            gq.len()
+        );
+
+        let gs = graph.finish().unwrap().expect("graph stats");
+        rep.cov = ln.cov.clone();
+        let ms = ln.finish().expect("port stats");
+        assert_eq!(gs, ms, "{ctx}: statistics");
+        rep.stats = Some(ms);
+        eprintln!(
+            "  ok {ctx}: {} frames, {} samples, {} / in {} out {} LRA {}->{}",
+            rep.out_frames,
+            rep.out_samples,
+            rep.stats.as_ref().unwrap().normalization_type,
+            rep.stats.as_ref().unwrap().input_i,
+            rep.stats.as_ref().unwrap().output_i,
+            rep.stats.as_ref().unwrap().input_lra,
+            rep.stats.as_ref().unwrap().output_lra,
+        );
+        rep
+    }
+
+    fn p(i: f64, lra: f64, tp: f64) -> LoudnormParams {
+        LoudnormParams {
+            target_i: i,
+            target_lra: lra,
+            target_tp: tp,
+            ..Default::default()
+        }
+    }
+
+    fn run_synth(
+        ctx: &str,
+        params: &LoudnormParams,
+        ch: usize,
+        secs: f64,
+        kind: Synth,
+        fr: Framing,
+    ) -> Report {
+        let rate = input_sample_rate(params, 48_000);
+        let rate = if rate == 192_000 { 192_000 } else { 48_000 };
+        let fr = if fr.tb.den == 192_000 && rate != 192_000 {
+            fr.rate_tb(rate)
+        } else {
+            fr
+        };
+        let data = synth(ch, rate, secs, 0x1234_5678 + ch as u64, kind);
+        let tb = fr.tb;
+        diff_run(ctx, params, tb, VecSource::new(data, ch, rate, fr))
+    }
+
+    // -------------------------------------------------------------- tests
+
+    #[test]
+    fn unit_helpers() {
+        assert_eq!(frame_size(192_000, 3000), 576_000);
+        assert_eq!(frame_size(192_000, 100), 19_200);
+        assert_eq!(frame_size(192_000, 210), 40_320);
+        assert_eq!(frame_size(192_000, 10), 1_920);
+        assert_eq!(frame_size(44_100, 100), 4_410);
+        assert_eq!(frame_size(11_025, 100), 1_104);
+        assert_eq!(rescale_q(5, (1, 192_000), (1, 1000)), 0);
+        assert_eq!(rescale_q(96_000, (1, 192_000), (1, 1000)), 500);
+        assert_eq!(rescale_q(288, (1, 192_000), (1, 1000)), 2);
+        assert_eq!(rescale_q(-288, (1, 192_000), (1, 1000)), -2);
+        assert_eq!(c_format("%.2f", f64::NEG_INFINITY), "-inf");
+        assert_eq!(c_format("%+.2f", -0.004), "-0.00");
+        assert_eq!(c_format("%.2f", f64::INFINITY), "inf");
+        let lin = LoudnormParams {
+            measured: Some(Measured {
+                i: "-30.00".into(),
+                lra: "5.00".into(),
+                tp: "-10.00".into(),
+                thresh: "-40.00".into(),
+                offset: "0.0".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(lin.expects_linear());
+        assert_eq!(input_sample_rate(&lin, 44_100), 44_100);
+        assert_eq!(
+            input_sample_rate(&LoudnormParams::default(), 44_100),
+            192_000
+        );
+    }
+
+    #[test]
+    fn dynamic_targets() {
+        require_cref!();
+        for (i, lra, tp) in [(-24., 7., -2.), (-16., 11., -1.5), (-14., 5., -1.)] {
+            for kind in [Synth::Music, Synth::QuietThenLoud] {
+                let name = format!("dyn I{i} LRA{lra} TP{tp}");
+                run_synth(&name, &p(i, lra, tp), 2, 24.0, kind, Framing::fixed(19_200));
+            }
+        }
+    }
+
+    #[test]
+    fn limiter_heavy() {
+        require_cref!();
+        // Hot, clipping-level input driven far over the ceiling.
+        run_synth(
+            "clipping",
+            &p(-5., 20., -9.),
+            2,
+            12.0,
+            Synth::Clipping,
+            Framing::fixed(4096),
+        );
+        run_synth(
+            "hot -9 TP",
+            &p(-10., 3., -9.),
+            2,
+            15.0,
+            Synth::Music,
+            Framing::fixed(4096),
+        );
+        run_synth(
+            "tp 0",
+            &p(-8., 8., 0.),
+            2,
+            15.0,
+            Synth::Music,
+            Framing::fixed(4096),
+        );
+    }
+
+    #[test]
+    fn branch_coverage() {
+        require_cref!();
+        // Synthetic programmes that walk every limiter state and gain path.
+        let mut total = Cov::default();
+        let mut add = |c: &Cov| {
+            total.first_clip += c.first_clip;
+            total.out_detect += c.out_detect;
+            total.attack_done += c.attack_done;
+            total.sustain_none += c.sustain_none;
+            total.sustain_reattack += c.sustain_reattack;
+            total.sustain_hold += c.sustain_hold;
+            total.release_done += c.release_done;
+            total.below_thresh_boost += c.below_thresh_boost;
+            total.delta_hold += c.delta_hold;
+            total.delta_new += c.delta_new;
+            total.lra_clamp += c.lra_clamp;
+            total.detect_rejected += c.detect_rejected;
+        };
+        for (params, kind) in [
+            (p(-5., 20., -9.), Synth::Clipping),
+            (p(-10., 3., -9.), Synth::Music),
+            (p(-14., 5., -1.), Synth::Music),
+            (p(-16., 11., -1.5), Synth::QuietThenLoud),
+            (p(-24., 1., -2.), Synth::Music),
+            (
+                // pass-2 style dynamic run whose first 3 s lie below measured_thresh
+                LoudnormParams {
+                    measured: Some(Measured {
+                        i: "-30.00".into(),
+                        lra: "5.00".into(),
+                        tp: "-10.00".into(),
+                        thresh: "-20.00".into(),
+                        offset: "0.00".into(),
+                    }),
+                    linear: false,
+                    ..p(-16., 11., -1.5)
+                },
+                Synth::QuietThenLoud,
+            ),
+        ] {
+            let r = run_synth("cov", &params, 2, 20.0, kind, Framing::fixed(19_200));
+            add(&r.cov);
+        }
+        eprintln!("coverage: {total:?}");
+        assert!(total.first_clip > 0, "first-frame clip");
+        assert!(total.out_detect > 0, "OUT -> ATTACK");
+        assert!(total.attack_done > 0, "ATTACK -> SUSTAIN");
+        assert!(total.sustain_none > 0, "SUSTAIN -> RELEASE");
+        assert!(total.sustain_reattack > 0, "SUSTAIN -> ATTACK");
+        assert!(total.release_done > 0, "RELEASE -> OUT");
+        assert!(total.delta_new > 0 && total.delta_hold > 0);
+        assert!(total.below_thresh_boost > 0, "prev_delta *= 1.0058");
+        assert!(total.lra_clamp > 0, "env_global clamped to LRA/2");
+        assert!(
+            total.detect_rejected > 0,
+            "detect_peak look-ahead rejection"
+        );
+    }
+
+    #[test]
+    fn channel_layouts() {
+        require_cref!();
+        for ch in [1usize, 2, 6, 8] {
+            run_synth(
+                &format!("{ch}ch"),
+                &p(-23., 7., -2.),
+                ch,
+                9.0,
+                Synth::Music,
+                Framing::fixed(19_200),
+            );
+        }
+        for dm in [false, true] {
+            let params = LoudnormParams {
+                dual_mono: dm,
+                ..p(-23., 7., -2.)
+            };
+            run_synth(
+                &format!("mono dual_mono={dm}"),
+                &params,
+                1,
+                9.0,
+                Synth::Music,
+                Framing::fixed(6144),
+            );
+            // linear short path too
+            run_synth(
+                &format!("mono short dual_mono={dm}"),
+                &params,
+                1,
+                1.0,
+                Synth::Music,
+                Framing::fixed(6144),
+            );
+        }
+    }
+
+    #[test]
+    fn short_inputs() {
+        require_cref!();
+        let one = 1.0 / 192_000.0;
+        for secs in [
+            0.0005,
+            0.1,
+            0.5,
+            2.9,
+            2.99,
+            3.0 - one,
+            3.0,
+            3.0 + one,
+            3.05,
+            3.1,
+            3.1 + one,
+            3.2,
+            3.25,
+            3.3,
+            3.5,
+            4.0,
+            4.0 + 5.0 * one,
+            5.0,
+        ] {
+            for fr in [
+                Framing::fixed(19_200),
+                Framing::fixed(1536),
+                Framing::fixed(1 << 30),
+            ] {
+                run_synth(
+                    &format!("short {secs}s fr{}", fr.sizes[0]),
+                    &p(-24., 7., -2.),
+                    2,
+                    secs,
+                    Synth::Music,
+                    fr,
+                );
+            }
+        }
+        // quiet input: exercises the above_threshold == 0 path
+        run_synth(
+            "short quiet",
+            &p(-16., 11., -1.5),
+            2,
+            6.0,
+            Synth::QuietThenLoud,
+            Framing::fixed(7777),
+        );
+    }
+
+    #[test]
+    fn silence_and_inf_stats() {
+        require_cref!();
+        for secs in [0.3, 3.0, 8.0] {
+            let r = run_synth(
+                &format!("silence {secs}"),
+                &p(-24., 7., -2.),
+                2,
+                secs,
+                Synth::Silence,
+                Framing::fixed(19_200),
+            );
+            assert_eq!(r.stats.unwrap().input_i, "-inf");
+        }
+        run_synth(
+            "steady",
+            &p(-24., 7., -2.),
+            2,
+            8.0,
+            Synth::Steady,
+            Framing::fixed(19_200),
+        );
+    }
+
+    #[test]
+    fn upstream_framing() {
+        require_cref!();
+        let params = p(-16., 11., -1.5);
+        let mut rng = Rng(99);
+        let random: Vec<usize> = (0..64).map(|_| 1 + rng.below(30_000)).collect();
+        let tiny: Vec<usize> = (0..64).map(|_| 1 + rng.below(40)).collect();
+        let framings: Vec<(&str, Framing)> = vec![
+            ("1536", Framing::fixed(1536)),
+            ("4096", Framing::fixed(4096)),
+            ("19200", Framing::fixed(19_200)),
+            ("odd 12345", Framing::fixed(12_345)),
+            (
+                "random",
+                Framing {
+                    sizes: random.clone(),
+                    ..Framing::fixed(1)
+                },
+            ),
+            (
+                "tiny",
+                Framing {
+                    sizes: tiny,
+                    ..Framing::fixed(1)
+                },
+            ),
+            (
+                "big+small",
+                Framing {
+                    sizes: vec![600_000, 3, 1_000_000, 17],
+                    ..Framing::fixed(1)
+                },
+            ),
+            ("3s", Framing::fixed(576_000)),
+            ("huge", Framing::fixed(1 << 30)),
+            (
+                "tb 1/1000 + pts offset",
+                Framing {
+                    sizes: random.clone(),
+                    ..Framing::fixed(1)
+                }
+                .with_tb((1, 1000), 777),
+            ),
+            (
+                "tb 1/90000",
+                Framing::fixed(31_337).with_tb((1, 90_000), -5),
+            ),
+            (
+                "tb 1/44100 odd",
+                Framing {
+                    sizes: random,
+                    ..Framing::fixed(1)
+                }
+                .with_tb((1, 44_100), 12_345_678_901),
+            ),
+        ];
+        for (name, fr) in framings {
+            run_synth(
+                &format!("framing {name}"),
+                &params,
+                2,
+                14.0,
+                Synth::Music,
+                fr,
+            );
+        }
+    }
+
+    #[test]
+    fn offset_and_pass2_dynamic() {
+        require_cref!();
+        // explicit offset, no measurements
+        let params = LoudnormParams {
+            offset: Some(3.5),
+            ..p(-20., 7., -2.)
+        };
+        run_synth(
+            "offset 3.5",
+            &params,
+            2,
+            12.0,
+            Synth::Music,
+            Framing::fixed(19_200),
+        );
+        let params = LoudnormParams {
+            offset: Some(-6.0),
+            ..p(-20., 7., -2.)
+        };
+        run_synth(
+            "offset -6",
+            &params,
+            2,
+            12.0,
+            Synth::Music,
+            Framing::fixed(5000),
+        );
+
+        // pass 1 -> pass 2 with linear=false: dynamic with measured_thresh set
+        let base = p(-18., 9., -1.5);
+        let r1 = run_synth(
+            "pass1",
+            &base,
+            2,
+            14.0,
+            Synth::Music,
+            Framing::fixed(19_200),
+        );
+        let m = Measured::from_stats(r1.stats.as_ref().unwrap()).expect("finite stats");
+        let params = LoudnormParams {
+            measured: Some(m.clone()),
+            linear: false,
+            ..base.clone()
+        };
+        assert!(!params.expects_linear());
+        let r2 = run_synth(
+            "pass2 dynamic",
+            &params,
+            2,
+            14.0,
+            Synth::Music,
+            Framing::fixed(19_200),
+        );
+        assert_eq!(r2.stats.unwrap().normalization_type, "dynamic");
+        // Quiet start so shortterm < measured_thresh in the first frame.
+        let m2 = Measured {
+            thresh: "-20.00".into(),
+            ..m.clone()
+        };
+        let params = LoudnormParams {
+            measured: Some(m2),
+            linear: false,
+            ..base.clone()
+        };
+        run_synth(
+            "pass2 dynamic, high thresh",
+            &params,
+            2,
+            14.0,
+            Synth::QuietThenLoud,
+            Framing::fixed(19_200),
+        );
+        // measured but not linear-eligible (offset_tp > target) -> dynamic
+        let m3 = Measured {
+            tp: "-0.50".into(),
+            ..m
+        };
+        let params = LoudnormParams {
+            measured: Some(m3),
+            ..base
+        };
+        assert!(!params.expects_linear());
+        run_synth(
+            "pass2 ineligible",
+            &params,
+            2,
+            14.0,
+            Synth::Music,
+            Framing::fixed(19_200),
+        );
+    }
+
+    #[test]
+    fn linear_mode() {
+        require_cref!();
+        let linear = |i: &str, lra: &str, tp: &str, th: &str, off: &str, ti: f64| LoudnormParams {
+            measured: Some(Measured {
+                i: i.into(),
+                lra: lra.into(),
+                tp: tp.into(),
+                thresh: th.into(),
+                offset: off.into(),
+            }),
+            ..p(ti, 7., -2.)
+        };
+        let cases = [
+            linear("-30.00", "5.00", "-10.00", "-40.00", "0.30", -24.),
+            linear("-27.35", "3.10", "-8.00", "-37.50", "-0.10", -23.),
+            linear("-16.00", "6.00", "-5.00", "-26.50", "0.00", -23.),
+        ];
+        for (k, params) in cases.iter().enumerate() {
+            assert!(params.expects_linear());
+            for ch in [1usize, 2, 6] {
+                for fr in [
+                    Framing::fixed(1536),
+                    Framing::fixed(4096),
+                    Framing {
+                        sizes: vec![1, 7, 1000, 48_000],
+                        ..Framing::fixed(1)
+                    },
+                    Framing::fixed(1 << 30),
+                ] {
+                    let r = run_synth(
+                        &format!("linear#{k} {ch}ch fr{}", fr.sizes[0]),
+                        params,
+                        ch,
+                        10.0,
+                        Synth::Music,
+                        fr,
+                    );
+                    assert_eq!(r.stats.unwrap().normalization_type, "linear");
+                }
+            }
+        }
+        // 44.1 kHz and odd rate: frame_size() differs
+        let params = &cases[0];
+        for rate in [44_100, 8000] {
+            let data = synth(2, rate, 6.0, 5, Synth::Music);
+            diff_run(
+                &format!("linear {rate} Hz"),
+                params,
+                ff::av_make_q(1, rate),
+                VecSource::new(data, 2, rate, Framing::fixed(1000).rate_tb(rate)),
+            );
+        }
+    }
+
+    // ---------------------------------------------------------- real audio
+
+    /// Decodes a clip and converts it with libavfilter (`aresample`) to
+    /// `dbl` at `rate`, frame by frame, exactly as the full chain would feed
+    /// loudnorm.
+    struct ClipSource {
+        input: crate::av::InputFile,
+        si: usize,
+        dec: crate::av::Decoder,
+        pkt_tb: ff::AVRational,
+        conv: Option<LoudnormGraph>,
+        rate: i32,
+        limit: u64,
+        read: u64,
+        flushed: bool,
+        eof_in: bool,
+        pkt: crate::av::Packet,
+        queue: VecDeque<Frame>,
+        pts_base: i64,
+    }
+
+    fn clip_path(name: &str) -> Option<PathBuf> {
+        let p = PathBuf::from("/Users/domy/FastLoud/work/clips").join(format!("{name}-120s.mkv"));
+        p.exists().then_some(p)
+    }
+
+    impl ClipSource {
+        fn open(path: &std::path::Path, rate: i32, secs: f64) -> Self {
+            use crate::av::{CodecParams, Decoder, InputFile, Packet};
+            let input = InputFile::open(path).unwrap();
+            let si = (0..input.nb_streams())
+                .find(|&i| input.stream_type(i) == ff::AVMEDIA_TYPE_AUDIO)
+                .unwrap();
+            let mut input = input;
+            input.discard_all_except(&[si]);
+            let par = unsafe { CodecParams::copy_from((*input.stream(si)).codecpar).unwrap() };
+            let pkt_tb = input.stream_time_base(si);
+            let dec = Decoder::new(&par, pkt_tb).unwrap();
+            ClipSource {
+                input,
+                si,
+                dec,
+                pkt_tb,
+                conv: None,
+                rate,
+                limit: (secs * 48_000.0) as u64,
+                read: 0,
+                flushed: false,
+                eof_in: false,
+                pkt: Packet::new(),
+                queue: VecDeque::new(),
+                pts_base: 0,
+            }
+        }
+
+        fn feed(&mut self, f: Option<&mut Frame>) {
+            if self.conv.is_none() {
+                let f = f.as_ref().expect("first frame");
+                let tb = ff::av_make_q(1, f.sample_rate());
+                self.conv = Some(
+                    LoudnormGraph::convert(
+                        f,
+                        tb,
+                        &SinkSpec {
+                            sample_fmts: Some(vec![ff::AV_SAMPLE_FMT_DBL]),
+                            sample_rate: Some(self.rate),
+                            ch_layout: None,
+                        },
+                    )
+                    .unwrap(),
+                );
+            }
+            let conv = self.conv.as_mut().unwrap();
+            conv.push(f).unwrap();
+            let mut out = Frame::new();
+            while let Recv::Got = conv.pull(&mut out).unwrap() {
+                self.queue.push_back(out.take());
+            }
+        }
+
+        fn time_base(&self) -> ff::AVRational {
+            ff::av_make_q(1, self.rate)
+        }
+    }
+
+    impl Iterator for ClipSource {
+        type Item = Frame;
+        fn next(&mut self) -> Option<Frame> {
+            while self.queue.is_empty() {
+                if self.flushed {
+                    return None;
+                }
+                let mut frame = Frame::new();
+                // decode more
+                let mut produced = false;
+                if !self.eof_in {
+                    use crate::av::Recv;
+                    // drain decoder first
+                    loop {
+                        match self.dec.receive(&mut frame).unwrap() {
+                            Recv::Got => {
+                                frame.set_pts(self.pts_base);
+                                self.pts_base += frame.nb_samples() as i64;
+                                self.read += frame.nb_samples() as u64;
+                                self.feed(Some(&mut frame));
+                                produced = true;
+                                if self.read >= self.limit {
+                                    self.eof_in = true;
+                                }
+                                break;
+                            }
+                            Recv::Again => {
+                                let got = self.input.read(&mut self.pkt).unwrap();
+                                if got && self.pkt.stream_index() != self.si {
+                                    self.pkt.unref();
+                                    continue;
+                                }
+                                self.dec.send(if got { Some(&self.pkt) } else { None });
+                                if got {
+                                    self.pkt.unref();
+                                }
+                            }
+                            Recv::Eof => {
+                                self.eof_in = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = self.pkt_tb;
+                if !produced && self.eof_in {
+                    self.feed(None);
+                    self.flushed = true;
+                }
+            }
+            self.queue.pop_front()
+        }
+    }
+
+    fn real_case(clip: &str, params: &LoudnormParams, secs: f64, name: &str) -> Option<Report> {
+        let path = clip_path(clip)?;
+        let rate = input_sample_rate(params, 48_000);
+        let src = ClipSource::open(&path, rate, secs);
+        let tb = src.time_base();
+        Some(diff_run(&format!("{clip} {name}"), params, tb, src))
+    }
+
+    #[test]
+    fn real_audio_dynamic() {
+        require_cref!();
+        let mut any = false;
+        for clip in ["testmovie1", "testmovie2", "testmovie3"] {
+            for (i, lra, tp) in [(-24., 7., -2.), (-16., 11., -1.5), (-14., 5., -1.)] {
+                any |=
+                    real_case(clip, &p(i, lra, tp), 30.0, &format!("{i}/{lra}/{tp} 30s")).is_some();
+            }
+        }
+        if !any {
+            eprintln!("no clips available, skipped");
+        }
+    }
+
+    #[test]
+    fn real_audio_120s() {
+        require_cref!();
+        real_case("testmovie1", &p(-23., 7., -1.), 120.0, "120s");
+    }
+
+    #[test]
+    fn real_audio_two_pass() {
+        require_cref!();
+        for clip in ["testmovie2", "testmovie3"] {
+            let base = p(-30., 11., -1.5);
+            let Some(r1) = real_case(clip, &base, 30.0, "pass1 dynamic") else {
+                continue;
+            };
+            let st = r1.stats.unwrap();
+            let Some(m) = Measured::from_stats(&st) else {
+                continue;
+            };
+            // linear (48 kHz) when eligible, else exercise dynamic pass 2
+            let params = LoudnormParams {
+                measured: Some(m.clone()),
+                ..base.clone()
+            };
+            eprintln!("  {clip}: expects_linear = {}", params.expects_linear());
+            real_case(clip, &params, 30.0, "pass2 (linear if eligible)");
+            let params = LoudnormParams {
+                measured: Some(m),
+                linear: false,
+                ..base
+            };
+            real_case(clip, &params, 30.0, "pass2 dynamic");
+        }
+    }
+}
