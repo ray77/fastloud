@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 const WORKER_QUEUE: usize = 48;
 /// Packets queued for the muxer.
 const MUX_QUEUE: usize = 256;
+/// Filtered frames queued per encoder thread.
+const ENCODER_QUEUE: usize = 32;
 
 // ------------------------------------------------------------ public API ---
 
@@ -162,17 +164,17 @@ enum MuxMsg {
 enum Sink {
     /// Analysis: output frames are discarded.
     Discard,
-    /// Re-encode and send packets to the muxer.
+    /// Re-encode and send packets to the muxer. The encoder runs on its own
+    /// thread ([`EncodeStage`]), like in the ffmpeg CLI, so encoding overlaps
+    /// with decoding and filtering.
     Encode {
         codec: *const ff::AVCodec,
-        bit_rate: i64,
         sample_rate: Option<i32>,
-        global_header: bool,
         out_index: usize,
-        tx: Sender<MuxMsg>,
-        encoder: Option<Encoder>,
-        /// Re-slicing to the encoder frame size (CLI sync queue).
-        slicer: Option<Slicer>,
+        /// Moved to the encoder thread when the worker starts.
+        stage: Option<EncodeStage>,
+        /// Frames (with the decoder's `bits_per_raw_sample`) to the encoder thread.
+        to_enc: Option<Sender<(Frame, i32)>>,
         next_pts: i64,
         /// Filter output / encoder time base (`1/sample_rate`, as in the CLI).
         tb: ff::AVRational,
@@ -209,7 +211,6 @@ struct Worker {
     output_pcm: Option<String>,
     frame: Frame,
     out: Frame,
-    pkt: Packet,
 }
 
 static STATS_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -226,6 +227,42 @@ pub(crate) fn stats_tmp_path(stream: usize) -> PathBuf {
 
 impl Worker {
     fn run(mut self, rx: Receiver<Packet>) -> Result<StreamResult> {
+        let stage = match &mut self.sink {
+            Sink::Encode { stage, .. } => stage.take(),
+            _ => None,
+        };
+        let Some(stage) = stage else {
+            return self.run_stream(rx);
+        };
+        let name = format!("encode-{}", self.input_index);
+        std::thread::scope(|s| {
+            let (ftx, frx) = bounded::<(Frame, i32)>(ENCODER_QUEUE);
+            if let Sink::Encode { to_enc, .. } = &mut self.sink {
+                *to_enc = Some(ftx);
+            }
+            let h = std::thread::Builder::new()
+                .name(name)
+                .spawn_scoped(s, move || stage.run(frx))?;
+            let res = self.run_stream(rx);
+            // Close the queue (also on error) so the encoder thread ends.
+            if let Sink::Encode { to_enc, .. } = &mut self.sink {
+                *to_enc = None;
+            }
+            let enc = h.join().unwrap_or(Err(Error::Panic));
+            match (res, enc) {
+                (Ok(mut r), Ok((encoder, bit_rate))) => {
+                    r.encoder = encoder;
+                    r.bit_rate = bit_rate;
+                    Ok(r)
+                }
+                // The worker only saw the closed queue: report the cause.
+                (Err(Error::Cancelled), Err(e)) => Err(e),
+                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+            }
+        })
+    }
+
+    fn run_stream(&mut self, rx: Receiver<Packet>) -> Result<StreamResult> {
         for pkt in rx.iter() {
             let r = self.decoder.send(Some(&pkt));
             drop(pkt);
@@ -269,17 +306,6 @@ impl Worker {
         if let Some(d) = self.dump.as_mut() {
             d.flush()?;
         }
-        let (encoder, bit_rate) = match &self.sink {
-            Sink::Encode {
-                encoder: Some(e), ..
-            } => unsafe {
-                (
-                    Some(encoder_name((*e.as_ptr()).codec)),
-                    Some((*e.as_ptr()).bit_rate),
-                )
-            },
-            _ => (None, None),
-        };
         let output_index = match &self.sink {
             Sink::Encode { out_index, .. } => Some(*out_index),
             _ => None,
@@ -297,8 +323,9 @@ impl Worker {
             decode_errors: self.decode_errors,
             output_pcm: self.output_pcm.clone(),
             pcm_sha256: self.hasher.take().map(|h| hex(&h.finalize())),
-            encoder,
-            bit_rate,
+            // Filled in by `run` from the encoder thread.
+            encoder: None,
+            bit_rate: None,
         })
     }
 
@@ -436,18 +463,12 @@ impl Worker {
         }
     }
 
-    /// Timestamps like the CLI's filter output stage, opens the encoder on the
-    /// first frame (as `enc_open`), re-slices like the CLI sync queue.
+    /// Timestamps like the CLI's filter output stage, then hands the frame
+    /// to the encoder thread.
     fn encode_frame(&mut self, out: &mut Frame) -> Result<()> {
         let dec_bprs = unsafe { (*self.decoder.as_ptr()).bits_per_raw_sample };
         let Sink::Encode {
-            codec,
-            bit_rate,
-            global_header,
-            out_index,
-            tx,
-            encoder,
-            slicer,
+            to_enc,
             next_pts,
             tb,
             sink_tb,
@@ -470,61 +491,19 @@ impl Worker {
         out.set_duration(dur);
         out.set_time_base(*tb);
         *next_pts = pts + dur;
-
-        if encoder.is_none() {
-            let enc = Encoder::open(&EncoderSetup {
-                codec: *codec,
-                sample_fmt: out.format(),
-                sample_rate: out.sample_rate(),
-                ch_layout: unsafe { av::ChannelLayout::copy_from(&(*out.as_ptr()).ch_layout)? },
-                bit_rate: *bit_rate,
-                global_header: *global_header,
-                first_frame_samples: out.nb_samples() as i32,
-                decoder_bits_per_raw_sample: dec_bprs,
-            })?;
-            *slicer = enc.frame_samples().map(Slicer::new);
-            tx.send(MuxMsg::Ready {
-                out_index: *out_index,
-                par: enc.params()?,
-                time_base: enc.time_base(),
-            })
-            .map_err(|_| Error::Cancelled)?;
-            *encoder = Some(enc);
-        }
-        let enc = encoder.as_mut().unwrap();
-        match slicer {
-            Some(sl) => {
-                sl.push(out.take());
-                while let Some(f) = sl.pop(false)? {
-                    enc.send(Some(&f))?;
-                    drain_encoder(enc, &mut self.pkt, tx, *out_index)?;
-                }
-                Ok(())
-            }
-            None => {
-                enc.send(Some(out))?;
-                drain_encoder(enc, &mut self.pkt, tx, *out_index)
-            }
-        }
+        to_enc
+            .as_ref()
+            .expect("encoder queue")
+            .send((out.take(), dec_bprs))
+            .map_err(|_| Error::Cancelled)
     }
 
     fn flush_sink(&mut self) -> Result<()> {
         match &mut self.sink {
-            Sink::Encode {
-                encoder: Some(enc),
-                tx,
-                out_index,
-                slicer,
-                ..
-            } => {
-                if let Some(sl) = slicer {
-                    while let Some(f) = sl.pop(true)? {
-                        enc.send(Some(&f))?;
-                        drain_encoder(enc, &mut self.pkt, tx, *out_index)?;
-                    }
-                }
-                enc.send(None)?;
-                drain_encoder(enc, &mut self.pkt, tx, *out_index)
+            Sink::Encode { to_enc, .. } => {
+                // EOF for the encoder thread.
+                *to_enc = None;
+                Ok(())
             }
             Sink::Pcm { out, .. } => Ok(out.flush()?),
             _ => Ok(()),
@@ -549,6 +528,113 @@ fn drain_encoder(
                 .map_err(|_| Error::Cancelled)?,
             Recv::Again | Recv::Eof => return Ok(()),
         }
+    }
+}
+
+/// Encoder of one output stream (own thread). Opened on the first frame like
+/// the CLI's `enc_open` (format, rate, layout and — for encoders without
+/// variable frame size — frame size from that frame), re-slices like the CLI
+/// sync queue, sends packets to the muxer.
+struct EncodeStage {
+    codec: *const ff::AVCodec,
+    bit_rate: i64,
+    global_header: bool,
+    out_index: usize,
+    tx: Sender<MuxMsg>,
+    encoder: Option<Encoder>,
+    slicer: Option<Slicer>,
+    pkt: Packet,
+}
+unsafe impl Send for EncodeStage {}
+
+impl EncodeStage {
+    fn new(
+        codec: *const ff::AVCodec,
+        bit_rate: i64,
+        global_header: bool,
+        out_index: usize,
+        tx: Sender<MuxMsg>,
+    ) -> Self {
+        EncodeStage {
+            codec,
+            bit_rate,
+            global_header,
+            out_index,
+            tx,
+            encoder: None,
+            slicer: None,
+            pkt: Packet::new(),
+        }
+    }
+
+    /// Returns the encoder name and bit rate.
+    fn run(mut self, rx: Receiver<(Frame, i32)>) -> Result<(Option<String>, Option<i64>)> {
+        for (f, dec_bprs) in rx.iter() {
+            self.frame(f, dec_bprs)?;
+        }
+        self.flush()?;
+        Ok(match &self.encoder {
+            Some(e) => unsafe {
+                (
+                    Some(encoder_name((*e.as_ptr()).codec)),
+                    Some((*e.as_ptr()).bit_rate),
+                )
+            },
+            None => (None, None),
+        })
+    }
+
+    fn frame(&mut self, f: Frame, dec_bprs: i32) -> Result<()> {
+        if self.encoder.is_none() {
+            let enc = Encoder::open(&EncoderSetup {
+                codec: self.codec,
+                sample_fmt: f.format(),
+                sample_rate: f.sample_rate(),
+                ch_layout: unsafe { av::ChannelLayout::copy_from(&(*f.as_ptr()).ch_layout)? },
+                bit_rate: self.bit_rate,
+                global_header: self.global_header,
+                first_frame_samples: f.nb_samples() as i32,
+                decoder_bits_per_raw_sample: dec_bprs,
+            })?;
+            self.slicer = enc.frame_samples().map(Slicer::new);
+            self.tx
+                .send(MuxMsg::Ready {
+                    out_index: self.out_index,
+                    par: enc.params()?,
+                    time_base: enc.time_base(),
+                })
+                .map_err(|_| Error::Cancelled)?;
+            self.encoder = Some(enc);
+        }
+        let enc = self.encoder.as_mut().unwrap();
+        match &mut self.slicer {
+            Some(sl) => {
+                sl.push(f);
+                while let Some(f) = sl.pop(false)? {
+                    enc.send(Some(&f))?;
+                    drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index)?;
+                }
+                Ok(())
+            }
+            None => {
+                enc.send(Some(&f))?;
+                drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let Some(enc) = self.encoder.as_mut() else {
+            return Ok(());
+        };
+        if let Some(sl) = &mut self.slicer {
+            while let Some(f) = sl.pop(true)? {
+                enc.send(Some(&f))?;
+                drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index)?;
+            }
+        }
+        enc.send(None)?;
+        drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index)
     }
 }
 
@@ -606,7 +692,6 @@ fn make_worker(
         output_pcm: None,
         frame: Frame::new(),
         out: Frame::new(),
-        pkt: Packet::new(),
     })
 }
 
@@ -920,13 +1005,16 @@ pub fn normalize_pass(
                     params: per_stream(w),
                     sink: Sink::Encode {
                         codec,
-                        bit_rate,
                         sample_rate: enc.sample_rate,
-                        global_header,
                         out_index,
-                        tx: mux_tx.clone(),
-                        encoder: None,
-                        slicer: None,
+                        stage: Some(EncodeStage::new(
+                            codec,
+                            bit_rate,
+                            global_header,
+                            out_index,
+                            mux_tx.clone(),
+                        )),
+                        to_enc: None,
                         next_pts: 0,
                         tb: ff::av_make_q(1, 1),
                         sink_tb: ff::av_make_q(1, 1),
