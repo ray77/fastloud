@@ -62,8 +62,10 @@ verifiziert.
 **Stand 2026-12-13:** Schritte 1–4 umgesetzt (`crates/fastloud-cref`, `native::ebur128`,
 `native::loudnorm` mit libavfilter-Framing, `native::resample` für alle Float/Double-Konfigurationen
 und Raten 8–192 kHz, nicht nur die zwei Konfigurationen). Differenztests gegen den C-Code: 78 Tests,
-bitidentisch, einschließlich Mutationstests der FMA-Stellen. `--backend native` ist integriert (D11);
-Schritt 5 (Standard) wartet auf die Filmabnahme.
+bitidentisch, einschließlich Mutationstests der FMA-Stellen. `--backend native` ist integriert (D11)
+und auf allen drei Filmen identisch (M6). Schritt 5 (Standard) ist zurückgestellt: `native` ist noch
+≈ 4–9 % langsamer (skalarer Upsampler ≈ 2,8× langsamer als die NEON-Assembly von libswresample);
+`auto` wird `native`, sobald es messbar schneller ist.
 Encoder-Thread (#1 unten) ist ebenfalls umgesetzt.
 
 ## 4. Stufe 5 – Optimierungen in gemessener Reihenfolge
@@ -73,6 +75,7 @@ Klasse A = bitidentisch durch Konstruktion (Details: docs/loudnorm-algorithm.md 
 | # | Maßnahme | adressiert | Klasse |
 |---|---|---|---|
 | 1 | Encoder (und Decoder) je Stream in eigenen Thread; Pipeline-Überlappung | Encode ≈ 0,6 s/120 s im Pass 2; linearer Pass 2 1,94 → ~1,3 s (Erwartung) | A, unabhängig vom Backend, sofort machbar |
+| 1b | Nativer Upsampler mit NEON-Intrinsics (`vfmaq_f64`) in exakt der Spur- und Summenreihenfolge des libswresample-Kernels; Downsampler-Kette prüfen | `up` 2,1 s → ≤ 0,75 s, `down` 2,1 → ≤ 1,86 s je 120 s (M6); Voraussetzung, damit `native` nicht langsamer ist | A |
 | 2 | `r128_in` komplett vorab parallel berechnen (K-Filter, Blöcke, 3-s-Fenster hängen nur vom Eingang ab) | ~30 % aus dem kritischen Pfad | A |
 | 3 | Gemeinsamer Präfix der 3-s-Fenster im selben Ringumlauf (identische Kette `[0,p)`) | halbiert Fensterarbeit (~15–20 %) | A |
 | 4 | Kanäle als SIMD-Lanes (NEON f64×2) für K-Filter und Ketten, je Lane unveränderte Reihenfolge | Latenz → Durchsatz bei den seriellen Ketten | A |

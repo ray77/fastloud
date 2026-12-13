@@ -142,3 +142,41 @@ Linearer Modus (testmovie1, I=-24/LRA=25/TP=-2): Stufe `linear` 1,14 s (≈ 105�
 Bestätigt die Modellrechnung in docs/loudnorm-algorithm.md §4.2: die seriellen FMA-Ketten der
 Fenstersummen sind der Engpass, danach K-Filter und Rückkonvertierung. Im linearen Modus ist die
 gesamte loudnorm-Arbeit reine Statistik (Audio = Eingang × Konstante).
+
+## M6 – Stufe 4: `native` gegen `reference` und FFmpeg (2026-12-13)
+Binary: eingefroren aus Commit 50e7e88 (`work/verify/fastloud-50e7e88`), beide Backends aus demselben
+Binary. Rohdaten `work/bench/20261213-203124-stage4-native`, Logs `work/verify/`.
+
+### Bitvergleich (ffref, `--backend native`)
+| Prüfung | Ergebnis |
+|---|---|
+| 3 Ausschnitte, 2 Pässe dynamisch (I=-16/LRA=11/TP=-1.5) | identisch |
+| testmovie1 linear (I=-24/LRA=25/TP=-2), testmovie2 1 Pass (I=-14/LRA=5/TP=-1) | identisch |
+| synthetische Suite (`synth.py`) | 119 identisch, 6 erwartete Abweichungen (XFAIL), 0 Fehler |
+| **ganze Filme**: testmovie1 (1 Audiospur), testmovie2 und testmovie3 (je 2 Audiospuren) | **identisch** – Pass-1- und Pass-2-Statistik und PCM-SHA-256 jeder Audiospur, Paketdaten aller Ausgabestreams, Audio-Zeitstempel, Dispositionen/Tags/Codecs, Kapitel, globale Tags |
+
+Gegenprobe `--backend reference` mit demselben Binary: Ausschnitte und Suite ebenfalls identisch.
+Die Filmlaufzeiten (drei Filme und FFmpeg parallel) sind **keine** Geschwindigkeitsmessung.
+
+### Geschwindigkeit (120 s Audio, Stufen im Speicher; je 1 Aufwärm- + 3 Messläufe)
+**Einschränkung:** Messung unter Last – macOS `mediaanalysisd` belegte ~2 Kerne, Load 3,4 beim Start
+und bis 19 am Ende (das Skript hatte 30 min vergeblich auf Load < 1,5 gewartet). Angegeben ist darum
+das **Minimum** der drei Läufe; Mediane streuen bis 40 %. Belastbar sind nur die über alle Clips und
+Läufe gleichgerichteten Unterschiede.
+
+| Stufe (Minimum, s) | testmovie1 ref / native | testmovie2 ref / native | testmovie3 ref / native | Tendenz native |
+|---|---|---|---|---|
+| up (fltp 48k → dbl 192k) | 0,754 / 2,077 | 0,740 / 2,153 | 0,757 / 2,075 | **≈ 2,8× langsamer** |
+| loudnorm (dynamisch, 192k) | 9,726 / 8,904 | 9,346 / 9,321 | 9,614 / 8,663 | gleichauf bis ~10 % schneller |
+| down (dbl 192k → fltp 48k) | 2,152 / 2,105 | 1,862 / 2,112 | 1,857 / 2,123 | ≈ 13 % langsamer |
+| chain | 12,448 / 12,929 | 12,023 / 13,063 | 12,303 / 13,307 | ≈ 4–9 % langsamer |
+| e2e (2 Pässe, AC3) | 25,641 / 26,745 | 26,938 / 32,478 | 26,533 / 27,869 | im Rauschen, eher langsamer |
+
+ffmpeg-CLI decode + chain (Median): 11,99 / 12,50 / 12,94 s – wie in M5 auf Höhe von `reference`.
+
+* `up`: Der native Upsampler bildet die Rechenreihenfolge des NEON-Kernels von libswresample
+  (4 Spuren, je zwei `fmla`, `(a0+a1)+(a2+a3)`) skalar nach; libswresample nutzt echte
+  NEON-Assembly. Mit `std::arch`-Intrinsics in derselben Reihenfolge ist das bitneutral behebbar.
+* `loudnorm`: Der reine Port ist ohne Optimierung bereits gleich schnell wie der C-Code.
+* Fazit: Stufe 4 liefert Bitgleichheit, noch keine Beschleunigung (wie geplant: erst treu portieren,
+  dann optimieren). `auto` bleibt deshalb `reference` (D11).

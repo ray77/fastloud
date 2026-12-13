@@ -115,5 +115,8 @@ seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheid
   Konvertierung unterscheiden.
 * `auto` bleibt `reference`, bis `native` auf Clips, synthetischer Suite und ganzen Filmen
   „identical“ ist und vermessen wurde.
+* **Nachtrag 2026-12-13:** Bitgleichheit ist erreicht (alle drei Filme identisch, M6). `native` ist
+  aber noch nicht schneller (Kette ≈ 4–9 % langsamer, Upsampler ≈ 2,8×, M6). `auto` wählt das
+  schnellste bitidentische Backend und bleibt darum `reference`, bis `native` messbar schneller ist.
 * `native-cref` (Cargo-Feature `cref`) ist nur Diagnose: Rust-loudnorm über FFmpegs kompiliertem
   ebur128, Konvertierung durch libavfilter. Damit lassen sich Integrations- von Portfehlern trennen.
