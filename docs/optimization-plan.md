@@ -59,6 +59,13 @@ verifiziert.
 5. Umschalten: `--backend native` wird Standard erst, wenn ffref, synth.py (39 Fälle) und alle drei
    Filme identisch sind; `reference` bleibt als Prüfpfad.
 
+**Stand 2026-12-13:** Schritte 1–4 umgesetzt (`crates/fastloud-cref`, `native::ebur128`,
+`native::loudnorm` mit libavfilter-Framing, `native::resample` für alle Float/Double-Konfigurationen
+und Raten 8–192 kHz, nicht nur die zwei Konfigurationen). Differenztests gegen den C-Code: 78 Tests,
+bitidentisch, einschließlich Mutationstests der FMA-Stellen. `--backend native` ist integriert (D11);
+Schritt 5 (Standard) wartet auf die Filmabnahme.
+Encoder-Thread (#1 unten) ist ebenfalls umgesetzt.
+
 ## 4. Stufe 5 – Optimierungen in gemessener Reihenfolge
 
 Klasse A = bitidentisch durch Konstruktion (Details: docs/loudnorm-algorithm.md §6).

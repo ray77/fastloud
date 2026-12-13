@@ -10,7 +10,8 @@ Messwerte: [`measurements.md`](measurements.md). CLI-Referenzanalyse: [`ffmpeg-c
 | 1. Grundprogramm mit originalem Loudnorm | **fertig** – Referenz-Backend über libavfilter; bitidentisch zum CLI verifiziert (ganzer Film, 3 Ausschnitte, 39 synthetische Fälle) |
 | 2. Referenztests und Benchmark-Tools | **fertig** – `scripts/ffref.py`, `scripts/synth.py`, `pcmdiff`, `fastloud benchmark`, `scripts/bench.py`, `scripts/profile.py`, `scripts/build-ffmpeg.sh` |
 | 3. Flaschenhalsanalyse | **fertig** – Profil mit Symbolen (M5), Rechenmodell `docs/loudnorm-algorithm.md`, Recherche `docs/prior-art.md`, Plan `docs/optimization-plan.md` |
-| 4.–10. | offen – nächster Schritt: Teilstufen-Orakel + treuer Port (D10) |
+| 4. Eigene bitidentische Engine | **fertig bis auf Filmabnahme** – `--backend native` (D11): Rust-Ports von ebur128, loudnorm (+ libavfilter-Framing) und aresample/swresample; 78 Differenztests gegen den C-Code; ffref identisch auf 3 Ausschnitten (dynamisch, linear, 1 Pass) und allen 39 synthetischen Fällen |
+| 5.–10. | offen – nächster Schritt: Filmabnahme, Messung, dann Optimierungen nach `docs/optimization-plan.md` |
 
 ## Voraussetzungen
 
@@ -30,7 +31,9 @@ Eigenes FFmpeg statt System-FFmpeg: `PKG_CONFIG_PATH=/pfad/zu/ffmpeg/lib/pkgconf
 
 ```
 crates/fastloud-ffi   bindgen-Bindings an libavformat/-codec/-util/-filter/swresample
-crates/fastloud       Bibliothek: Pipeline, Referenz-Backend (loudnorm via libavfilter), Mux, Probe
+crates/fastloud       Bibliothek: Pipeline, Backends (chain.rs), Mux, Probe, Benchmark
+  src/native/         eigene Engine: ebur128, loudnorm (+ libavfilter-Framing), resample (aresample/swresample)
+crates/fastloud-cref  Teilstufen-Orakel: FFmpegs kompiliertes ebur128.o aus work/ffmpeg (nur Tests/Diagnose)
 crates/fastloud-cli   Programm `fastloud`
 tools/pcmdiff         bitweiser PCM-Vergleich (Streaming, SHA-256, Lokalisierung von Abweichungen)
 scripts/ffref.py      Referenzvergleich FastLoud vs. ffmpeg-CLI
@@ -51,13 +54,19 @@ fastloud analyze input.mkv --lufs -16 --json
 fastloud probe input.mkv
 fastloud devices
 fastloud pcm input.mkv out.f64 --audio 0 --format f64le --sample-rate 48000 --two-pass   # Validierung
+fastloud input.mkv output.mkv --backend native          # eigene Engine statt libavfilter-loudnorm
 ```
+
+Backends (`--backend`, für `normalize`, `analyze`, `pcm`, `benchmark`): `reference` = FFmpegs loudnorm
+über libavfilter, `native` = eigene bitidentische Engine (D11), `auto` = derzeit `reference`.
+`native-cref` (nur mit `cargo build --features fastloud-cli/cref`) ist ein Diagnose-Backend: eigener
+loudnorm über FFmpegs kompiliertem ebur128, Konvertierung durch libavfilter.
 
 Standardwerte der Zielparameter = loudnorm-Standardwerte (`I=-24`, `LRA=7`, `TP=-2`).
 `--json` liefert einen maschinenlesbaren Bericht (Statistiken je Pass und Spur, Laufzeiten, PCM-Hash).
 `--hash-pcm` berechnet SHA-256 der normalisierten PCM-Daten, `--dump-pcm DIR` schreibt sie zusätzlich raus.
 
-Noch nicht umgesetzt (Readme §6): `demux`, `mux`, `benchmark`, Backends außer `reference`, nicht-strikter Modus.
+Noch nicht umgesetzt (Readme §6): `demux`, `mux`, GPU-Backends, nicht-strikter Modus.
 
 ## Validierung
 
@@ -81,6 +90,16 @@ Abweichungen lokalisieren:
 fastloud pcm IN a.raw --format f64le --sample-rate 48000 ...
 ffmpeg -i IN -map 0:a:0 -af loudnorm=... -ar 48000 -c:a pcm_f64le -f f64le b.raw
 pcmdiff a.raw b.raw --format f64le --channels 6 --rate 48000 --show 10
+```
+
+Mit `--backend native` (bzw. `--fastloud BIN`) prüfen beide Skripte die eigene Engine.
+
+Differenztests der Ports gegen den kompilierten C-Code (brauchen den Referenz-Build aus
+`scripts/build-ffmpeg.sh`; ohne ihn werden sie übersprungen):
+
+```bash
+export FASTLOUD_FFMPEG_BUILD=$PWD/work/ffmpeg/build-n9.0.2 FASTLOUD_FFMPEG_PREFIX=$PWD/work/ffmpeg/n9.0.2
+cargo test --release --workspace        # u. a. native::ebur128, native::loudnorm, native::resample
 ```
 
 Kurze Testausschnitte ohne Neukodierung: `ffmpeg -ss 600 -t 120 -i Samples/X.mkv -map 0 -c copy work/clips/x-120s.mkv`.
@@ -116,6 +135,7 @@ Messung an `work/bench/history.jsonl` an (Git-Revision, Binary-Hash, Host, Last)
 ```bash
 python3 -I scripts/bench.py work/clips/*.mkv --ffmpeg --lufs -16 --lra 11 --tp -1.5
 python3 -I scripts/bench.py IN --variant alt=work/alt/fastloud --variant neu=target/release/fastloud
+python3 -I scripts/bench.py IN --variant ref=BIN@reference --variant nat=BIN@native   # Backends
 python3 -I scripts/bench.py --history
 ```
 
