@@ -15,8 +15,9 @@ use crate::av::{
     self, CodecParams, Decoder, Encoder, EncoderSetup, Frame, InputFile, Packet, Recv, codec_name,
     encoder_name, rescale,
 };
+use crate::chain::{Backend, Chain};
 use crate::error::{Error, Result, invalid};
-use crate::graph::{LoudnormGraph, SinkSpec};
+use crate::graph::SinkSpec;
 use crate::mux::OutputFile;
 use crate::params::{LoudnormParams, Measured};
 use crate::stats::LoudnormStats;
@@ -110,6 +111,8 @@ pub type ProgressFn = dyn Fn(&Progress) + Sync;
 #[derive(Clone, Debug, Default)]
 pub struct CommonOptions {
     pub audio: AudioSelection,
+    /// Which loudnorm implementation runs.
+    pub backend: Backend,
     /// Compute SHA-256 over the PCM handed to the encoder / sink.
     pub hash_pcm: bool,
     /// Write that PCM (packed little-endian) to this directory.
@@ -191,13 +194,14 @@ enum Sink {
 unsafe impl Send for Sink {}
 
 struct Worker {
+    backend: Backend,
     input_index: usize,
     audio_index: usize,
     params: LoudnormParams,
     decoder: Decoder,
     pkt_tb: ff::AVRational,
     sink: Sink,
-    graph: Option<LoudnormGraph>,
+    graph: Option<Chain>,
     stats_path: PathBuf,
     // per-stream bookkeeping
     in_fmt: Option<(ff::AVSampleFormat, i32, usize)>,
@@ -409,7 +413,14 @@ impl Worker {
                 ch_layout: Some(layout.describe()),
             },
         };
-        let graph = LoudnormGraph::new(first, tb, &self.params, &spec, Some(&self.stats_path))?;
+        let graph = Chain::new(
+            self.backend,
+            first,
+            tb,
+            &self.params,
+            &spec,
+            Some(&self.stats_path),
+        )?;
         let sf = graph.sink_format()?;
         self.output_pcm = Some(format!(
             "{}@{}",
@@ -673,6 +684,7 @@ fn make_worker(
         None => None,
     };
     Ok(Worker {
+        backend: common.backend,
         input_index: spec.input_index,
         audio_index: spec.audio_index,
         params: spec.params,

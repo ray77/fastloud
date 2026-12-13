@@ -140,8 +140,9 @@ struct NormalizeArgs {
     /// 2 = analysis pass + linear normalization where possible; 1 = single pass.
     #[arg(long, default_value_t = 2)]
     passes: u32,
-    /// Normalization backend. Stage 1 offers only the libavfilter reference.
-    #[arg(long, default_value = "auto", value_parser = ["auto", "reference"])]
+    /// Normalization backend: `reference` = FFmpeg's loudnorm (libavfilter),
+    /// `native` = FastLoud's bit-identical engine, `auto` = currently `reference`.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native"])]
     backend: String,
     /// Strict FFmpeg compatibility (bit-identical PCM). Always on in this version.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -168,6 +169,8 @@ struct AnalyzeArgs {
     input: PathBuf,
     #[command(flatten)]
     ln: LoudnormArgs,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native"])]
+    backend: String,
     #[arg(long, default_value = "all")]
     audio: String,
     #[arg(long)]
@@ -195,6 +198,8 @@ struct PcmArgs {
     /// Compute the analysis pass first and use linear mode where possible.
     #[arg(long)]
     two_pass: bool,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native"])]
+    backend: String,
     #[arg(long)]
     json: bool,
 }
@@ -424,6 +429,14 @@ fn print_stats_table(reports: &[PassReport], duration: Option<f64>) {
     }
 }
 
+fn parse_backend(s: &str) -> fastloud::Backend {
+    match s {
+        "native" => fastloud::Backend::Native,
+        // `auto` becomes `native` once that backend is verified on all test material.
+        _ => fastloud::Backend::Reference,
+    }
+}
+
 fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
     if !a.strict {
         bail!(
@@ -442,6 +455,7 @@ fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
     };
     let common = CommonOptions {
         audio: AudioSelection::parse(&a.audio)?,
+        backend: parse_backend(&a.backend),
         hash_pcm: a.hash_pcm,
         dump_pcm: a.dump_pcm.clone(),
     };
@@ -462,7 +476,7 @@ fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
     let reports = reports?;
     if a.json {
         let j = serde_json::json!({
-            "input": a.input, "output": a.output, "backend": "reference", "strict": true,
+            "input": a.input, "output": a.output, "backend": common.backend, "strict": true,
             "params": params, "passes": a.passes, "duration": duration, "reports": reports,
         });
         println!("{}", serde_json::to_string_pretty(&j)?);
@@ -478,6 +492,7 @@ fn cmd_analyze(a: AnalyzeArgs, quiet: bool) -> Result<()> {
     let params = a.ln.params();
     let common = CommonOptions {
         audio: AudioSelection::parse(&a.audio)?,
+        backend: parse_backend(&a.backend),
         ..Default::default()
     };
     let duration = fastloud::probe::probe(&a.input)
@@ -555,14 +570,17 @@ fn cmd_pcm(a: PcmArgs) -> Result<()> {
         "s32le" => fastloud_ffi::AV_SAMPLE_FMT_S32,
         _ => unreachable!(),
     };
+    let backend = parse_backend(&a.backend);
     let common = CommonOptions {
         hash_pcm: true,
+        backend,
         ..Default::default()
     };
     let mut reports = Vec::new();
     if a.two_pass {
         let c = CommonOptions {
             audio: AudioSelection::Indices(vec![a.audio]),
+            backend,
             ..Default::default()
         };
         let r = pipeline::analyze(&a.input, &params, &c, None)?;

@@ -8,6 +8,7 @@
 
 pub mod av;
 pub mod bench;
+pub mod chain;
 pub mod error;
 pub mod graph;
 pub mod mux;
@@ -18,6 +19,7 @@ pub mod probe;
 pub mod stats;
 pub mod timing;
 
+pub use chain::Backend;
 pub use error::{Error, Result};
 pub use params::{LoudnormParams, Measured};
 pub use pipeline::{
