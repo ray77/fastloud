@@ -1,0 +1,18 @@
+[package]
+name = "fastloud-cli"
+description = "FastLoud command line tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fastloud"
+path = "src/main.rs"
+
+[dependencies]
+fastloud = { path = "../fastloud" }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+log = "0.4"
+fastloud-ffi = { path = "../fastloud-ffi" }

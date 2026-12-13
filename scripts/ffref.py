@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""ffref — run FastLoud and the ffmpeg CLI reference on the same input and
+verify that FastLoud is bit-identical.
+
+For every selected audio stream it compares:
+  * loudnorm statistics of the analysis pass (all ten printed values)
+  * loudnorm statistics of the normalization pass
+  * SHA-256 of the normalized PCM (encoder input, packed f32le)
+  * SHA-256 of every output stream's packet data (encoded audio + copies)
+  * audio packet timestamps (pts/dts/duration)
+  * stream dispositions, tags (minus stale statistics tags), chapters
+
+The ffmpeg reference is the classic recipe: pass 1 with print_format=json,
+pass 2 with measured_* / offset / linear=true, encoder and sample rate of the
+source (`-c:a <src codec> -b:a <src bitrate> -ar <src rate>`, FastLoud's
+default). No large PCM files are written: ffmpeg hashes the PCM with its
+`hash` muxer and FastLoud with --hash-pcm.
+
+Usage:
+  scripts/ffref.py INPUT [--lufs -16 --lra 11 --tp -1.5] [--passes 2]
+                   [--audio all|0,1] [--workdir work/ref] [--keep]
+Exit code 0 = identical, 1 = mismatch, 2 = error.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STALE = ("BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_")
+
+
+def run(cmd, **kw):
+    t0 = time.monotonic()
+    p = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    dt = time.monotonic() - t0
+    if p.returncode != 0:
+        sys.stderr.write(f"command failed ({p.returncode}): {' '.join(map(str, cmd))}\n{p.stderr[-4000:]}\n")
+        raise SystemExit(2)
+    return p, dt
+
+
+def ffprobe_json(path, *args):
+    p, _ = run(["ffprobe", "-v", "error", "-of", "json", *args, str(path)])
+    return json.loads(p.stdout)
+
+
+def fmt(v):
+    return format(v, "g") if isinstance(v, float) else str(v)
+
+
+def loudnorm(i, lra, tp, measured=None, extra=""):
+    f = f"loudnorm=I={fmt(i)}:LRA={fmt(lra)}:TP={fmt(tp)}"
+    if measured:
+        f += (f":measured_I={measured['input_i']}:measured_LRA={measured['input_lra']}"
+              f":measured_TP={measured['input_tp']}:measured_thresh={measured['input_thresh']}"
+              f":offset={measured['target_offset']}")
+    f += ":linear=true:dual_mono=false"
+    return f + extra
+
+
+def finite(stats):
+    if not stats:
+        return False
+    try:
+        return all(abs(float(stats[k])) != float("inf") for k in
+                   ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset"))
+    except (ValueError, KeyError):
+        return False
+
+
+def stream_hashes(path):
+    p, _ = run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0", "-c", "copy",
+                "-f", "streamhash", "-hash", "sha256", "-"])
+    return [line.strip() for line in p.stdout.splitlines() if line.strip()]
+
+
+def audio_ts_digest(path):
+    p, _ = run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                "packet=stream_index,pts,dts,duration", "-of", "csv=p=0", str(path)])
+    return hashlib.sha256(p.stdout.encode()).hexdigest()
+
+
+def container_summary(path):
+    j = ffprobe_json(path, "-show_streams", "-show_chapters", "-show_format")
+    streams = []
+    for s in j["streams"]:
+        tags = {k: v for k, v in s.get("tags", {}).items()
+                if not k.upper().startswith(STALE) and k.lower() != "encoder"}
+        streams.append({"index": s["index"], "type": s["codec_type"], "codec": s.get("codec_name"),
+                        "disposition": s.get("disposition"), "tags": tags,
+                        "sample_rate": s.get("sample_rate"), "channel_layout": s.get("channel_layout")})
+    chapters = [(c["start_time"], c["end_time"], c.get("tags", {}).get("title")) for c in j.get("chapters", [])]
+    fmt_tags = {k: v for k, v in j["format"].get("tags", {}).items() if k.lower() != "encoder"}
+    return {"streams": streams, "chapters": chapters, "format_tags": fmt_tags}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("input", type=Path)
+    ap.add_argument("--lufs", type=float, default=-24.0)
+    ap.add_argument("--lra", type=float, default=7.0)
+    ap.add_argument("--tp", type=float, default=-2.0)
+    ap.add_argument("--passes", type=int, default=2, choices=(1, 2))
+    ap.add_argument("--audio", default="all")
+    ap.add_argument("--workdir", type=Path, default=ROOT / "work" / "ref")
+    ap.add_argument("--fastloud", type=Path, default=ROOT / "target" / "release" / "fastloud")
+    ap.add_argument("--keep", action="store_true", help="keep output media files")
+    ap.add_argument("--skip-ffmpeg-container", action="store_true",
+                    help="only compare stats + PCM hashes (no reference mkv)")
+    a = ap.parse_args()
+
+    if not a.fastloud.exists():
+        sys.exit(f"{a.fastloud} not found: run `cargo build --release` first")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    wd = (a.workdir / f"{a.input.stem[:40]}-{stamp}").resolve()
+    wd.mkdir(parents=True, exist_ok=True)
+
+    probe = ffprobe_json(a.input, "-show_streams")
+    audio = [s for s in probe["streams"] if s["codec_type"] == "audio"]
+    sel = list(range(len(audio))) if a.audio == "all" else [int(x) for x in a.audio.split(",")]
+    ext = a.input.suffix
+    report = {"input": str(a.input), "params": {"I": a.lufs, "LRA": a.lra, "TP": a.tp},
+              "passes": a.passes, "audio": sel, "workdir": str(wd), "timings": {}, "checks": []}
+
+    def check(name, ok, detail=None):
+        report["checks"].append({"name": name, "ok": bool(ok), "detail": detail})
+        print(f"  [{'ok' if ok else 'MISMATCH'}] {name}" + ("" if ok or detail is None else f": {detail}"))
+
+    # ---------------------------------------------------------- FastLoud ---
+    fl_out = wd / f"fastloud{ext}"
+    cmd = [str(a.fastloud), "-q", "normalize", str(a.input), str(fl_out), "-y", "--json", "--hash-pcm",
+           "--passes", str(a.passes), "--lufs", fmt(a.lufs), "--lra", fmt(a.lra), "--true-peak", fmt(a.tp),
+           "--audio", a.audio]
+    print(f"fastloud: {' '.join(cmd)}")
+    p, dt = run(cmd)
+    fl = json.loads(p.stdout)
+    report["timings"]["fastloud_total"] = dt
+    report["timings"]["fastloud_passes"] = [r["seconds"] for r in fl["reports"]]
+    fl_pass1 = {s["audio_index"]: s for s in fl["reports"][0]["streams"]} if a.passes == 2 else {}
+    fl_final = {s["audio_index"]: s for s in fl["reports"][-1]["streams"]}
+
+    # ------------------------------------------------------ ffmpeg pass 1 ---
+    measured = {}
+    if a.passes == 2:
+        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(a.input)]
+        for n in sel:
+            cmd += ["-map", f"0:a:{n}", "-af",
+                    loudnorm(a.lufs, a.lra, a.tp, extra=f":print_format=json:stats_file={wd}/ff-pass1-a{n}.json"),
+                    "-f", "null", "-"]
+        print("ffmpeg pass 1 ...")
+        _, dt = run(cmd)
+        report["timings"]["ffmpeg_pass1"] = dt
+        for n in sel:
+            measured[n] = json.loads((wd / f"ff-pass1-a{n}.json").read_text())
+
+    # ------------------------------------------------------ ffmpeg pass 2 ---
+    ff_out = wd / f"ffmpeg{ext}"
+    filters = {n: loudnorm(a.lufs, a.lra, a.tp, measured.get(n) if finite(measured.get(n, {})) else None)
+               for n in sel}
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(a.input)]
+    if not a.skip_ffmpeg_container:
+        cmd += ["-map", "0", "-c", "copy"]
+        for n in sel:
+            s = audio[n]
+            cmd += [f"-c:a:{n}", s["codec_name"], f"-ar:a:{n}", s["sample_rate"], f"-filter:a:{n}", filters[n]]
+            if s.get("bit_rate"):
+                cmd += [f"-b:a:{n}", s["bit_rate"]]
+        cmd += [str(ff_out)]
+    for n in sel:
+        s = audio[n]
+        cmd += ["-map", f"0:a:{n}", "-af", filters[n] + f":print_format=json:stats_file={wd}/ff-pass2-a{n}.json",
+                "-ar", s["sample_rate"], "-c:a", "pcm_f32le", "-f", "hash", "-hash", "sha256",
+                str(wd / f"ff-pcm-a{n}.sha256")]
+    print("ffmpeg pass 2 ...")
+    _, dt = run(cmd)
+    report["timings"]["ffmpeg_pass2_with_pcm_hash"] = dt
+
+    # ----------------------------------------------------------- compare ---
+    print("comparing:")
+    for n in sel:
+        if a.passes == 2:
+            ff1 = measured[n]
+            fl1 = fl_pass1[n]["stats"]
+            diff = {k: (fl1.get(k), v) for k, v in ff1.items() if fl1.get(k) != v}
+            check(f"a:{n} pass-1 stats", not diff, diff)
+        ff2 = json.loads((wd / f"ff-pass2-a{n}.json").read_text())
+        fl2 = fl_final[n]["stats"]
+        diff = {k: (fl2.get(k), v) for k, v in ff2.items() if fl2.get(k) != v}
+        check(f"a:{n} pass-{a.passes} stats ({ff2['normalization_type']})", not diff, diff)
+        ffh = (wd / f"ff-pcm-a{n}.sha256").read_text().strip().split("=", 1)[-1]
+        flh = fl_final[n]["pcm_sha256"]
+        check(f"a:{n} normalized PCM sha256", ffh == flh, {"fastloud": flh, "ffmpeg": ffh})
+
+    if not a.skip_ffmpeg_container:
+        hf, hr = stream_hashes(fl_out), stream_hashes(ff_out)
+        check("packet data of all output streams", hf == hr, {"fastloud": hf, "ffmpeg": hr})
+        check("audio packet timestamps", audio_ts_digest(fl_out) == audio_ts_digest(ff_out))
+        cf, cr = container_summary(fl_out), container_summary(ff_out)
+        check("stream dispositions/tags/codecs", cf["streams"] == cr["streams"],
+              [(x, y) for x, y in zip(cf["streams"], cr["streams"]) if x != y])
+        check("chapters", cf["chapters"] == cr["chapters"])
+        check("global tags", cf["format_tags"] == cr["format_tags"], {"fastloud": cf["format_tags"],
+                                                                      "ffmpeg": cr["format_tags"]})
+
+    ok = all(c["ok"] for c in report["checks"])
+    report["result"] = "identical" if ok else "MISMATCH"
+    t = report["timings"]
+    print(f"timings: fastloud {t['fastloud_total']:.1f} s (passes {', '.join(f'{x:.1f}' for x in t['fastloud_passes'])})"
+          + (f"; ffmpeg pass1 {t['ffmpeg_pass1']:.1f} s" if "ffmpeg_pass1" in t else "")
+          + f"; ffmpeg pass2+pcm-hash {t['ffmpeg_pass2_with_pcm_hash']:.1f} s")
+    (wd / "report.json").write_text(json.dumps(report, indent=2))
+    if not a.keep:
+        for f in (fl_out, ff_out):
+            if f.exists():
+                f.unlink()
+    print(f"RESULT: {report['result']}  (report: {wd / 'report.json'})")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

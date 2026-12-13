@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//! FastLoud — high-performance loudness normalization.
+//!
+//! Stage 1 ("reference backend"): demuxing, decoding, encoding and muxing via
+//! libav*, normalization by FFmpeg's original `loudnorm` filter through
+//! libavfilter. Every later optimized engine is validated bit-for-bit against
+//! this backend and against the ffmpeg CLI.
+
+pub mod av;
+pub mod error;
+pub mod graph;
+pub mod mux;
+pub mod params;
+pub mod pipeline;
+pub mod probe;
+pub mod stats;
+
+pub use error::{Error, Result};
+pub use params::{LoudnormParams, Measured};
+pub use pipeline::{
+    AudioSelection, CommonOptions, EncodeOptions, PassReport, Progress, StreamResult, analyze,
+    normalize, render_pcm,
+};
+pub use stats::LoudnormStats;
+
+/// Sets libav*'s global log level (`AV_LOG_*`).
+pub fn set_av_log_level(level: i32) {
+    unsafe { fastloud_ffi::av_log_set_level(level) }
+}
+
+/// Runtime versions of the linked FFmpeg libraries.
+pub fn library_versions() -> Vec<(&'static str, String)> {
+    let v = |x: u32| format!("{}.{}.{}", x >> 16, (x >> 8) & 0xff, x & 0xff);
+    unsafe {
+        vec![
+            ("avformat", v(fastloud_ffi::avformat_version())),
+            ("avcodec", v(fastloud_ffi::avcodec_version())),
+            ("avutil", v(fastloud_ffi::avutil_version())),
+            ("swresample", v(fastloud_ffi::swresample_version())),
+            ("avfilter", v(fastloud_ffi::avfilter_version())),
+        ]
+    }
+}

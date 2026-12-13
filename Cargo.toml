@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tools/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-2.1-or-later"
+repository = "https://github.com/ray77/fastloud"
+rust-version = "1.90"
+
+[profile.release]
+debug = "line-tables-only"   # keep symbols for profiling
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//! Output container handling: stream copy setup, encoded stream setup,
+//! metadata/chapter transfer and interleaved packet writing.
+
+use crate::av::{CodecParams, InputFile, Packet, cstr_opt, cstring, path_cstring};
+use crate::error::{Result, check, invalid};
+use fastloud_ffi as ff;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+/// Matroska/mkvmerge statistics tags that become wrong once a stream is
+/// re-encoded (bit rate, byte count, ...). They are dropped from re-encoded
+/// streams; untouched streams keep them.
+const STALE_STAT_TAGS: &[&str] = &[
+    "BPS",
+    "DURATION",
+    "NUMBER_OF_FRAMES",
+    "NUMBER_OF_BYTES",
+    "_STATISTICS_",
+];
+
+pub struct OutputFile {
+    ctx: *mut ff::AVFormatContext,
+    path: PathBuf,
+    header_written: bool,
+    trailer_written: bool,
+}
+unsafe impl Send for OutputFile {}
+
+impl OutputFile {
+    pub fn create(path: &Path, format: Option<&str>) -> Result<Self> {
+        let p = path_cstring(path)?;
+        let f = format.map(cstring).transpose()?;
+        let mut ctx: *mut ff::AVFormatContext = ptr::null_mut();
+        check(
+            unsafe {
+                ff::avformat_alloc_output_context2(
+                    &mut ctx,
+                    ptr::null(),
+                    f.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    p.as_ptr(),
+                )
+            },
+            || format!("cannot determine output format for {}", path.display()),
+        )?;
+        Ok(OutputFile {
+            ctx,
+            path: path.to_path_buf(),
+            header_written: false,
+            trailer_written: false,
+        })
+    }
+
+    pub fn format_name(&self) -> String {
+        unsafe { cstr_opt((*(*self.ctx).oformat).name) }.unwrap_or_default()
+    }
+
+    /// Whether encoders must put codec headers into extradata.
+    pub fn wants_global_header(&self) -> bool {
+        unsafe { (*(*self.ctx).oformat).flags & ff::AVFMT_GLOBALHEADER as i32 != 0 }
+    }
+
+    fn stream(&self, i: usize) -> *mut ff::AVStream {
+        unsafe {
+            assert!(i < (*self.ctx).nb_streams as usize);
+            *(*self.ctx).streams.add(i)
+        }
+    }
+
+    fn new_stream(&mut self) -> Result<*mut ff::AVStream> {
+        let st = unsafe { ff::avformat_new_stream(self.ctx, ptr::null()) };
+        if st.is_null() {
+            return invalid("avformat_new_stream failed");
+        }
+        Ok(st)
+    }
+
+    /// Whether the muxer can store this codec at all.
+    pub fn supports_codec(&self, id: ff::AVCodecID) -> bool {
+        unsafe {
+            ff::avformat_query_codec((*self.ctx).oformat, id, ff::FF_COMPLIANCE_NORMAL as i32) == 1
+        }
+    }
+
+    /// Adds a stream that receives packets of `ist` unchanged.
+    pub(crate) fn add_copy_stream(&mut self, ist: *const ff::AVStream) -> Result<usize> {
+        unsafe {
+            let st = self.new_stream()?;
+            let ipar = (*ist).codecpar;
+            check(ff::avcodec_parameters_copy((*st).codecpar, ipar), || {
+                "avcodec_parameters_copy".into()
+            })?;
+            // Same codec tag rule as the ffmpeg CLI (streamcopy_init).
+            let tags = (*(*self.ctx).oformat).codec_tag;
+            let mut tmp: u32 = 0;
+            let keep_tag = tags.is_null()
+                || ff::av_codec_get_id(tags, (*ipar).codec_tag) == (*ipar).codec_id
+                || ff::av_codec_get_tag2(tags, (*ipar).codec_id, &mut tmp) == 0;
+            if !keep_tag {
+                (*(*st).codecpar).codec_tag = 0;
+            }
+            (*st).time_base = (*ist).time_base;
+            (*st).avg_frame_rate = (*ist).avg_frame_rate;
+            (*st).r_frame_rate = (*ist).r_frame_rate;
+            (*st).sample_aspect_ratio = (*ist).sample_aspect_ratio;
+            (*st).disposition = (*ist).disposition;
+            check(
+                ff::av_dict_copy(&mut (*st).metadata, (*ist).metadata, 0),
+                || "av_dict_copy".into(),
+            )?;
+            Ok((*st).index as usize)
+        }
+    }
+
+    /// Adds a stream for re-encoded audio replacing `ist`. Codec parameters
+    /// are filled in later by [`OutputFile::set_encoded_params`] once the
+    /// encoder has been opened.
+    pub(crate) fn add_encoded_stream(
+        &mut self,
+        ist: *const ff::AVStream,
+        encoder_tag: &str,
+    ) -> Result<usize> {
+        unsafe {
+            let st = self.new_stream()?;
+            (*st).disposition = (*ist).disposition;
+            for (k, v) in crate::av::dict_entries((*ist).metadata) {
+                if STALE_STAT_TAGS.iter().any(|t| k.starts_with(t)) {
+                    continue;
+                }
+                let (kc, vc) = (cstring(&k)?, cstring(&v)?);
+                ff::av_dict_set(&mut (*st).metadata, kc.as_ptr(), vc.as_ptr(), 0);
+            }
+            let (kc, vc) = (cstring("encoder")?, cstring(encoder_tag)?);
+            ff::av_dict_set(&mut (*st).metadata, kc.as_ptr(), vc.as_ptr(), 0);
+            Ok((*st).index as usize)
+        }
+    }
+
+    pub fn set_encoded_params(
+        &mut self,
+        idx: usize,
+        par: &CodecParams,
+        time_base: ff::AVRational,
+    ) -> Result<()> {
+        unsafe {
+            let st = self.stream(idx);
+            check(
+                ff::avcodec_parameters_copy((*st).codecpar, par.as_ptr()),
+                || "avcodec_parameters_copy".into(),
+            )?;
+            (*(*st).codecpar).codec_tag = 0;
+            (*st).time_base = time_base;
+        }
+        Ok(())
+    }
+
+    /// Copies global metadata and chapters (shifted like the timestamps).
+    pub fn copy_global(&mut self, input: &InputFile, ts_offset: i64) -> Result<()> {
+        unsafe {
+            let ic = input.as_ptr();
+            check(
+                ff::av_dict_copy(
+                    &mut (*self.ctx).metadata,
+                    (*ic).metadata,
+                    ff::AV_DICT_DONT_OVERWRITE as i32,
+                ),
+                || "av_dict_copy".into(),
+            )?;
+            for i in 0..(*ic).nb_chapters as usize {
+                let ich = *(*ic).chapters.add(i);
+                let ch = ff::av_mallocz(std::mem::size_of::<ff::AVChapter>()) as *mut ff::AVChapter;
+                if ch.is_null() {
+                    return invalid("out of memory");
+                }
+                let off = ff::av_rescale_q(ts_offset, ff::AV_TIME_BASE_Q, (*ich).time_base);
+                (*ch).id = (*ich).id;
+                (*ch).time_base = (*ich).time_base;
+                (*ch).start = (*ich).start + off;
+                (*ch).end = (*ich).end + off;
+                ff::av_dict_copy(&mut (*ch).metadata, (*ich).metadata, 0);
+                ff::av_dynarray_add(
+                    &mut (*self.ctx).chapters as *mut *mut *mut ff::AVChapter
+                        as *mut std::os::raw::c_void,
+                    &mut (*self.ctx).nb_chapters as *mut u32 as *mut i32,
+                    ch as *mut std::os::raw::c_void,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_header(&mut self) -> Result<()> {
+        unsafe {
+            if (*(*self.ctx).oformat).flags & ff::AVFMT_NOFILE as i32 == 0 {
+                let p = path_cstring(&self.path)?;
+                check(
+                    ff::avio_open(&mut (*self.ctx).pb, p.as_ptr(), ff::AVIO_FLAG_WRITE as i32),
+                    || format!("cannot create {}", self.path.display()),
+                )?;
+            }
+            check(ff::avformat_write_header(self.ctx, ptr::null_mut()), || {
+                "writing container header".into()
+            })?;
+        }
+        self.header_written = true;
+        Ok(())
+    }
+
+    /// Writes a packet whose timestamps are in `tb` to output stream `idx`.
+    pub fn write(&mut self, idx: usize, mut pkt: Packet, tb: ff::AVRational) -> Result<()> {
+        unsafe {
+            let st = self.stream(idx);
+            let p = pkt.as_mut_ptr();
+            ff::av_packet_rescale_ts(p, tb, (*st).time_base);
+            (*p).stream_index = idx as i32;
+            (*p).pos = -1;
+            check(ff::av_interleaved_write_frame(self.ctx, p), || {
+                format!("writing packet of stream {idx}")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        if self.header_written {
+            check(unsafe { ff::av_write_trailer(self.ctx) }, || {
+                "writing container trailer".into()
+            })?;
+            self.trailer_written = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OutputFile {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ctx.is_null() {
+                if (*(*self.ctx).oformat).flags & ff::AVFMT_NOFILE as i32 == 0 {
+                    ff::avio_closep(&mut (*self.ctx).pb);
+                }
+                ff::avformat_free_context(self.ctx);
+                self.ctx = ptr::null_mut();
+            }
+        }
+        if self.header_written && !self.trailer_written {
+            // incomplete output: do not leave a broken file behind
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}

@@ -1,0 +1,1047 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//! Media pipeline (reference backend).
+//!
+//! ```text
+//!               +--> audio worker (decode -> loudnorm -> encode) --+
+//! demux thread -+--> audio worker ...                              +--> mux thread
+//!               +--> stream copy (video/subtitles/attachments) ----+
+//! ```
+//!
+//! Each processed audio stream runs on its own thread. All queues are
+//! bounded, so a slow stage applies backpressure to the demuxer and memory
+//! stays constant. Video is never decoded.
+
+use crate::av::{
+    self, CodecParams, Decoder, Encoder, EncoderSetup, Frame, InputFile, Packet, Recv, codec_name,
+    encoder_name, rescale,
+};
+use crate::error::{Error, Result, invalid};
+use crate::graph::{LoudnormGraph, SinkSpec};
+use crate::mux::OutputFile;
+use crate::params::{LoudnormParams, Measured};
+use crate::stats::LoudnormStats;
+use crossbeam_channel::{Receiver, Sender, bounded};
+use fastloud_ffi as ff;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Packets queued per audio worker (~1.5 s of AC3 at 32 ms per packet).
+const WORKER_QUEUE: usize = 48;
+/// Packets queued for the muxer.
+const MUX_QUEUE: usize = 256;
+
+// ------------------------------------------------------------ public API ---
+
+/// Which audio streams to process (indices count audio streams only, like
+/// `-map 0:a:N`).
+#[derive(Clone, Debug, Default)]
+pub enum AudioSelection {
+    #[default]
+    All,
+    Indices(Vec<usize>),
+}
+
+impl AudioSelection {
+    pub fn parse(s: &str) -> Result<Self> {
+        if s.eq_ignore_ascii_case("all") {
+            return Ok(AudioSelection::All);
+        }
+        let mut v = Vec::new();
+        for p in s.split(',') {
+            let p = p.trim().trim_start_matches("a:");
+            v.push(
+                p.parse::<usize>()
+                    .map_err(|_| Error::Invalid(format!("invalid audio stream index '{p}'")))?,
+            );
+        }
+        Ok(AudioSelection::Indices(v))
+    }
+
+    /// Resolves to absolute stream indices of `input`.
+    fn resolve(&self, input: &InputFile) -> Result<Vec<usize>> {
+        let audio: Vec<usize> = (0..input.nb_streams())
+            .filter(|&i| input.stream_type(i) == ff::AVMEDIA_TYPE_AUDIO)
+            .collect();
+        if audio.is_empty() {
+            return invalid("input has no audio streams");
+        }
+        match self {
+            AudioSelection::All => Ok(audio),
+            AudioSelection::Indices(ix) => ix
+                .iter()
+                .map(|&n| {
+                    audio.get(n).copied().ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "audio stream a:{n} does not exist ({} audio streams)",
+                            audio.len()
+                        ))
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Progress {
+    pub pass: u32,
+    pub passes: u32,
+    /// Media position reached by the demuxer, seconds.
+    pub position: f64,
+    pub duration: Option<f64>,
+    pub elapsed: f64,
+}
+
+pub type ProgressFn = dyn Fn(&Progress) + Sync;
+
+/// Settings shared by all passes.
+#[derive(Clone, Debug, Default)]
+pub struct CommonOptions {
+    pub audio: AudioSelection,
+    /// Compute SHA-256 over the PCM handed to the encoder / sink.
+    pub hash_pcm: bool,
+    /// Write that PCM (packed little-endian) to this directory.
+    pub dump_pcm: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamResult {
+    /// Absolute input stream index.
+    pub input_index: usize,
+    /// Index among the input's audio streams (`a:N`).
+    pub audio_index: usize,
+    /// Output stream index (normalize only).
+    pub output_index: Option<usize>,
+    pub decoder: String,
+    pub input_layout: String,
+    pub input_sample_rate: i32,
+    pub stats: LoudnormStats,
+    pub samples_in: u64,
+    pub samples_out: u64,
+    pub decode_errors: u64,
+    /// Format of the PCM leaving the filter graph, e.g. `fltp@48000`.
+    pub output_pcm: Option<String>,
+    pub pcm_sha256: Option<String>,
+    pub encoder: Option<String>,
+    pub bit_rate: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PassReport {
+    pub pass: u32,
+    pub kind: &'static str,
+    pub seconds: f64,
+    pub streams: Vec<StreamResult>,
+}
+
+// ------------------------------------------------------- worker messages ---
+
+enum MuxMsg {
+    Ready {
+        out_index: usize,
+        par: CodecParams,
+        time_base: ff::AVRational,
+    },
+    Packet {
+        out_index: usize,
+        pkt: Packet,
+        time_base: ff::AVRational,
+    },
+}
+
+enum Sink {
+    /// Analysis: output frames are discarded.
+    Discard,
+    /// Re-encode and send packets to the muxer.
+    Encode {
+        codec: *const ff::AVCodec,
+        bit_rate: i64,
+        sample_rate: Option<i32>,
+        global_header: bool,
+        out_index: usize,
+        tx: Sender<MuxMsg>,
+        encoder: Option<Encoder>,
+        next_pts: i64,
+        /// Encoder time base.
+        tb: ff::AVRational,
+        /// Time base of the graph output link.
+        sink_tb: ff::AVRational,
+    },
+    /// Write PCM in a fixed packed format to a writer.
+    Pcm {
+        sample_fmt: ff::AVSampleFormat,
+        sample_rate: Option<i32>,
+        out: Box<dyn Write + Send>,
+    },
+}
+unsafe impl Send for Sink {}
+
+struct Worker {
+    input_index: usize,
+    audio_index: usize,
+    params: LoudnormParams,
+    decoder: Decoder,
+    pkt_tb: ff::AVRational,
+    sink: Sink,
+    graph: Option<LoudnormGraph>,
+    stats_path: PathBuf,
+    // per-stream bookkeeping
+    in_fmt: Option<(ff::AVSampleFormat, i32, usize)>,
+    next_in_pts: i64,
+    samples_in: u64,
+    samples_out: u64,
+    decode_errors: u64,
+    hasher: Option<Sha256>,
+    dump: Option<std::io::BufWriter<std::fs::File>>,
+    pcm_buf: Vec<u8>,
+    output_pcm: Option<String>,
+    frame: Frame,
+    out: Frame,
+    pkt: Packet,
+}
+
+static STATS_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn stats_tmp_path(stream: usize) -> PathBuf {
+    let n = STATS_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "fastloud-{}-{}-{}.json",
+        std::process::id(),
+        stream,
+        n
+    ))
+}
+
+impl Worker {
+    fn run(mut self, rx: Receiver<Packet>) -> Result<StreamResult> {
+        for pkt in rx.iter() {
+            let r = self.decoder.send(Some(&pkt));
+            drop(pkt);
+            if r < 0 && r != ff::averror_eagain() {
+                // Same policy as the ffmpeg CLI: report and continue.
+                self.decode_errors += 1;
+                log::warn!(
+                    "stream {}: error decoding packet: {}",
+                    self.input_index,
+                    crate::error::av_err_str(r)
+                );
+            }
+            self.drain_decoder()?;
+        }
+        // flush decoder, graph and encoder
+        self.decoder.send(None);
+        self.drain_decoder()?;
+        if let Some(g) = self.graph.as_mut() {
+            g.push(None)?;
+            self.drain_graph()?;
+        }
+        self.flush_sink()?;
+        let decoder =
+            unsafe { av::cstr_opt((*(*self.decoder.as_ptr()).codec).name) }.unwrap_or_default();
+        let (layout, rate) = unsafe {
+            let c = self.decoder.as_ptr();
+            (
+                av::ChannelLayout::copy_from(&(*c).ch_layout)?.describe(),
+                (*c).sample_rate,
+            )
+        };
+        let graph = self.graph.take().ok_or_else(|| {
+            Error::Invalid(format!(
+                "stream {}: no audio could be decoded",
+                self.input_index
+            ))
+        })?;
+        let stats = graph
+            .finish()?
+            .ok_or_else(|| Error::Stats("loudnorm wrote no statistics".into()))?;
+        if let Some(d) = self.dump.as_mut() {
+            d.flush()?;
+        }
+        let (encoder, bit_rate) = match &self.sink {
+            Sink::Encode {
+                encoder: Some(e), ..
+            } => unsafe {
+                (
+                    Some(encoder_name((*e.as_ptr()).codec)),
+                    Some((*e.as_ptr()).bit_rate),
+                )
+            },
+            _ => (None, None),
+        };
+        let output_index = match &self.sink {
+            Sink::Encode { out_index, .. } => Some(*out_index),
+            _ => None,
+        };
+        Ok(StreamResult {
+            input_index: self.input_index,
+            audio_index: self.audio_index,
+            output_index,
+            decoder,
+            input_layout: layout,
+            input_sample_rate: rate,
+            stats,
+            samples_in: self.samples_in,
+            samples_out: self.samples_out,
+            decode_errors: self.decode_errors,
+            output_pcm: self.output_pcm.clone(),
+            pcm_sha256: self.hasher.take().map(|h| hex(&h.finalize())),
+            encoder,
+            bit_rate,
+        })
+    }
+
+    fn drain_decoder(&mut self) -> Result<()> {
+        loop {
+            let mut frame = std::mem::take(&mut self.frame);
+            let r = self.decoder.receive(&mut frame);
+            let res = match r? {
+                Recv::Got => self.on_decoded(&mut frame).map(|_| true),
+                Recv::Again | Recv::Eof => Ok(false),
+            };
+            frame.unref();
+            self.frame = frame;
+            if !res? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn on_decoded(&mut self, frame: &mut Frame) -> Result<()> {
+        let n = frame.nb_samples();
+        let rate = frame.sample_rate();
+        let shape = (frame.format(), rate, frame.channels());
+        match self.in_fmt {
+            None => self.in_fmt = Some(shape),
+            Some(s) if s != shape => {
+                return invalid(format!(
+                    "stream {}: audio format changes mid-stream ({}@{} {}ch -> {}@{} {}ch); not supported yet",
+                    self.input_index,
+                    av::sample_fmt_name(s.0),
+                    s.1,
+                    s.2,
+                    av::sample_fmt_name(shape.0),
+                    shape.1,
+                    shape.2
+                ));
+            }
+            _ => {}
+        }
+        // Timestamps in 1/sample_rate, continuous when the decoder gives none.
+        let tb = ff::av_make_q(1, rate);
+        let bets = unsafe { (*frame.as_ptr()).best_effort_timestamp };
+        let pts = if bets != ff::AV_NOPTS_VALUE {
+            rescale(bets, self.pkt_tb, tb)
+        } else {
+            self.next_in_pts
+        };
+        frame.set_pts(pts);
+        self.next_in_pts = pts + n as i64;
+        self.samples_in += n as u64;
+
+        if self.graph.is_none() {
+            self.init_graph(frame, tb)?;
+        }
+        self.graph.as_mut().unwrap().push(Some(frame))?;
+        self.drain_graph()
+    }
+
+    fn init_graph(&mut self, first: &Frame, tb: ff::AVRational) -> Result<()> {
+        let layout = unsafe { av::ChannelLayout::copy_from(&(*first.as_ptr()).ch_layout)? };
+        let spec = match &self.sink {
+            Sink::Discard => SinkSpec::default(),
+            Sink::Encode {
+                codec, sample_rate, ..
+            } => {
+                let rate = sample_rate.unwrap_or(first.sample_rate());
+                if let Some(rates) = av::encoder_sample_rates(*codec)
+                    && !rates.contains(&rate) {
+                        return invalid(format!(
+                            "encoder {} does not support {rate} Hz (supported: {rates:?})",
+                            encoder_name(*codec)
+                        ));
+                    }
+                SinkSpec {
+                    sample_fmts: av::encoder_sample_fmts(*codec),
+                    sample_rate: Some(rate),
+                    ch_layout: Some(layout.describe()),
+                }
+            }
+            Sink::Pcm {
+                sample_fmt,
+                sample_rate,
+                ..
+            } => SinkSpec {
+                sample_fmts: Some(vec![*sample_fmt]),
+                sample_rate: Some(sample_rate.unwrap_or(first.sample_rate())),
+                ch_layout: Some(layout.describe()),
+            },
+        };
+        let mut graph = LoudnormGraph::new(first, tb, &self.params, &spec, Some(&self.stats_path))?;
+        let sf = graph.sink_format()?;
+        self.output_pcm = Some(format!(
+            "{}@{}",
+            av::sample_fmt_name(sf.sample_fmt),
+            sf.sample_rate
+        ));
+
+        if let Sink::Encode {
+            codec,
+            bit_rate,
+            global_header,
+            out_index,
+            tx,
+            encoder,
+            tb: enc_tb,
+            sink_tb,
+            ..
+        } = &mut self.sink
+        {
+            *sink_tb = sf.time_base;
+            let enc = Encoder::open(&EncoderSetup {
+                codec: *codec,
+                sample_fmt: sf.sample_fmt,
+                sample_rate: sf.sample_rate,
+                ch_layout: sf.ch_layout.clone(),
+                bit_rate: *bit_rate,
+                global_header: *global_header,
+            })?;
+            if let Some(n) = enc.fixed_frame_size() {
+                graph.set_frame_size(n);
+            }
+            *enc_tb = enc.time_base();
+            tx.send(MuxMsg::Ready {
+                out_index: *out_index,
+                par: enc.params()?,
+                time_base: enc.time_base(),
+            })
+            .map_err(|_| Error::Cancelled)?;
+            *encoder = Some(enc);
+        }
+        self.graph = Some(graph);
+        Ok(())
+    }
+
+    fn drain_graph(&mut self) -> Result<()> {
+        loop {
+            let mut out = std::mem::take(&mut self.out);
+            let r = self.graph.as_mut().unwrap().pull(&mut out);
+            let res = match r? {
+                Recv::Got => self.consume(&mut out).map(|_| true),
+                Recv::Again | Recv::Eof => Ok(false),
+            };
+            out.unref();
+            self.out = out;
+            if !res? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Handles one frame leaving the filter graph.
+    fn consume(&mut self, out: &mut Frame) -> Result<()> {
+        self.samples_out += out.nb_samples() as u64;
+        let need_bytes =
+            self.hasher.is_some() || self.dump.is_some() || matches!(self.sink, Sink::Pcm { .. });
+        if need_bytes {
+            self.pcm_buf.clear();
+            out.append_packed_bytes(&mut self.pcm_buf);
+            if let Some(h) = self.hasher.as_mut() {
+                h.update(&self.pcm_buf);
+            }
+            if let Some(d) = self.dump.as_mut() {
+                d.write_all(&self.pcm_buf)?;
+            }
+        }
+        match &mut self.sink {
+            Sink::Discard => Ok(()),
+            Sink::Pcm { out: w, .. } => Ok(w.write_all(&self.pcm_buf)?),
+            Sink::Encode {
+                encoder,
+                tx,
+                out_index,
+                next_pts,
+                tb,
+                sink_tb,
+                ..
+            } => {
+                let enc = encoder.as_mut().expect("encoder opened in init_graph");
+                let pts = if out.pts() != ff::AV_NOPTS_VALUE {
+                    rescale(out.pts(), *sink_tb, *tb)
+                } else {
+                    *next_pts
+                };
+                out.set_pts(pts);
+                *next_pts = pts + out.nb_samples() as i64;
+                enc.send(Some(out))?;
+                drain_encoder(enc, &mut self.pkt, tx, *out_index)
+            }
+        }
+    }
+
+    fn flush_sink(&mut self) -> Result<()> {
+        match &mut self.sink {
+            Sink::Encode {
+                encoder: Some(enc),
+                tx,
+                out_index,
+                ..
+            } => {
+                enc.send(None)?;
+                drain_encoder(enc, &mut self.pkt, tx, *out_index)
+            }
+            Sink::Pcm { out, .. } => Ok(out.flush()?),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn drain_encoder(
+    enc: &mut Encoder,
+    pkt: &mut Packet,
+    tx: &Sender<MuxMsg>,
+    out_index: usize,
+) -> Result<()> {
+    loop {
+        match enc.receive(pkt)? {
+            Recv::Got => tx
+                .send(MuxMsg::Packet {
+                    out_index,
+                    pkt: pkt.take(),
+                    time_base: enc.time_base(),
+                })
+                .map_err(|_| Error::Cancelled)?,
+            Recv::Again | Recv::Eof => return Ok(()),
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+// ------------------------------------------------------------- the runs ---
+
+struct WorkerSpec {
+    input_index: usize,
+    audio_index: usize,
+    params: LoudnormParams,
+    sink: Sink,
+}
+
+fn make_worker(
+    input: &InputFile,
+    spec: WorkerSpec,
+    common: &CommonOptions,
+    pass: u32,
+) -> Result<Worker> {
+    let st = input.stream(spec.input_index);
+    let par = unsafe { CodecParams::copy_from((*st).codecpar)? };
+    let pkt_tb = input.stream_time_base(spec.input_index);
+    let decoder = Decoder::new(&par, pkt_tb)?;
+    let dump = match &common.dump_pcm {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            let p = dir.join(format!("pass{pass}-a{}.pcm", spec.audio_index));
+            Some(std::io::BufWriter::with_capacity(
+                1 << 20,
+                std::fs::File::create(p)?,
+            ))
+        }
+        None => None,
+    };
+    Ok(Worker {
+        input_index: spec.input_index,
+        audio_index: spec.audio_index,
+        params: spec.params,
+        decoder,
+        pkt_tb,
+        sink: spec.sink,
+        graph: None,
+        stats_path: stats_tmp_path(spec.input_index),
+        in_fmt: None,
+        next_in_pts: 0,
+        samples_in: 0,
+        samples_out: 0,
+        decode_errors: 0,
+        hasher: common.hash_pcm.then(Sha256::new),
+        dump,
+        pcm_buf: Vec::new(),
+        output_pcm: None,
+        frame: Frame::new(),
+        out: Frame::new(),
+        pkt: Packet::new(),
+    })
+}
+
+enum Route {
+    Drop,
+    Audio(usize),
+    Copy(usize),
+}
+
+/// Demuxes `input`, dispatching packets according to `routes`; returns the
+/// first real error from any stage.
+fn run_demux(
+    mut input: InputFile,
+    routes: Vec<Route>,
+    workers: Vec<Worker>,
+    mux: Option<(OutputFile, usize, Receiver<MuxMsg>)>,
+    mux_tx: Option<Sender<MuxMsg>>,
+    ts_offset: i64,
+    progress: Option<(&ProgressFn, u32, u32)>,
+) -> Result<Vec<StreamResult>> {
+    let duration = input.duration_secs();
+    let start = Instant::now();
+    let mut last_report = Instant::now();
+
+    std::thread::scope(|s| {
+        let mut worker_tx = Vec::new();
+        let mut worker_handles = Vec::new();
+        for w in workers {
+            let (tx, rx) = bounded::<Packet>(WORKER_QUEUE);
+            worker_tx.push(tx);
+            let name = format!("audio-{}", w.input_index);
+            worker_handles.push(
+                std::thread::Builder::new()
+                    .name(name)
+                    .spawn_scoped(s, move || w.run(rx))?,
+            );
+        }
+        let mux_handle = match mux {
+            Some((out, pending, rx)) => Some(
+                std::thread::Builder::new()
+                    .name("mux".into())
+                    .spawn_scoped(s, move || run_mux(out, pending, rx))?,
+            ),
+            None => None,
+        };
+
+        let offsets: Vec<i64> = (0..input.nb_streams())
+            .map(|i| rescale(ts_offset, ff::AV_TIME_BASE_Q, input.stream_time_base(i)))
+            .collect();
+        let mut pkt = Packet::new();
+        let mut demux_err = None;
+        loop {
+            match input.read(&mut pkt) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    demux_err = Some(e);
+                    break;
+                }
+            }
+            let si = pkt.stream_index();
+            if si >= routes.len() {
+                pkt.unref();
+                continue;
+            }
+            pkt.shift_ts(offsets[si]);
+            if let Some((cb, pass, passes)) = progress
+                && last_report.elapsed() >= Duration::from_millis(200) {
+                    last_report = Instant::now();
+                    let ts = if pkt.dts() != ff::AV_NOPTS_VALUE {
+                        pkt.dts()
+                    } else {
+                        pkt.pts()
+                    };
+                    if ts != ff::AV_NOPTS_VALUE {
+                        let position = ts as f64 * ff::av_q2d(input.stream_time_base(si));
+                        cb(&Progress {
+                            pass,
+                            passes,
+                            position,
+                            duration,
+                            elapsed: start.elapsed().as_secs_f64(),
+                        });
+                    }
+                }
+            let ok = match routes[si] {
+                Route::Drop => {
+                    pkt.unref();
+                    true
+                }
+                Route::Audio(w) => worker_tx[w].send(pkt.take()).is_ok(),
+                Route::Copy(out_index) => mux_tx
+                    .as_ref()
+                    .expect("copy route without muxer")
+                    .send(MuxMsg::Packet {
+                        out_index,
+                        pkt: pkt.take(),
+                        time_base: input.stream_time_base(si),
+                    })
+                    .is_ok(),
+            };
+            if !ok {
+                break; // a downstream stage failed; its error is collected below
+            }
+        }
+        drop(worker_tx);
+        drop(mux_tx);
+
+        let mut first_err: Option<Error> = demux_err;
+        let mut note = |e: Error| match (&first_err, &e) {
+            (None, _) | (Some(Error::Cancelled), _) => first_err = Some(e),
+            _ => {}
+        };
+        let mut results = Vec::new();
+        for h in worker_handles {
+            match h.join() {
+                Ok(Ok(r)) => results.push(r),
+                Ok(Err(e)) => note(e),
+                Err(_) => note(Error::Panic),
+            }
+        }
+        if let Some(h) = mux_handle {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => note(e),
+                Err(_) => note(Error::Panic),
+            }
+        }
+        if let Some((cb, pass, passes)) = progress {
+            cb(&Progress {
+                pass,
+                passes,
+                position: duration.unwrap_or(0.0),
+                duration,
+                elapsed: start.elapsed().as_secs_f64(),
+            });
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(results),
+        }
+    })
+}
+
+fn run_mux(mut out: OutputFile, mut pending: usize, rx: Receiver<MuxMsg>) -> Result<()> {
+    let mut buffered: Vec<(usize, Packet, ff::AVRational)> = Vec::new();
+    if pending == 0 {
+        out.write_header()?;
+    }
+    for msg in rx.iter() {
+        match msg {
+            MuxMsg::Ready {
+                out_index,
+                par,
+                time_base,
+            } => {
+                out.set_encoded_params(out_index, &par, time_base)?;
+                pending -= 1;
+                if pending == 0 {
+                    out.write_header()?;
+                    for (i, p, tb) in buffered.drain(..) {
+                        out.write(i, p, tb)?;
+                    }
+                }
+            }
+            MuxMsg::Packet {
+                out_index,
+                pkt,
+                time_base,
+            } => {
+                if pending == 0 {
+                    out.write(out_index, pkt, time_base)?;
+                } else {
+                    buffered.push((out_index, pkt, time_base));
+                }
+            }
+        }
+    }
+    if pending > 0 {
+        return Err(Error::Cancelled);
+    }
+    out.finish()
+}
+
+fn ts_offset_of(input: &InputFile) -> i64 {
+    // Like the ffmpeg CLI without -copyts: shift everything so the file starts at 0.
+    input.start_time().map_or(0, |s| -s)
+}
+
+/// Analysis pass: decodes the selected audio streams and runs loudnorm on
+/// each (in parallel), returning loudnorm's statistics.
+pub fn analyze(
+    input_path: &Path,
+    params: &LoudnormParams,
+    common: &CommonOptions,
+    progress: Option<(&ProgressFn, u32, u32)>,
+) -> Result<PassReport> {
+    params.validate()?;
+    let t0 = Instant::now();
+    let mut input = InputFile::open(input_path)?;
+    let selected = common.audio.resolve(&input)?;
+    input.discard_all_except(&selected);
+    let audio_all: Vec<usize> = (0..input.nb_streams())
+        .filter(|&i| input.stream_type(i) == ff::AVMEDIA_TYPE_AUDIO)
+        .collect();
+
+    let mut routes: Vec<Route> = (0..input.nb_streams()).map(|_| Route::Drop).collect();
+    let mut workers = Vec::new();
+    for (w, &si) in selected.iter().enumerate() {
+        routes[si] = Route::Audio(w);
+        let audio_index = audio_all.iter().position(|&x| x == si).unwrap();
+        workers.push(make_worker(
+            &input,
+            WorkerSpec {
+                input_index: si,
+                audio_index,
+                params: params.clone(),
+                sink: Sink::Discard,
+            },
+            common,
+            1,
+        )?);
+    }
+    let ts = ts_offset_of(&input);
+    let streams = run_demux(input, routes, workers, None, None, ts, progress)?;
+    Ok(PassReport {
+        pass: 1,
+        kind: "analyze",
+        seconds: t0.elapsed().as_secs_f64(),
+        streams,
+    })
+}
+
+/// Output codec choice.
+#[derive(Clone, Debug, Default)]
+pub struct EncodeOptions {
+    /// Encoder name (`ac3`, `aac`, `eac3`, `flac`, ...). `None` = same codec as the source.
+    pub codec: Option<String>,
+    /// Bit rate in bit/s. `None` = source bit rate (or encoder default).
+    pub bit_rate: Option<i64>,
+    /// Output sample rate. `None` = source sample rate.
+    pub sample_rate: Option<i32>,
+    /// Container format name (`None` = from output file extension).
+    pub format: Option<String>,
+}
+
+/// Normalization pass: writes `output` with the selected audio streams
+/// normalized and re-encoded; every other stream is copied unchanged.
+/// `per_stream` gives the loudnorm parameters for each selected audio stream
+/// in selection order.
+pub fn normalize_pass(
+    input_path: &Path,
+    output_path: &Path,
+    per_stream: &dyn Fn(usize) -> LoudnormParams,
+    enc: &EncodeOptions,
+    common: &CommonOptions,
+    pass: u32,
+    progress: Option<(&ProgressFn, u32, u32)>,
+) -> Result<PassReport> {
+    let t0 = Instant::now();
+    let input = InputFile::open(input_path)?;
+    let selected = common.audio.resolve(&input)?;
+    let audio_all: Vec<usize> = (0..input.nb_streams())
+        .filter(|&i| input.stream_type(i) == ff::AVMEDIA_TYPE_AUDIO)
+        .collect();
+
+    let mut out = OutputFile::create(output_path, enc.format.as_deref())?;
+    let global_header = out.wants_global_header();
+    let (mux_tx, mux_rx) = bounded::<MuxMsg>(MUX_QUEUE);
+    let ts = ts_offset_of(&input);
+
+    let mut routes: Vec<Route> = (0..input.nb_streams()).map(|_| Route::Drop).collect();
+    let mut workers = Vec::new();
+    #[allow(clippy::needless_range_loop)] // `si` is a libav stream index, used beyond `routes`
+    for si in 0..input.nb_streams() {
+        let st = input.stream(si);
+        let ty = input.stream_type(si);
+        if let Some(w) = selected.iter().position(|&x| x == si) {
+            let par = unsafe { CodecParams::copy_from((*st).codecpar)? };
+            let codec = match &enc.codec {
+                Some(name) => av::find_encoder_by_name(name)?,
+                None => av::find_encoder_by_id(par.codec_id())?,
+            };
+            let cid = unsafe { (*codec).id };
+            if !out.supports_codec(cid) {
+                return invalid(format!(
+                    "{} cannot store {}",
+                    out.format_name(),
+                    codec_name(cid)
+                ));
+            }
+            let bit_rate = enc.bit_rate.unwrap_or(if enc.codec.is_none() {
+                par.bit_rate()
+            } else {
+                0
+            });
+            let tag = format!(
+                "FastLoud {} (lavc {})",
+                env!("CARGO_PKG_VERSION"),
+                encoder_name(codec)
+            );
+            let out_index = out.add_encoded_stream(st, &tag)?;
+            routes[si] = Route::Audio(w);
+            let audio_index = audio_all.iter().position(|&x| x == si).unwrap();
+            workers.push(make_worker(
+                &input,
+                WorkerSpec {
+                    input_index: si,
+                    audio_index,
+                    params: per_stream(w),
+                    sink: Sink::Encode {
+                        codec,
+                        bit_rate,
+                        sample_rate: enc.sample_rate,
+                        global_header,
+                        out_index,
+                        tx: mux_tx.clone(),
+                        encoder: None,
+                        next_pts: 0,
+                        tb: ff::av_make_q(1, 1),
+                        sink_tb: ff::av_make_q(1, 1),
+                    },
+                },
+                common,
+                pass,
+            )?);
+        } else {
+            let id = unsafe { (*(*st).codecpar).codec_id };
+            let copyable = matches!(
+                ty,
+                ff::AVMEDIA_TYPE_VIDEO
+                    | ff::AVMEDIA_TYPE_AUDIO
+                    | ff::AVMEDIA_TYPE_SUBTITLE
+                    | ff::AVMEDIA_TYPE_ATTACHMENT
+            ) && out.supports_codec(id);
+            if copyable {
+                routes[si] = Route::Copy(out.add_copy_stream(st)?);
+            } else {
+                log::warn!(
+                    "dropping stream {si} ({} {}): not supported by {}",
+                    av::media_type_name(ty),
+                    codec_name(id),
+                    out.format_name()
+                );
+            }
+        }
+    }
+    out.copy_global(&input, ts)?;
+    let pending = workers.len();
+    let streams = run_demux(
+        input,
+        routes,
+        workers,
+        Some((out, pending, mux_rx)),
+        Some(mux_tx),
+        ts,
+        progress,
+    )?;
+    Ok(PassReport {
+        pass,
+        kind: "normalize",
+        seconds: t0.elapsed().as_secs_f64(),
+        streams,
+    })
+}
+
+/// Full normalization (one or two passes), the `fastloud IN OUT` command.
+pub fn normalize(
+    input: &Path,
+    output: &Path,
+    params: &LoudnormParams,
+    passes: u32,
+    enc: &EncodeOptions,
+    common: &CommonOptions,
+    progress: Option<&ProgressFn>,
+) -> Result<Vec<PassReport>> {
+    params.validate()?;
+    if !(1..=2).contains(&passes) {
+        return invalid("passes must be 1 or 2");
+    }
+    check_distinct(input, output)?;
+    let mut reports = Vec::new();
+    let mut per: Vec<LoudnormParams> = Vec::new();
+    if passes == 2 {
+        let a = analyze(
+            input,
+            params,
+            &CommonOptions {
+                hash_pcm: false,
+                dump_pcm: None,
+                ..common.clone()
+            },
+            progress.map(|p| (p, 1, 2)),
+        )?;
+        for s in &a.streams {
+            let mut p = params.clone();
+            match Measured::from_stats(&s.stats) {
+                Some(m) => p.measured = Some(m),
+                None => log::warn!(
+                    "stream {}: analysis gave non-finite values (silence?); using single-pass dynamic mode",
+                    s.input_index
+                ),
+            }
+            per.push(p);
+        }
+        reports.push(a);
+    }
+    let per_stream = |w: usize| per.get(w).cloned().unwrap_or_else(|| params.clone());
+    let pass = passes;
+    reports.push(normalize_pass(
+        input,
+        output,
+        &per_stream,
+        enc,
+        common,
+        pass,
+        progress.map(|p| (p, pass, passes)),
+    )?);
+    Ok(reports)
+}
+
+/// Renders the normalized PCM of one audio stream to a raw file, like
+/// `ffmpeg -i IN -map 0:a:N -af loudnorm=... -ar R -c:a pcm_<fmt> -f <fmt> OUT`.
+pub fn render_pcm(
+    input_path: &Path,
+    audio_index: usize,
+    params: &LoudnormParams,
+    sample_fmt: ff::AVSampleFormat,
+    sample_rate: Option<i32>,
+    out: Box<dyn Write + Send>,
+    common: &CommonOptions,
+) -> Result<PassReport> {
+    params.validate()?;
+    let t0 = Instant::now();
+    let mut input = InputFile::open(input_path)?;
+    let si = AudioSelection::Indices(vec![audio_index]).resolve(&input)?[0];
+    input.discard_all_except(&[si]);
+    let mut routes: Vec<Route> = (0..input.nb_streams()).map(|_| Route::Drop).collect();
+    routes[si] = Route::Audio(0);
+    let w = make_worker(
+        &input,
+        WorkerSpec {
+            input_index: si,
+            audio_index,
+            params: params.clone(),
+            sink: Sink::Pcm {
+                sample_fmt,
+                sample_rate,
+                out,
+            },
+        },
+        common,
+        1,
+    )?;
+    let ts = ts_offset_of(&input);
+    let streams = run_demux(input, routes, vec![w], None, None, ts, None)?;
+    Ok(PassReport {
+        pass: 1,
+        kind: "render",
+        seconds: t0.elapsed().as_secs_f64(),
+        streams,
+    })
+}
+
+fn check_distinct(input: &Path, output: &Path) -> Result<()> {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output))
+        && a == b {
+            return invalid("output must not be the input file");
+        }
+    Ok(())
+}

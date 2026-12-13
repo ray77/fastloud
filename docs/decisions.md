@@ -1,0 +1,72 @@
+# Entscheidungen (Decision Log)
+
+Jede Entscheidung mit Datum, Begründung und Konsequenz. Neue Einträge unten anhängen.
+
+## D1 – Lizenz LGPL-2.1-or-later (2026-12-13)
+Ein Rust-Port von `af_loudnorm.c` / `ebur128.c` (LGPL-2.1+) ist ein abgeleitetes Werk. FastLoud steht daher
+unter LGPL-2.1-or-later (`LICENSE`). Direkte Portierung des FFmpeg-Codes ist erlaubt; Attribution in den
+Quelldateien beibehalten. Jede neue Abhängigkeit muss LGPL-kompatibel sein.
+
+## D2 – Fixierter FFmpeg-Stand: n9.0.2 (2026-12-13)
+`third_party/FFmpeg` ist ein Git-Submodul auf Tag `n9.0.2`, Commit `946fcce07b6dcd0331c8cc609192aeff5e1924f8`.
+Das entspricht exakt der installierten Homebrew-Version (libavcodec 63.1.102, libavfilter 12.1.102, …),
+sodass Referenzausgaben des `ffmpeg`-Programms direkt vergleichbar sind. Stufe 1 linkt gegen die
+Homebrew-Bibliotheken (per pkg-config, austauschbar über `PKG_CONFIG_PATH`); ein eigener minimaler
+FFmpeg-Build folgt später.
+
+## D3 – Definition „1:1 wie FFmpeg“ (Referenzpipeline) (2026-12-13)
+Referenz ist das `ffmpeg`-CLI n9.0.2 mit **`-ar <Eingangsrate>`**:
+
+```
+ffmpeg -i IN -map 0 -c copy -c:a <codec> -b:a <bitrate> -ar <rate> -filter:a:N loudnorm=... OUT
+```
+
+Begründung: loudnorm arbeitet im dynamischen Modus intern mit 192 kHz. Ohne `-ar` wählt das CLI die
+Encoder-Rate, die 192 kHz am nächsten liegt – bei AC3 48 kHz, bei **AAC aber 96 kHz**, bei PCM 192 kHz.
+FastLoud behält standardmäßig die Eingangsrate (D5), das entspricht `-ar <Eingangsrate>`.
+
+Filterkette (identisch zum CLI, siehe `docs/ffmpeg-cli-audio-path.md`):
+`abuffer → [auto aresample] → loudnorm → [auto aresample] → aformat → abuffersink`.
+Die Konverter fügt libavfilter mit Standardoptionen selbst ein. Wichtig für die spätere eigene Engine:
+Das Upsampling 48→192 kHz rechnet swresample intern in **float (FLTP)**, das Downsampling in **double (DBLP)**.
+
+## D4 – Two-Pass-Rezept (2026-12-13)
+Wie das verbreitete FFmpeg-Rezept: Pass 1 `print_format=json`, Pass 2 mit
+`measured_I/measured_LRA/measured_TP/measured_thresh/offset` = **exakt die von Pass 1 gedruckten Strings**
+(`%.2f`-gerundet) und `linear=true`. Ist die Bedingung für den linearen Modus nicht erfüllt
+(`measured_LRA > LRA` oder True Peak würde überschritten), fällt loudnorm still auf dynamisch zurück –
+bei Spielfilmen (LRA 15–22 LU) mit `LRA=11` ist das der Normalfall. Nicht-endliche Messwerte
+(digitale Stille, `-inf`) ⇒ Pass 2 läuft ohne Messwerte (Single-Pass-Verhalten), mit Warnung.
+Standard ist `--passes 2`.
+
+## D5 – Standard-Ausgabecodec = Quellcodec (2026-12-13)
+Ohne `--codec`: gleicher Codec (Encoder per Codec-ID), gleiche Bitrate, gleiche Kanalbelegung,
+gleiche Samplerate wie die Quelle. Entscheidung des Projektinhabers.
+
+## D6 – Zeitstempel und Container (2026-12-13)
+* Wie das CLI ohne `-copyts`: alle Zeitstempel um `-start_time` verschoben, Kapitel ebenso.
+* Kopierte Streams: Codec-Parameter, Zeitbasis, Disposition, Metadaten, Codec-Tag-Regel wie `streamcopy_init`.
+* Neu kodierte Audiostreams: Metadaten der Quelle **ohne** veraltete mkvmerge-Statistik-Tags
+  (`BPS`, `DURATION`, `NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES`, `_STATISTICS_*`) – das CLI kopiert diese
+  ungeprüft, obwohl sie nach dem Neukodieren falsch sind. Tag `encoder` = `FastLoud <ver> (lavc <encoder>)`.
+* Unbekannte/nicht muxbare Streams (z. B. Data) werden mit Warnung verworfen.
+* Matroska-Dateien sind nie byte-identisch (zufällige UIDs, Datum) – verglichen werden Paketdaten,
+  Zeitstempel, Parameter, Tags und Kapitel (`scripts/ffref.py`).
+
+## D7 – Pipeline-Architektur Stufe 1 (2026-12-13)
+Demux-Thread → je ausgewählter Audiospur ein Worker-Thread (Decode → loudnorm-Graph → Encode) →
+Mux-Thread. Video/Untertitel/Anhänge gehen ohne Dekodierung direkt zum Muxer. Alle Queues begrenzt
+(Worker 48 Pakete, Muxer 256) ⇒ Backpressure, konstanter Speicher. Der Muxer puffert nur, bis alle
+Encoder initialisiert sind (Parameter stehen erst nach dem ersten dekodierten Frame fest, wie im CLI).
+Mehrere Audiospuren werden bereits parallel verarbeitet.
+
+Bekannte Abweichungen vom CLI (bewusst, ohne Einfluss auf die Vergleichsfälle):
+* Formatwechsel mitten im Stream ⇒ Fehler (CLI baut den Graphen neu auf und verliert dabei den loudnorm-Zustand).
+* Encoder bekommt Frames exakter Größe über `av_buffersink_set_frame_size` statt über die Sync-Queue des CLI
+  (gleiche Samples, gleiche Paketgrenzen – verifiziert).
+* Downmix-Side-Data wird nicht an `abuffer` übergeben; relevant nur bei Kanal-Remix, den FastLoud nicht macht.
+
+## D8 – Validierungsprinzip (2026-12-13)
+Ein Ergebnis gilt nur als korrekt, wenn `scripts/ffref.py` gegen das CLI „identical“ meldet
+(Statistik-Strings, PCM-SHA-256, Paketdaten aller Streams, Audio-Zeitstempel, Tags, Kapitel).
+Für bitgenaue Lokalisierung von Abweichungen: `fastloud pcm` + `pcmdiff`.
