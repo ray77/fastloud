@@ -232,6 +232,7 @@ name = "fastloud"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "fastloud-cref",
  "fastloud-ffi",
  "libc",
  "log",
@@ -252,6 +253,10 @@ dependencies = [
  "log",
  "serde_json",
 ]
+
+[[package]]
+name = "fastloud-cref"
+version = "0.1.0"
 
 [[package]]
 name = "fastloud-ffi"

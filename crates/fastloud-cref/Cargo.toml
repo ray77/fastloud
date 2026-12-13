@@ -1,0 +1,10 @@
+[package]
+name = "fastloud-cref"
+description = "Test oracle: FFmpeg's own C objects (ebur128.o, ...) from the -Os reference build, linked for differential tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]

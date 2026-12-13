@@ -11,6 +11,7 @@ pub mod bench;
 pub mod error;
 pub mod graph;
 pub mod mux;
+pub mod native;
 pub mod params;
 pub mod pipeline;
 pub mod probe;
