@@ -1,0 +1,21 @@
+# Test media – never commit (originals are read-only, see Readme §7)
+/Samples/
+*.mkv
+*.mp4
+*.m4a
+*.ac3
+*.eac3
+*.flac
+*.wav
+*.raw
+*.pcm
+
+# Generated results, references and benchmarks
+/work/
+/target/
+**/*.rs.bk
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
