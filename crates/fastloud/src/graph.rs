@@ -101,6 +101,22 @@ impl LoudnormGraph {
         sink_spec: &SinkSpec,
         stats_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::build(first, time_base, Some((params, stats_path)), sink_spec)
+    }
+
+    /// Same graph without loudnorm: only the format/rate conversion that
+    /// libavfilter inserts to satisfy `sink_spec` (used by the benchmarks to
+    /// time the resampling stages in isolation).
+    pub fn convert(first: &Frame, time_base: ff::AVRational, sink_spec: &SinkSpec) -> Result<Self> {
+        Self::build(first, time_base, None, sink_spec)
+    }
+
+    fn build(
+        first: &Frame,
+        time_base: ff::AVRational,
+        loudnorm: Option<(&LoudnormParams, Option<&Path>)>,
+        sink_spec: &SinkSpec,
+    ) -> Result<Self> {
         unsafe {
             let graph = ff::avfilter_graph_alloc();
             if graph.is_null() {
@@ -131,21 +147,27 @@ impl LoudnormGraph {
             me.src = src;
 
             // --- loudnorm: the original filter, options as on the CLI.
-            let ln = alloc_filter(graph, "loudnorm", "loudnorm")?;
-            for (k, v) in params.filter_options() {
-                set_opt(ln as _, k, &v, "loudnorm")?;
-            }
-            if let Some(p) = stats_path {
-                set_opt(ln as _, "print_format", "json", "loudnorm")?;
-                let ps = p
-                    .to_str()
-                    .ok_or_else(|| Error::Invalid(format!("non UTF-8 path {}", p.display())))?;
-                set_opt(ln as _, "stats_file", ps, "loudnorm")?;
-                me.stats_path = Some(p.to_path_buf());
-            }
-            check(ff::avfilter_init_str(ln, ptr::null()), || {
-                "loudnorm init".into()
-            })?;
+            let ln = match loudnorm {
+                Some((params, stats_path)) => {
+                    let ln = alloc_filter(graph, "loudnorm", "loudnorm")?;
+                    for (k, v) in params.filter_options() {
+                        set_opt(ln as _, k, &v, "loudnorm")?;
+                    }
+                    if let Some(p) = stats_path {
+                        set_opt(ln as _, "print_format", "json", "loudnorm")?;
+                        let ps = p.to_str().ok_or_else(|| {
+                            Error::Invalid(format!("non UTF-8 path {}", p.display()))
+                        })?;
+                        set_opt(ln as _, "stats_file", ps, "loudnorm")?;
+                        me.stats_path = Some(p.to_path_buf());
+                    }
+                    check(ff::avfilter_init_str(ln, ptr::null()), || {
+                        "loudnorm init".into()
+                    })?;
+                    Some(ln)
+                }
+                None => None,
+            };
 
             // --- aformat with the consumer's constraints, then a plain sink —
             // the same structure as the CLI's `format_out_*` + abuffersink.
@@ -169,12 +191,21 @@ impl LoudnormGraph {
             })?;
             me.sink = sink;
 
-            check(ff::avfilter_link(src, 0, ln, 0), || {
-                "link abuffer->loudnorm".into()
-            })?;
-            check(ff::avfilter_link(ln, 0, fmt, 0), || {
-                "link loudnorm->aformat".into()
-            })?;
+            match ln {
+                Some(ln) => {
+                    check(ff::avfilter_link(src, 0, ln, 0), || {
+                        "link abuffer->loudnorm".into()
+                    })?;
+                    check(ff::avfilter_link(ln, 0, fmt, 0), || {
+                        "link loudnorm->aformat".into()
+                    })?;
+                }
+                None => {
+                    check(ff::avfilter_link(src, 0, fmt, 0), || {
+                        "link abuffer->aformat".into()
+                    })?;
+                }
+            }
             check(ff::avfilter_link(fmt, 0, sink, 0), || {
                 "link aformat->sink".into()
             })?;
@@ -205,6 +236,22 @@ impl LoudnormGraph {
         let f = frame.map_or(ptr::null_mut(), |f| f.as_mut_ptr());
         check(
             unsafe { ff::av_buffersrc_add_frame_flags(self.src, f, 0) },
+            || "av_buffersrc_add_frame".into(),
+        )?;
+        Ok(())
+    }
+
+    /// Feeds a new reference to `frame`, leaving it untouched (the graph
+    /// then treats the data as read-only).
+    pub fn push_ref(&mut self, frame: &Frame) -> Result<()> {
+        check(
+            unsafe {
+                ff::av_buffersrc_add_frame_flags(
+                    self.src,
+                    frame.as_ptr() as *mut _,
+                    ff::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
+                )
+            },
             || "av_buffersrc_add_frame".into(),
         )?;
         Ok(())

@@ -2,7 +2,7 @@
 //! `fastloud` command line tool.
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use fastloud::pipeline::{
     self, AudioSelection, CommonOptions, EncodeOptions, PassReport, Progress,
 };
@@ -42,6 +42,8 @@ enum Cmd {
     /// Render the normalized PCM of one audio stream to a raw file
     /// (validation tool; equivalent to `ffmpeg ... -c:a pcm_<fmt> -f <fmt>`).
     Pcm(PcmArgs),
+    /// Time the processing stages (in memory) and optionally the whole pipeline.
+    Benchmark(BenchArgs),
     /// Show hardware, backends and linked library versions.
     Devices {
         #[arg(long)]
@@ -197,21 +199,44 @@ struct PcmArgs {
     json: bool,
 }
 
+#[derive(Args)]
+struct BenchArgs {
+    input: PathBuf,
+    #[command(flatten)]
+    ln: LoudnormArgs,
+    /// Audio streams for `e2e`; the in-memory stages use the first selected one.
+    #[arg(long, default_value = "all")]
+    audio: String,
+    /// Stages: decode, up, loudnorm, down, chain, linear, e2e; `engine` = all but e2e; `all`.
+    #[arg(long, default_value = "engine")]
+    stages: String,
+    /// Seconds of audio held in memory for the engine stages (0 = whole stream).
+    #[arg(long, default_value_t = 120.0)]
+    seconds: f64,
+    /// Measured runs per stage.
+    #[arg(long, default_value_t = 3)]
+    repeat: u32,
+    /// Unmeasured runs before them.
+    #[arg(long, default_value_t = 1)]
+    warmup: u32,
+    /// Passes for `e2e`.
+    #[arg(long, default_value_t = 2)]
+    passes: u32,
+    /// Directory for the temporary `e2e` output (default: system temp dir).
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     // `fastloud IN OUT ...` is shorthand for `fastloud normalize IN OUT ...`.
-    let known = [
-        "normalize",
-        "analyze",
-        "probe",
-        "pcm",
-        "devices",
-        "help",
-        "-h",
-        "--help",
-        "-V",
-        "--version",
-    ];
+    let mut known: Vec<String> = Cli::command()
+        .get_subcommands()
+        .map(|c| c.get_name().to_string())
+        .collect();
+    known.extend(["help", "-h", "--help", "-V", "--version"].map(String::from));
     // Skip leading global flags (-q, -v, -vv, --quiet, --verbose).
     let is_global = |a: &String| {
         a == "--quiet"
@@ -223,7 +248,7 @@ fn main() {
     };
     let pos = args.iter().skip(1).position(|a| !is_global(a));
     if let Some(p) = pos.map(|p| p + 1)
-        && !known.contains(&args[p].as_str())
+        && !known.contains(&args[p])
         && !args[p].starts_with('-')
     {
         args.insert(p, "normalize".into());
@@ -279,6 +304,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Analyze(a) => cmd_analyze(a, quiet),
         Cmd::Probe { input, json } => cmd_probe(input, json),
         Cmd::Pcm(a) => cmd_pcm(a),
+        Cmd::Benchmark(a) => cmd_benchmark(a, quiet),
         Cmd::Devices { json } => cmd_devices(json),
     }
 }
@@ -579,6 +605,94 @@ fn cmd_pcm(a: PcmArgs) -> Result<()> {
             params.ffmpeg_filter_string()
         );
     }
+    Ok(())
+}
+
+fn cmd_benchmark(a: BenchArgs, quiet: bool) -> Result<()> {
+    use fastloud::bench::{self, BenchOptions, Stage};
+    let stages = Stage::parse_list(&a.stages)?;
+    let e2e_output = stages.contains(&Stage::E2e).then(|| {
+        let ext = a
+            .input
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mkv");
+        a.out_dir
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("fastloud-bench-{}.{ext}", std::process::id()))
+    });
+    let opts = BenchOptions {
+        audio: AudioSelection::parse(&a.audio)?,
+        seconds: (a.seconds > 0.0).then_some(a.seconds),
+        warmup: a.warmup,
+        repeat: a.repeat,
+        stages,
+        params: a.ln.params(),
+        passes: a.passes,
+        e2e_output,
+    };
+    let say = |s: &str| eprintln!("benchmark: {s}");
+    let r = bench::benchmark(
+        &a.input,
+        &opts,
+        (!quiet).then_some(&say as &bench::BenchProgressFn),
+    )?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    println!("input:  {} (a:{}: {})", r.input, r.audio_index, r.stream);
+    println!(
+        "host:   {}, {} logical cores, {}/{}, load {:.2} {:.2} {:.2}",
+        r.host.cpu,
+        r.host.logical_cores,
+        r.host.os,
+        r.host.arch,
+        r.host.load_average[0],
+        r.host.load_average[1],
+        r.host.load_average[2]
+    );
+    println!("params: {}", r.params);
+    println!(
+        "runs:   {} measured after {} warm-up; engine stages on {:.1} s of audio in memory",
+        r.repeat, r.warmup, r.audio_seconds
+    );
+    println!();
+    println!(
+        "{:<9} {:>9} {:>9} {:>9} {:>10} {:>6}  detail",
+        "stage", "median", "min", "max", "realtime", "cores"
+    );
+    for s in &r.results {
+        println!(
+            "{:<9} {:>8.3}s {:>8.3}s {:>8.3}s {:>9.1}x {:>6.2}  {}",
+            format!("{:?}", s.stage).to_lowercase(),
+            s.median_wall,
+            s.min_wall,
+            s.max_wall,
+            s.realtime,
+            s.cpu_cores,
+            s.detail
+        );
+        if s.stage == Stage::E2e {
+            for (i, run) in s.runs.iter().enumerate() {
+                let p: Vec<String> = run.passes.iter().map(|x| format!("{x:.2}s")).collect();
+                println!("{:<9} run {}: passes {}", "", i + 1, p.join(" + "));
+            }
+        }
+    }
+    for s in &r.skipped {
+        println!(
+            "{:<9} skipped: {}",
+            format!("{:?}", s.stage).to_lowercase(),
+            s.reason
+        );
+    }
+    println!();
+    println!(
+        "peak RSS: {:.0} MiB",
+        r.peak_rss_bytes as f64 / (1u64 << 20) as f64
+    );
     Ok(())
 }
 

@@ -7,6 +7,7 @@
 //! this backend and against the ffmpeg CLI.
 
 pub mod av;
+pub mod bench;
 pub mod error;
 pub mod graph;
 pub mod mux;

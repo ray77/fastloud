@@ -168,7 +168,12 @@ impl OutputFile {
             )?;
             // Same tags the ffmpeg CLI drops after copying (copy_meta in
             // fftools/ffmpeg_mux_init.c): they describe the source file.
-            for key in ["creation_time", "company_name", "product_name", "product_version"] {
+            for key in [
+                "creation_time",
+                "company_name",
+                "product_name",
+                "product_version",
+            ] {
                 let k = cstring(key)?;
                 ff::av_dict_set(&mut (*self.ctx).metadata, k.as_ptr(), ptr::null(), 0);
             }

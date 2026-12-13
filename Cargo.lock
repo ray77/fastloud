@@ -233,6 +233,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "fastloud-ffi",
+ "libc",
  "log",
  "serde",
  "serde_json",

@@ -34,6 +34,8 @@ crates/fastloud-cli   Programm `fastloud`
 tools/pcmdiff         bitweiser PCM-Vergleich (Streaming, SHA-256, Lokalisierung von Abweichungen)
 scripts/ffref.py      Referenzvergleich FastLoud vs. ffmpeg-CLI
 scripts/synth.py      synthetische Grenzfall-Suite (ruft ffref.py)
+scripts/bench.py      Benchmark-Harness: Varianten vs. ffmpeg-CLI, Historie
+scripts/profile.py    Sampling-Profil (macOS sample / Linux perf) nach Bibliothek/Funktion
 third_party/FFmpeg    fixierter FFmpeg-Quellstand n9.0.2 (Submodul, nur Referenz)
 work/                 Testergebnisse und erzeugte Medien (nicht versioniert)
 Samples/              Original-Testfilme (nicht versioniert, niemals verändern)
@@ -81,3 +83,49 @@ pcmdiff a.raw b.raw --format f64le --channels 6 --rate 48000 --show 10
 ```
 
 Kurze Testausschnitte ohne Neukodierung: `ffmpeg -ss 600 -t 120 -i Samples/X.mkv -map 0 -c copy work/clips/x-120s.mkv`.
+
+## Benchmarks
+
+`fastloud benchmark` misst die Stufen eines Audiostreams einzeln, auf Audio im Speicher
+(`--seconds`, Standard 120 s), mit Aufwärmlauf und mehreren gemessenen Läufen:
+
+| Stufe | misst |
+|---|---|
+| `decode` | Demux + Dekodierung |
+| `up` | Konvertierung auf dbl/192 kHz (swresample, wie vor loudnorm) |
+| `loudnorm` | loudnorm allein (dynamisch, 192 kHz) |
+| `down` | Rückkonvertierung auf Format/Rate der Quelle |
+| `chain` | die echte Kette `up + loudnorm + down`, = Arbeit pro Stream im Normalisierungs-Pass |
+| `linear` | loudnorm im linearen Modus (nur wenn loudnorm ihn mit den Zielen wählen würde) |
+| `e2e` | `fastloud IN OUT` komplett (alle Pässe, Encoder, Mux), ganze Datei; nur mit `--stages all` oder `e2e` |
+
+```bash
+fastloud benchmark work/clips/testmovie1-120s.mkv --lufs -16 --lra 11 --true-peak -1.5
+fastloud benchmark IN --stages all --repeat 3 --json
+```
+
+Bericht: Median/Min/Max, Echtzeitfaktor, genutzte Kerne (CPU-Zeit/Wandzeit), Peak-RSS,
+Load-Average beim Start. **Nur auf sonst ruhigem Rechner messen** (Load < ~1,5), sonst streuen
+die Werte stark.
+
+`scripts/bench.py` vergleicht Binaries (z. B. zwei Commits) untereinander und mit dem ffmpeg-CLI
+(`--ffmpeg`, Zeitmessung per `wait4`), legt Rohdaten unter `work/bench/<zeit>/` ab und hängt jede
+Messung an `work/bench/history.jsonl` an (Git-Revision, Binary-Hash, Host, Last):
+
+```bash
+python3 -I scripts/bench.py work/clips/*.mkv --ffmpeg --lufs -16 --lra 11 --tp -1.5
+python3 -I scripts/bench.py IN --variant alt=work/alt/fastloud --variant neu=target/release/fastloud
+python3 -I scripts/bench.py --history
+```
+
+## Profiling
+
+```bash
+python3 -I scripts/profile.py --duration 15 -- target/release/fastloud pcm IN /dev/null \
+    --format f32le --sample-rate 48000 --lufs -16 --lra 11 --true-peak -1.5
+```
+
+Ergebnis unter `work/profile/<zeit>/`: Anteile je Bibliothek, Self- und Inklusivzeit je Funktion
+(nur „beschäftigte“ Samples; wartende Threads werden getrennt gezählt). Statische
+FFmpeg-Funktionen erscheinen nur mit einem FFmpeg-Build mit Symbolen.
+

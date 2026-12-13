@@ -129,11 +129,12 @@ impl Slicer {
         let n = self.size.min(self.queued);
         // Whole, untouched head frame of the right size: pass it through.
         if let Some((f, 0)) = self.queue.front()
-            && f.nb_samples() == n {
-                let (f, _) = self.queue.pop_front().unwrap();
-                self.queued -= n;
-                return Ok(Some(f));
-            }
+            && f.nb_samples() == n
+        {
+            let (f, _) = self.queue.pop_front().unwrap();
+            self.queued -= n;
+            return Ok(Some(f));
+        }
         let mut dst = Frame::new();
         unsafe {
             let (head, off) = self.queue.front().unwrap();

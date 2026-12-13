@@ -214,7 +214,7 @@ struct Worker {
 
 static STATS_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn stats_tmp_path(stream: usize) -> PathBuf {
+pub(crate) fn stats_tmp_path(stream: usize) -> PathBuf {
     let n = STATS_COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
         "fastloud-{}-{}-{}.json",
