@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! Test-only: the reference C `ff_ebur128_*` (fastloud-cref) behind
+//! The reference C `ff_ebur128_*` (fastloud-cref) behind
 //! [`super::Ebur128Api`], so ports can be compared against it directly.
-#![cfg(test)]
+//! Available in tests and with the `cref` feature (diagnostic backend
+//! `native-cref`).
 
 use super::Ebur128Api;
 
 /// Reference implementation (FFmpeg's compiled ebur128.o). Only usable when
 /// `fastloud_cref::AVAILABLE`; tests must check that first and skip otherwise.
-#[allow(dead_code)]
 pub struct CRef(pub fastloud_cref::Oracle);
 
 impl Ebur128Api for CRef {

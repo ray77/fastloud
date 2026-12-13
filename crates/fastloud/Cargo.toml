@@ -14,6 +14,11 @@ sha2 = { version = "0.10", features = ["asm"] }
 thiserror = "2"
 log = "0.4"
 libc = "0.2"
+# Diagnostic backend `native-cref` (FFmpeg's compiled ebur128 under the native loudnorm).
+fastloud-cref = { path = "../fastloud-cref", optional = true }
+
+[features]
+cref = ["dep:fastloud-cref"]
 
 [dev-dependencies]
 fastloud-cref = { path = "../fastloud-cref" }

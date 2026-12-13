@@ -213,7 +213,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("inputs", nargs="*", type=Path)
     ap.add_argument("--variant", action="append", default=[],
-                    help="NAME=PATH of a fastloud binary (repeatable; default current=target/release/fastloud)")
+                    help="NAME=PATH[@BACKEND] of a fastloud binary, optionally with its --backend "
+                         "(reference|native|native-cref|auto); repeatable; default current=target/release/fastloud")
     ap.add_argument("--ffmpeg", action="store_true", help="also time the ffmpeg CLI")
     ap.add_argument("--ffmpeg-bin", default="ffmpeg")
     ap.add_argument("--e2e", action="store_true", help="also time the complete pipeline (whole file)")
@@ -241,9 +242,13 @@ def main():
         name, _, path = v.partition("=")
         if not path:
             name, path = Path(v).parent.parent.name or "fastloud", v
+        backend = None
+        head, at, tail = path.rpartition("@")
+        if at and tail in ("reference", "native", "native-cref", "auto"):
+            path, backend = head, tail
         if not Path(path).exists():
             sys.exit(f"{path} not found")
-        variants.append((name, Path(path).resolve()))
+        variants.append((name, Path(path).resolve(), backend))
 
     load = os.getloadavg()
     if load[0] > a.max_load:
@@ -263,11 +268,13 @@ def main():
         entry = dict(input=inp, variants={}, ffmpeg=None)
         columns = []
         first_report = None
-        for name, binpath in variants:
+        for name, binpath, backend in variants:
             print(f"[{name}] {inp} ...", file=sys.stderr, flush=True)
             cmd = [binpath, "-q", "benchmark", inp, "--json", "--stages", stages, "--seconds", ffref.fmt(a.seconds),
                    "--repeat", str(a.repeat), "--warmup", str(a.warmup), "--passes", str(a.passes),
                    "--audio", a.audio, "--out-dir", out_dir, *ln_args(a)]
+            if backend:
+                cmd += ["--backend", backend]
             r = must(timed(cmd), cmd)
             rep = json.loads(r["stdout"])
             rep["binary"] = dict(path=str(binpath), sha256=file_sha(binpath))

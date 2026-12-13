@@ -22,6 +22,7 @@
 //! CPU time (`getrusage`) per run.
 
 use crate::av::{self, ChannelLayout, Decoder, Frame, InputFile, Packet, Recv};
+use crate::chain::{Backend, Chain, Converter};
 use crate::error::{Error, Result, invalid};
 use crate::graph::{LoudnormGraph, SinkSpec};
 use crate::params::{LoudnormParams, Measured};
@@ -113,6 +114,8 @@ pub struct BenchOptions {
     pub passes: u32,
     /// Output file for `e2e` (deleted after every run).
     pub e2e_output: Option<PathBuf>,
+    /// Implementation measured by every stage except `decode`.
+    pub backend: Backend,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -162,6 +165,7 @@ pub struct Host {
 #[derive(Clone, Debug, Serialize)]
 pub struct BenchReport {
     pub input: String,
+    pub backend: Backend,
     pub audio_index: usize,
     pub stream: String,
     pub audio_seconds: f64,
@@ -395,6 +399,60 @@ fn run_graph(
     Ok((n, stats))
 }
 
+/// A measured processing step: a whole chain or a single conversion.
+enum Proc {
+    Chain(Chain),
+    Conv(Converter),
+}
+
+impl Proc {
+    fn push(&mut self, f: Option<&mut Frame>) -> Result<()> {
+        match self {
+            Proc::Chain(c) => c.push(f),
+            Proc::Conv(c) => c.push(f),
+        }
+    }
+    fn pull(&mut self, f: &mut Frame) -> Result<Recv> {
+        match self {
+            Proc::Chain(c) => c.pull(f),
+            Proc::Conv(c) => c.pull(f),
+        }
+    }
+    fn finish(self) -> Result<Option<LoudnormStats>> {
+        match self {
+            Proc::Chain(c) => c.finish(),
+            Proc::Conv(_) => Ok(None),
+        }
+    }
+}
+
+/// Pushes new references to `frames` through `p`, returning the output
+/// sample count and the statistics, if any.
+fn run_proc(mut p: Proc, frames: &[Frame]) -> Result<(u64, Option<LoudnormStats>)> {
+    let mut out = Frame::new();
+    let mut n = 0u64;
+    let mut drain = |p: &mut Proc| -> Result<()> {
+        loop {
+            match p.pull(&mut out)? {
+                Recv::Got => {
+                    n += out.nb_samples() as u64;
+                    out.unref();
+                }
+                Recv::Again | Recv::Eof => return Ok(()),
+            }
+        }
+    };
+    for f in frames {
+        let mut r = f.new_ref()?;
+        p.push(Some(&mut r))?;
+        drain(&mut p)?;
+    }
+    p.push(None)?;
+    drain(&mut p)?;
+    let stats = p.finish()?;
+    Ok((n, stats))
+}
+
 fn sink(fmt: ff::AVSampleFormat, rate: i32) -> SinkSpec {
     SinkSpec {
         sample_fmts: Some(vec![fmt]),
@@ -576,16 +634,11 @@ pub fn benchmark(
                         Stage::Loudnorm | Stage::Down => (&up_frames, up_tb),
                         _ => (&d.frames, tb),
                     };
+                    let be = opts.backend;
                     let f0 = &frames[0];
                     detail = match stage {
-                        Stage::Up => format!(
-                            "{} -> dbl@192000 (swresample)",
-                            fmt_desc(in_fmt.0, in_fmt.1)
-                        ),
-                        Stage::Down => format!(
-                            "dbl@192000 -> {} (swresample)",
-                            fmt_desc(in_fmt.0, in_fmt.1)
-                        ),
+                        Stage::Up => format!("{} -> dbl@192000", fmt_desc(in_fmt.0, in_fmt.1)),
+                        Stage::Down => format!("dbl@192000 -> {}", fmt_desc(in_fmt.0, in_fmt.1)),
                         Stage::Loudnorm => "loudnorm dynamic on dbl@192000".into(),
                         Stage::Chain => format!(
                             "{0} -> loudnorm (dynamic) -> {0}",
@@ -600,38 +653,45 @@ pub fn benchmark(
                         let want_stats = stage == Stage::Chain && stats.is_none();
                         let stats_path = want_stats.then(|| stats_tmp_path(si));
                         let (r, (_, st)) = measure(|| {
-                            let g = match stage {
-                                Stage::Up => LoudnormGraph::convert(
+                            let p = match stage {
+                                Stage::Up => Proc::Conv(Converter::new(
+                                    be,
                                     f0,
                                     ftb,
                                     &sink(ff::AV_SAMPLE_FMT_DBL, 192_000),
-                                )?,
-                                Stage::Down => {
-                                    LoudnormGraph::convert(f0, ftb, &sink(in_fmt.0, in_fmt.1))?
-                                }
-                                Stage::Loudnorm => LoudnormGraph::new(
+                                )?),
+                                Stage::Down => Proc::Conv(Converter::new(
+                                    be,
+                                    f0,
+                                    ftb,
+                                    &sink(in_fmt.0, in_fmt.1),
+                                )?),
+                                Stage::Loudnorm => Proc::Chain(Chain::new(
+                                    be,
                                     f0,
                                     ftb,
                                     &dyn_params,
                                     &sink(ff::AV_SAMPLE_FMT_DBL, 192_000),
                                     None,
-                                )?,
-                                Stage::Chain => LoudnormGraph::new(
+                                )?),
+                                Stage::Chain => Proc::Chain(Chain::new(
+                                    be,
                                     f0,
                                     ftb,
                                     &dyn_params,
                                     &sink(in_fmt.0, in_fmt.1),
                                     stats_path.as_deref(),
-                                )?,
-                                _ => LoudnormGraph::new(
+                                )?),
+                                _ => Proc::Chain(Chain::new(
+                                    be,
                                     f0,
                                     ftb,
                                     lin_params.as_ref().unwrap(),
                                     &sink(in_fmt.0, in_fmt.1),
                                     None,
-                                )?,
+                                )?),
                             };
-                            run_graph(g, frames, None)
+                            run_proc(p, frames)
                         })?;
                         if let Some(st) = st {
                             stats = Some(st);
@@ -664,6 +724,7 @@ pub fn benchmark(
                     &EncodeOptions::default(),
                     &CommonOptions {
                         audio: opts.audio.clone(),
+                        backend: opts.backend,
                         ..Default::default()
                     },
                     None,
@@ -698,6 +759,7 @@ pub fn benchmark(
 
     Ok(BenchReport {
         input: input_path.display().to_string(),
+        backend: opts.backend,
         audio_index: first,
         stream: desc,
         audio_seconds,

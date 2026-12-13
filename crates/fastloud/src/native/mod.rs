@@ -16,8 +16,8 @@ pub mod libm;
 pub mod loudnorm;
 pub mod resample;
 
-#[cfg(test)]
-pub(crate) mod cref_impl;
+#[cfg(any(test, feature = "cref"))]
+pub mod cref_impl;
 
 /// The subset of the `ff_ebur128_*` API that af_loudnorm.c uses, with the C
 /// calling convention kept on purpose (status return + out parameter that is

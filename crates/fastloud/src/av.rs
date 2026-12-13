@@ -196,6 +196,14 @@ impl Frame {
     pub fn set_time_base(&mut self, tb: ff::AVRational) {
         unsafe { (*self.0).time_base = tb }
     }
+    /// A new reference to the same data (`av_frame_ref`).
+    pub fn new_ref(&self) -> crate::error::Result<Frame> {
+        let new = Frame::new();
+        crate::error::check(unsafe { ff::av_frame_ref(new.0, self.0) }, || {
+            "av_frame_ref".into()
+        })?;
+        Ok(new)
+    }
     /// Moves the frame's references into a new frame, leaving `self` blank.
     pub fn take(&mut self) -> Frame {
         let new = Frame::new();

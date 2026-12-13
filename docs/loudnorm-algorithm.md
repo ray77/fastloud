@@ -302,9 +302,9 @@ sum /= (double) frames_per_block
   Compiled as `fmul.2d` (products rounded) followed by strictly sequential scalar `fadd` in index order [asm both builds]: **no fusion** in these loops.
 * `ff_ebur128_relative_threshold` returns `energy_to_loudness(thr)` (or -70 if `cnt == 0`) (`:580-594`): `10*log10(e) - 0.691` fused as above.
 * `ebur128_gated_loudness` (`:538-578`): threshold as above; `start_index = 0` if `thr < boundaries[0]`, else `find_histogram_index(thr)`, `+1` if `thr > energies[start_index]`;
-  `gated = sum_{j=start..999} hist[j]*energies[j]` / `count` -> `energy_to_loudness`. Empty -> `-HUGE_VAL`. (Same sequential structure; in the project -Os build unfused [asm]; verify for the Homebrew build, see 5.6.)
+  `gated = sum_{j=start..999} hist[j]*energies[j]` / `count` -> `energy_to_loudness`. Empty -> `-HUGE_VAL`. Same sequential structure, but here clang **fused** the sum: `gated = fma(hist[j], energies[j], gated)` [asm `fmadd d0,d1,d2,d0`; stage-4 port: the unfused variant fails the differential tests].
 * LRA (`ff_ebur128_loudness_range_multiple`, `:632-707`): short-term histogram: `stl_power = sum hist*en`/`stl_size`; `stl_integrated = MINUS_20DB * stl_power` (`pow(10,-2)` = 0x1.47ae147ae147bp-7 [run]);
-  start index as above; `percentile_low = (size_t)((n-1)*0.1 + 0.5)`, `percentile_high = (size_t)((n-1)*0.95 + 0.5)`; cumulative scan to find `l_en`, `h_en`; `LRA = loud(h_en) - loud(l_en)` with fused `loud`.
+  start index as above; `percentile_low = (size_t)((n-1)*0.1 + 0.5)`, `percentile_high = (size_t)((n-1)*0.95 + 0.5)` (both one `fmadd` [asm]; for realistic counts indistinguishable from unfused); cumulative scan to find `l_en`, `h_en`; `LRA = loud(h_en) - loud(l_en)` with fused `loud`.
   Histogram bin centres, not block energies, enter all gated sums (quantization to 0.1 LU).
 * Only the integrated, relative-threshold and short-term values influence loudnorm's *control loop*; LRA and all `r128_out` histogram data only feed the final `uninit` statistics (`af_loudnorm.c:831-925`) (the `lra` computed per frame in INNER is dead).
 
@@ -323,7 +323,23 @@ sum /= (double) frames_per_block
 | 2 | 192k->48k | DBLP | 0.97*0.25 = 0.2425 | `ceil(32/0.2425)=132` (even) | 1 (48000/192000 = 1/4) | 136 | 2^18 / 2^20 -> `dst_incr_div=4, dst_incr_mod=0` | `-1*65 = -65` |
 
 `FFALIGN(filter_length, 8)` gives `filter_alloc` (`:244`); bank rows are zero padded.
-Other rates (44.1k, 32k, 96k...) give different ratios: e.g. 44.1k->192k: reduced 640/147 -> `phase_count = 640`, `frac != 0` -> `resample_linear` is used (`resample.c:389-390`), which is **not** replaced by the aarch64 NEON code (only `resample_common`, `aarch64/resample_init.c:113-119`).
+Other rates give other ratios [verified by the stage-4 port, test `derived_configuration`]:
+
+| R | R->192k taps / phases | 192k->R taps / phases | function |
+|---|---|---|---|
+| 8000 | 32 / 24 | 792 / 1 | common |
+| 11025 | 32 / 1024 | 576 / 147 | up: **linear**, down: common |
+| 16000 | 32 / 12 | 396 / 1 | common |
+| 22050 | 32 / 1024 | 288 / 147 | up: **linear**, down: common |
+| 24000 | 32 / 8 | 264 / 1 | common |
+| 32000 | 32 / 6 | 198 / 1 | common |
+| 44100 | 32 / 640 | 144 / 147 | common (640 phases, `dst_incr_mod = 0`) |
+| 48000 | 32 / 4 | 132 / 1 | common |
+| 88200 | 32 / 320 | 72 / 147 | common |
+| 96000 | 32 / 2 | 66 / 1 | common |
+| 176400 | 32 / 160 | 36 / 147 | common |
+
+`resample_linear` (`resample.c:389-390`) is only used when the reduced numerator exceeds 1024 (11025 and 22050 up: `phase_count` stays 1024 and `dst_incr_mod != 0`); it is **not** replaced by NEON code (only `resample_common`, `aarch64/resample_init.c:113-119`).
 
 ### 3.2 Filter bank (`build_filter`, `resample.c:41-174`) [code]
 ```
@@ -340,16 +356,16 @@ for ph in 0..ph_nb-1:  s = sin_lut[ph]
   if phase_count even: coef[phase_count-ph][tap_count-1-i] = coef[ph][i]   // mirrored copy (exactly symmetric rows)
 ```
 Then `filter_bank[phase_count]` row is filled (`:253-254`). Libm: `sin` (stage 2: one `sin` per tap; stage 1: only 3 `sin` for `sin_lut` plus divisions), `sqrt`; `av_bessel_i0` is plain polynomial/rational arithmetic (`libavutil/mathematics.c:257`).
-`1 - w*w` is a fusable `fsub(1, mul)` (fused by clang); the Bessel code is also compiled with contraction.
+`1 - w*w` is one `fnmadd` (fused); `av_bessel_i0` is **not** contracted (separate statements: plain `fmul`/`fadd` [asm `mathematics.o`]; the port matches libavutil's function over 200k arguments). The coefficient is `(float or double)(tab[i]*1.0/norm)`, `norm` from phase 0 only, unfused.
 Results (derived by hand from the code):
 * Stage 1 (float): phase 0 is **an exact delta**: `sin_lut[0] = sin(0)*1 = 0`, so `y = ±0/x = ±0` for all taps except `i = center = 15` where `y = 1.0`; `norm = I0(9)` (the Kaiser factor of the centre tap), coefficient = `I0(9)/I0(9) = 1.0`. Phase 4 = mirror of phase 0. Phase 2 (half sample) is exactly symmetric (copied), phase 3 = reversed phase 1.
   Consequently output samples `4m` equal `x[m]` (exactly, except `-0.0 -> +0.0` and `Inf/NaN` becoming NaN since `Inf*0`), and `4m+p` (p=1,2,3) interpolate at `m + p/4` using `x[m-15 .. m+16]`.
-* Stage 2 (double): single phase, `factor = 0.2425`, 132 taps, non-symmetric index range `i-65 = -65..66`; output `j` = filtered input at position `4j` (zero algorithmic delay: centre tap `i=65`). The coefficients depend on libm `sin` bit-for-bit (double coefficients!) and on compiler fusion in `1-w*w` and in `av_bessel_i0`; **extract the 132 doubles (and the 4x32 floats) from the reference build rather than recompute.**
+* Stage 2 (double): single phase, `factor = 0.2425`, 132 taps, non-symmetric index range `i-65 = -65..66`; output `j` = filtered input at position `4j` (zero algorithmic delay: centre tap `i=65`). The coefficients depend on libm `sin` bit-for-bit (double coefficients!) and on compiler fusion in `1-w*w` and in `av_bessel_i0`; the Rust port recomputes them bit-identically with the system `sin` (and `sqrt`, correctly rounded), verified against libswresample output.
 
 ### 3.3 Dot products [code + asm]
 Output `j` of a channel: `filter = bank + filter_alloc*index`, `src = &in[sample_index]`; afterwards `frac += dst_incr_mod; index += dst_incr_div; if (frac >= src_incr) {frac -= src_incr; index++}; while (index >= phase_count) {sample_index++; index -= phase_count;}`.
 (`resample_template.c:94-147`; stage 1: `index` cycles 0,1,2,3, `sample_index` +1 every 4 outputs; stage 2: `index` always 0, `sample_index += 4` per output.)
-`resample_linear` is not used for 48k<->192k since `frac == 0 && dst_incr_mod == 0` (`resample.c:389`).
+`resample_linear` is not used for 48k<->192k since `frac == 0 && dst_incr_mod == 0` (`resample.c:389`). Where it is used (11025/22050 up) it is plain C: per phase row two single fused float chains, then `fsub`, widening to double, `fmul` by `1/src_incr` (double), `fmadd` with `frac`, narrowing to float [asm `resample_dsp.o`].
 
 **Stage 1, FLTP, arm64 NEON** (`aarch64/resample_init.c:40-96`, `aarch64/resample.S:36-50`): `x8_aligned_filter_length = 32 & ~7 = 32 >= 8` -> `ff_resample_common_apply_filter_x8_float_neon`:
 `acc[0..3] = 0` (4 float lanes); 4 iterations over 8 taps: `acc = fma(src[4k..4k+3], f[4k..4k+3], acc)` then `acc = fma(src[4k+4..4k+7], f[4k+4..4k+7], acc)` (lane-wise `fmla`, single rounding),
@@ -370,7 +386,8 @@ On x86 the DBLP path is `ff_resample_common_double_{sse2,avx,fma3}` (2 or 4 lane
   `in_buffer_count` at that moment is the number of not-yet-consumed input samples, which is `filter_length - 4 .. filter_length - 1` on arm64 (a window needs `filter_length` samples). On x86 `padless = 7` (`swresample.c:500`) holds back 7 more samples, so `reflection` and hence the tail can differ between x86 and arm64 [infer].
 * A window is only produced when it lies entirely inside buffered data (`multiple_resample`: `delta_n` from `end_index = (1 + src_size - filter_length)*phase_count`, `resample.c:379-385`). Thus the number of output samples is exactly `4N` for stage 1 over a whole stream (verified in docs) and `~N/4` for stage 2 (round-up behaviour from the flush).
 * Latency is zero in *sample alignment*: output sample `j` is centred at input position `j*in_rate/out_rate`.
-* The aresample filter oversizes output buffers (`n_in*ratio+32`, `af_aresample.c:~255`), so `swr_convert` is never output-limited in steady state; chunking does not change values.
+* The aresample filter oversizes output buffers (`n_in*ratio+32`, one `fmadd`, `af_aresample.c:~255`), so `swr_convert` is never output-limited in steady state; chunking does not change values.
+* Output frames at the sink carry `duration = nb_samples` (in `1/out_rate`), set by `ff_filter_frame` (avfilter.c:1103), not copied from the input; the first output pts uses `swr->outpts = 0` and `swr_next_pts` always takes the `min_compensation >= FLT_MAX` branch under default options.
 
 ---------------------------------------------------------------------------------------------------
 
@@ -421,7 +438,7 @@ The M4 statement that r128_out is queried every frame should read "while `above_
    Squares may not be pre-rounded (`fma(a,a,acc)` is not `acc + round(a*a)`); a prefix-sum/difference scheme changes the bits.
 2. K-filter recursion and output sum (2.4): exact fused-operation pattern given there, state shift, initial state 0, flush of `|v|<DBL_MIN` at each chunk end.
 3. Energy -> loudness: `fma(log10(e), 10.0, -0.691)`; the `log10` is libm (5.3).
-4. Histogram: integer counts (order free); the 1000-bin sums are *unfused* `round(hist*energy)` added sequentially (`unsigned long -> double` convert first); `cnt` is `int`; `/= (double)cnt`; `*= 0.1`(constant).
+4. Histogram: integer counts (order free); the 1000-bin sums of the relative threshold and of LRA are *unfused* `round(hist*energy)` added sequentially (`unsigned long -> double` convert first), the gated-loudness sum is *fused* (2.7); `cnt` is `int` (wrapping); `/= (double)cnt`; `*= 0.1`(constant).
 5. loudnorm formulas: `delta = pow(10., x/20.)` where `x = env_global + env_shortterm` evaluated as `(env_global + env_shortterm)/20.` (division, not multiplication by 0.05); `env_global` as written (`fabs`, compare against `target_lra/2.`, sign multiply); `prev_delta *= 1.0058` (no fusion).
    `gaussian_filter`: 21-step fma chain from 0 in slot order `start .. start+20 (mod 30)` (2.x). Gain ramp: `fma(n/N, gain_next-gain, gain)` where `n/N` is a division `(double)n/(double)N`; then `(buf*g)*offset` (two multiplications, this association).
    FIRST: `(buf*delta)*offset`. FINAL: `(src*gain)*offset`. LINEAR: `src*offset`.
@@ -454,9 +471,7 @@ and never let the Rust compiler contract/reassociate (it does not by default).
 * Short inputs: LINEAR_MODE via 1.2 step 2 (uses sample peak of r128_in and `global` from complete 400 ms blocks only).
 
 ### 5.6 Open items to verify before relying on this document
-* The fusion pattern of the *design* code (`ebur128_init_filter`, `build_filter`, `av_bessel_i0`) in the Homebrew binary was not inspected (not exported / stripped). Coefficients given above come from the project's `-Os` build of the same source with the same clang; confirm against the Homebrew dylib by running a golden test.
-* `ebur128_gated_loudness` and `ff_ebur128_loudness_range_multiple` loops: unfused in the project build; confirm for Homebrew (the relative-threshold loop was confirmed unfused in the Homebrew dylib at 0x80510).
-* NEON stage 1 and C stage 2 behaviour was confirmed from source plus Homebrew disassembly for DBLP (2 chains); the NEON function itself was read from source only.
+* Resolved by the stage-4 ports (differential tests against the project's `-Os` build, which is bit-identical to Homebrew, D9; plus whole-file comparisons against the Homebrew ffmpeg CLI): the design code (`ebur128_init_filter`, `build_filter`, `av_bessel_i0`), the gated-loudness (fused) and LRA (unfused) loops, the NEON stage-1 kernel and the C stage-2 kernel. Clang folded several `pow` calls of the design code into constants (`pow(10, G/20)`, `pow(Vh, ...)`, `RELATIVE_GATE_FACTOR`, `MINUS_20DB`); the port uses those bit patterns. `init_gaussian_filter` is constant-folded too (`x*x`, `c2 = 24.5`).
 * x86 reference behaviour (padless=7, AVX/FMA3 reduction) is **[infer]** only.
 * The EOF tail of swr (`reflection` count) depends on `in_buffer_count` at flush; verified only as "4x input length" by the earlier md5 test.
 

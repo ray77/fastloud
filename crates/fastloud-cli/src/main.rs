@@ -142,7 +142,7 @@ struct NormalizeArgs {
     passes: u32,
     /// Normalization backend: `reference` = FFmpeg's loudnorm (libavfilter),
     /// `native` = FastLoud's bit-identical engine, `auto` = currently `reference`.
-    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native"])]
+    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native", "native-cref"])]
     backend: String,
     /// Strict FFmpeg compatibility (bit-identical PCM). Always on in this version.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -169,7 +169,7 @@ struct AnalyzeArgs {
     input: PathBuf,
     #[command(flatten)]
     ln: LoudnormArgs,
-    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native"])]
+    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native", "native-cref"])]
     backend: String,
     #[arg(long, default_value = "all")]
     audio: String,
@@ -198,7 +198,7 @@ struct PcmArgs {
     /// Compute the analysis pass first and use linear mode where possible.
     #[arg(long)]
     two_pass: bool,
-    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native"])]
+    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native", "native-cref"])]
     backend: String,
     #[arg(long)]
     json: bool,
@@ -233,6 +233,9 @@ struct BenchArgs {
     /// Directory for the temporary `e2e` output (default: system temp dir).
     #[arg(long)]
     out_dir: Option<PathBuf>,
+    /// Implementation to measure (all stages except `decode`).
+    #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native", "native-cref"])]
+    backend: String,
     #[arg(long)]
     json: bool,
 }
@@ -432,6 +435,7 @@ fn print_stats_table(reports: &[PassReport], duration: Option<f64>) {
 fn parse_backend(s: &str) -> fastloud::Backend {
     match s {
         "native" => fastloud::Backend::Native,
+        "native-cref" => fastloud::Backend::NativeCRef,
         // `auto` becomes `native` once that backend is verified on all test material.
         _ => fastloud::Backend::Reference,
     }
@@ -656,6 +660,7 @@ fn cmd_benchmark(a: BenchArgs, quiet: bool) -> Result<()> {
         },
         passes: a.passes,
         e2e_output,
+        backend: parse_backend(&a.backend),
     };
     let say = |s: &str| eprintln!("benchmark: {s}");
     let r = bench::benchmark(
@@ -679,6 +684,7 @@ fn cmd_benchmark(a: BenchArgs, quiet: bool) -> Result<()> {
         r.host.load_average[2]
     );
     println!("params: {}", r.params);
+    println!("backend: {}", r.backend.name());
     println!(
         "runs:   {} measured after {} warm-up; engine stages on {:.1} s of audio in memory",
         r.repeat, r.warmup, r.audio_seconds

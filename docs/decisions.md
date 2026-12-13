@@ -102,3 +102,18 @@ seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheid
 * Reihenfolge: Teilstufen-Orakel → treuer skalarer Port → Verifikation → erst dann optimieren
   (docs/optimization-plan.md). Kein Optimierungsschritt ohne erneuten Bitvergleich.
 * Unabhängig davon und sofort: Encoder/Decoder je Stream in eigene Threads (bitneutral, M5).
+
+## D11 – Native Kette und Backend-Wahl (2026-12-13)
+* `--backend native` rechnet mit den Rust-Ports aus `fastloud::native`: ebur128, loudnorm
+  (einschließlich der libavfilter-Semantik um den Filter: `ff_inlink_consume_samples`, EOF,
+  pts/duration) und aresample/swresample für Float/Double-Formate. Jeder Port ist per
+  Differenztest gegen den kompilierten C-Code bitweise abgesichert.
+* Die Formataushandlung bleibt bei libavfilter: Für jeden Konvertierschritt wird der Graph
+  `abuffer → aformat → abuffersink` konfiguriert und das ausgehandelte Format gelesen. Gerechnet
+  wird nativ, wenn der Port die Kombination abdeckt, sonst über genau diesen Graph
+  (Ganzzahlformate s16/s32, Layoutwechsel). Damit kann sich nur das *Wie*, nie das *Was* der
+  Konvertierung unterscheiden.
+* `auto` bleibt `reference`, bis `native` auf Clips, synthetischer Suite und ganzen Filmen
+  „identical“ ist und vermessen wurde.
+* `native-cref` (Cargo-Feature `cref`) ist nur Diagnose: Rust-loudnorm über FFmpegs kompiliertem
+  ebur128, Konvertierung durch libavfilter. Damit lassen sich Integrations- von Portfehlern trennen.
