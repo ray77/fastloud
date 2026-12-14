@@ -236,9 +236,19 @@ impl<T: InternalSample> Core<T> {
             }
             v
         }
-        fn packed<U>(mut v: Vec<U>, len: usize) -> Vec<U> {
+        /// Interleaves the first `n` samples of every plane into `v`.
+        fn packed<T: Copy, U>(p: &[Vec<T>], n: usize, mut v: Vec<U>, f: impl Fn(T) -> U) -> Vec<U> {
+            let ch = p.len();
             v.clear();
-            v.reserve(len);
+            v.reserve(n * ch);
+            let dst = &mut v.spare_capacity_mut()[..n * ch];
+            for (c, plane) in p.iter().enumerate() {
+                for (d, &x) in dst[c..].iter_mut().step_by(ch).zip(&plane[..n]) {
+                    d.write(f(x));
+                }
+            }
+            // SAFETY: every one of the `n * ch` values was written above.
+            unsafe { v.set_len(n * ch) };
             v
         }
         match self.out_fmt {
@@ -263,20 +273,18 @@ impl<T: InternalSample> Core<T> {
                 OutSamples::Dblp(v)
             }
             SampleFormat::Flt => {
-                let mut v = match spare {
-                    Some(OutSamples::Flt(v)) => packed(v, n * p.len()),
-                    _ => packed(Vec::new(), n * p.len()),
+                let v = match spare {
+                    Some(OutSamples::Flt(v)) => v,
+                    _ => Vec::new(),
                 };
-                v.extend((0..n).flat_map(|i| p.iter().map(move |c| c[i].to_f32())));
-                OutSamples::Flt(v)
+                OutSamples::Flt(packed(p, n, v, |x| x.to_f32()))
             }
             SampleFormat::Dbl => {
-                let mut v = match spare {
-                    Some(OutSamples::Dbl(v)) => packed(v, n * p.len()),
-                    _ => packed(Vec::new(), n * p.len()),
+                let v = match spare {
+                    Some(OutSamples::Dbl(v)) => v,
+                    _ => Vec::new(),
                 };
-                v.extend((0..n).flat_map(|i| p.iter().map(move |c| c[i].to_f64())));
-                OutSamples::Dbl(v)
+                OutSamples::Dbl(packed(p, n, v, |x| x.to_f64()))
             }
         }
     }
