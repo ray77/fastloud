@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use fastloud::pipeline::{
-    self, AudioSelection, CommonOptions, EncodeOptions, PassReport, Progress,
+    self, AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace, Progress,
 };
 use fastloud::{LoudnormParams, Measured};
 use std::io::{IsTerminal, Write};
@@ -583,39 +583,60 @@ fn cmd_pcm(a: PcmArgs) -> Result<()> {
         ..Default::default()
     };
     let mut reports = Vec::new();
+    // Pass 2 may replay pass 1's input measures (D12); not when the output
+    // is a pipe (a fallback rerun could not take back what was written).
+    let to_stdout = a.output.as_os_str() == "-";
+    let mut trace = None;
     if a.two_pass {
         let c = CommonOptions {
             audio: AudioSelection::Indices(vec![a.audio]),
             backend,
             ..Default::default()
         };
-        let r = pipeline::analyze(&a.input, &params, &c, None)?;
+        let r = if fastloud::replay_enabled() && !to_stdout {
+            let (r, t) = pipeline::analyze_traced(&a.input, &params, &c, None)?;
+            trace = Some(t.with_env_hook());
+            r
+        } else {
+            pipeline::analyze(&a.input, &params, &c, None)?
+        };
         match Measured::from_stats(&r.streams[0].stats) {
             Some(m) => params.measured = Some(m),
             None => eprintln!("warning: analysis values not finite; rendering single-pass"),
         }
         reports.push(r);
     }
-    let out: Box<dyn Write + Send> = if a.output.as_os_str() == "-" {
-        Box::new(std::io::BufWriter::with_capacity(
-            1 << 20,
-            std::io::stdout(),
-        ))
-    } else {
-        Box::new(std::io::BufWriter::with_capacity(
-            1 << 20,
-            std::fs::File::create(&a.output)?,
-        ))
+    let render = |trace: Option<&PassTrace>| -> fastloud::Result<PassReport> {
+        let out: Box<dyn Write + Send> = if to_stdout {
+            Box::new(std::io::BufWriter::with_capacity(
+                1 << 20,
+                std::io::stdout(),
+            ))
+        } else {
+            Box::new(std::io::BufWriter::with_capacity(
+                1 << 20,
+                std::fs::File::create(&a.output)?,
+            ))
+        };
+        pipeline::render_pcm_traced(
+            &a.input,
+            a.audio,
+            &params,
+            fmt,
+            a.sample_rate,
+            out,
+            &common,
+            trace,
+        )
     };
-    reports.push(fastloud::render_pcm(
-        &a.input,
-        a.audio,
-        &params,
-        fmt,
-        a.sample_rate,
-        out,
-        &common,
-    )?);
+    let report = match render(trace.as_ref()) {
+        Err(e @ fastloud::Error::ReplayMismatch(_)) => {
+            eprintln!("warning: replaying the analysis measures failed ({e}); rerunning without");
+            render(None)?
+        }
+        r => r?,
+    };
+    reports.push(report);
     if a.json {
         let j = serde_json::json!({ "input": a.input, "output": a.output, "format": a.format, "params": params,
                                     "ffmpeg_filter": params.ffmpeg_filter_string(), "reports": reports });

@@ -24,7 +24,7 @@ use crate::av::{ChannelLayout, Frame, Recv, sample_fmt_name};
 use crate::error::{Result, check, invalid};
 use crate::graph::{LoudnormGraph, SinkFormat, SinkSpec};
 use crate::native::Ebur128Api;
-use crate::native::loudnorm::{InMeter, Loudnorm, input_sample_rate};
+use crate::native::loudnorm::{InMeter, InTrace, Loudnorm, input_sample_rate};
 use crate::native::resample::{
     Config, InFrame, InSamples, OutFrame, OutSamples, Resampler, SampleFormat,
 };
@@ -35,6 +35,7 @@ use pipe::{Pipe, SendBox, Stage};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 
 mod pipe;
 
@@ -61,6 +62,21 @@ impl Backend {
     }
 }
 
+/// What a native chain does with loudnorm's input-side measurements
+/// (`r128_in`; docs/decisions.md D12).
+#[derive(Clone, Debug, Default)]
+pub enum InTraceMode {
+    /// Measure as usual.
+    #[default]
+    Off,
+    /// Measure as usual and hand the measures out with the statistics
+    /// ([`LoudnormStats::trace`]).
+    Record,
+    /// Take the measures from an earlier run over the same input instead of
+    /// measuring, if the trace fits this chain (see [`Chain::replaying`]).
+    Replay(Arc<InTrace>),
+}
+
 pub enum Chain {
     Reference(LoudnormGraph),
     Native(Box<NativeChain<crate::native::ebur128::Ebur128>>),
@@ -79,11 +95,34 @@ impl Chain {
         sink_spec: &SinkSpec,
         stats_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::new_traced(
+            backend,
+            first,
+            time_base,
+            params,
+            sink_spec,
+            stats_path,
+            InTraceMode::Off,
+        )
+    }
+
+    /// [`Chain::new`] with a choice for the input measurements. Only the
+    /// native backends take part; for `reference` the mode has no effect
+    /// (no trace is recorded, none replayed).
+    pub fn new_traced(
+        backend: Backend,
+        first: &Frame,
+        time_base: ff::AVRational,
+        params: &LoudnormParams,
+        sink_spec: &SinkSpec,
+        stats_path: Option<&Path>,
+        trace: InTraceMode,
+    ) -> Result<Self> {
         match backend {
             Backend::Reference => Ok(Chain::Reference(LoudnormGraph::new(
                 first, time_base, params, sink_spec, stats_path,
             )?)),
-            Backend::Native => Ok(Chain::Native(Box::new(NativeChain::new(
+            Backend::Native => Ok(Chain::Native(Box::new(NativeChain::new_traced(
                 first,
                 time_base,
                 params,
@@ -91,13 +130,14 @@ impl Chain {
                 stats_path.is_some(),
                 true,
                 threads_default(),
+                trace,
             )?))),
             #[cfg(feature = "cref")]
             Backend::NativeCRef => {
                 if !fastloud_cref::AVAILABLE {
                     return invalid("native-cref: built without the FFmpeg reference objects");
                 }
-                Ok(Chain::NativeCRef(Box::new(NativeChain::new(
+                Ok(Chain::NativeCRef(Box::new(NativeChain::new_traced(
                     first,
                     time_base,
                     params,
@@ -105,10 +145,22 @@ impl Chain {
                     stats_path.is_some(),
                     false,
                     threads_default(),
+                    trace,
                 )?)))
             }
             #[cfg(not(feature = "cref"))]
             Backend::NativeCRef => invalid("native-cref needs a build with the `cref` feature"),
+        }
+    }
+
+    /// Whether this chain takes loudnorm's input measures from a trace
+    /// ([`InTraceMode::Replay`]) instead of measuring.
+    pub fn replaying(&self) -> bool {
+        match self {
+            Chain::Reference(_) => false,
+            Chain::Native(c) => c.replaying,
+            #[cfg(feature = "cref")]
+            Chain::NativeCRef(c) => c.replaying,
         }
     }
 
@@ -161,6 +213,7 @@ pub fn threads_default() -> bool {
 pub struct NativeChain<E: Ebur128Api> {
     mode: Mode<E>,
     sink_format: SinkFormat,
+    replaying: bool,
 }
 
 enum Mode<E: Ebur128Api> {
@@ -191,6 +244,33 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
         native_resample: bool,
         threads: bool,
     ) -> Result<Self> {
+        Self::new_traced(
+            first,
+            time_base,
+            params,
+            sink_spec,
+            want_stats,
+            native_resample,
+            threads,
+            InTraceMode::Off,
+        )
+    }
+
+    /// [`NativeChain::new`] with a choice for loudnorm's input measures.
+    /// With a replay that fits (same channels/layout/rate/`dual_mono`,
+    /// dynamic start) the chain has no input meter at all; it is on the
+    /// caller to feed the very input the trace was recorded from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_traced(
+        first: &Frame,
+        time_base: ff::AVRational,
+        params: &LoudnormParams,
+        sink_spec: &SinkSpec,
+        want_stats: bool,
+        native_resample: bool,
+        threads: bool,
+        trace: InTraceMode,
+    ) -> Result<Self> {
         // loudnorm's input link: packed dbl at the rate query_formats demands,
         // channel layout unchanged (loudnorm accepts any).
         let rate = input_sample_rate(params, first.sample_rate());
@@ -216,14 +296,28 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
         let proto = format_frame(ff::AV_SAMPLE_FMT_DBL, link.sample_rate, &link.ch_layout)?;
         let down = Conv::new(&proto, link.time_base, sink_spec, native_resample)?;
         let sink_format = down.out_format().clone();
+        let replaying = match &trace {
+            InTraceMode::Off => false,
+            InTraceMode::Record => {
+                ln.record_in_trace()?;
+                false
+            }
+            InTraceMode::Replay(t) => ln.replay_in_trace(t)?,
+        };
         let mode = if threads {
             ln.enable_offload_out();
-            let meter = ln.split_in_meter()?;
+            let meter = if replaying {
+                None
+            } else {
+                Some(ln.split_in_meter()?)
+            };
             let mut stages: Vec<Box<dyn Stage>> = Vec::new();
             if !up.is_pass() {
                 stages.push(Box::new(ConvStage(SendBox(up))));
             }
-            stages.push(Box::new(InMeterStage(meter)));
+            if let Some(meter) = meter {
+                stages.push(Box::new(InMeterStage(meter)));
+            }
             stages.push(Box::new(LoudnormStage(SendBox(ln))));
             if !down.is_pass() {
                 stages.push(Box::new(ConvStage(SendBox(down))));
@@ -238,7 +332,11 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
                 eof: false,
             }))
         };
-        Ok(NativeChain { mode, sink_format })
+        Ok(NativeChain {
+            mode,
+            sink_format,
+            replaying,
+        })
     }
 
     pub fn sink_format(&self) -> Result<SinkFormat> {
@@ -787,6 +885,7 @@ mod tests {
         frames: Vec<(Vec<u8>, usize, i64, i64, (i32, i32))>,
         stats: Option<LoudnormStats>,
         eof_again: bool,
+        replaying: bool,
     }
 
     fn run(
@@ -797,8 +896,28 @@ mod tests {
         native_resample: bool,
         stats: bool,
     ) -> Result<Out> {
+        run_traced(
+            frames,
+            params,
+            spec,
+            threads,
+            native_resample,
+            stats,
+            InTraceMode::Off,
+        )
+    }
+
+    fn run_traced(
+        frames: &[Frame],
+        params: &LoudnormParams,
+        spec: &SinkSpec,
+        threads: bool,
+        native_resample: bool,
+        stats: bool,
+        trace: InTraceMode,
+    ) -> Result<Out> {
         let tb = ff::av_make_q(1, frames[0].sample_rate());
-        let mut c = NativeChain::<Ebur128>::new(
+        let mut c = NativeChain::<Ebur128>::new_traced(
             &frames[0],
             tb,
             params,
@@ -806,7 +925,9 @@ mod tests {
             stats,
             native_resample,
             threads,
+            trace,
         )?;
+        let replaying = c.replaying;
         let mut out = Vec::new();
         let mut f = Frame::new();
         let mut grab = |c: &mut NativeChain<Ebur128>, out: &mut Vec<_>| -> Result<Recv> {
@@ -837,6 +958,7 @@ mod tests {
             frames: out,
             stats: c.finish()?,
             eof_again,
+            replaying,
         })
     }
 
@@ -1257,6 +1379,330 @@ mod tests {
             }
             assert!(failed, "threads={threads}: format change must be an error");
             let _ = c.finish();
+        }
+    }
+
+    // ------------------------------------------------ measure replay (D12)
+
+    /// Records pass 1 (`p1`) and returns its trace.
+    fn record(
+        frames: &[Frame],
+        p1: &LoudnormParams,
+        spec: &SinkSpec,
+        threads: bool,
+    ) -> Arc<InTrace> {
+        let mut r = run_traced(frames, p1, spec, threads, true, true, InTraceMode::Record).unwrap();
+        // Recording must not change anything else.
+        let plain = run(frames, p1, spec, threads, true, true).unwrap();
+        let t = r.stats.as_mut().unwrap().trace.take().expect("trace");
+        assert!(plain.stats.as_ref().unwrap().trace.is_none());
+        same(&plain, &r, "recording changes nothing");
+        t
+    }
+
+    #[test]
+    fn replay_equals_measuring() {
+        let two = two_pass_dynamic;
+        let two_dm = || LoudnormParams {
+            dual_mono: true,
+            ..two_pass_dynamic()
+        };
+        // (name, fmt, rate, channels, secs, shape, framing, pass 1, pass 2)
+        let cases: Vec<(
+            &str,
+            ff::AVSampleFormat,
+            i32,
+            usize,
+            f64,
+            Shape,
+            usize,
+            _,
+            _,
+        )> = vec![
+            (
+                "stereo",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                12.0,
+                Shape::Music,
+                0,
+                dynamic(),
+                two(),
+            ),
+            (
+                "mono dual_mono",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                1,
+                8.0,
+                Shape::Music,
+                1,
+                dual_mono(),
+                two_dm(),
+            ),
+            (
+                "remainder chunk",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                7.37,
+                Shape::Music,
+                1,
+                dynamic(),
+                two(),
+            ),
+            (
+                "5.1 fltp 44.1k",
+                ff::AV_SAMPLE_FMT_FLTP,
+                44100,
+                6,
+                8.0,
+                Shape::Music,
+                2,
+                dynamic(),
+                two(),
+            ),
+            (
+                "quiet->loud",
+                ff::AV_SAMPLE_FMT_FLTP,
+                44100,
+                6,
+                9.0,
+                Shape::QuietThenLoud,
+                0,
+                dynamic(),
+                two(),
+            ),
+            (
+                "3.0s + 1 sample",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                3.0 + 1.0 / 48000.0,
+                Shape::Music,
+                1,
+                dynamic(),
+                two(),
+            ),
+            (
+                "short mono (linear switch)",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                1,
+                2.0,
+                Shape::Music,
+                1,
+                dual_mono(),
+                two_dm(),
+            ),
+            (
+                "10 ms",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                0.01,
+                Shape::Music,
+                0,
+                dynamic(),
+                two(),
+            ),
+            (
+                "silence",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                6.0,
+                Shape::Silence,
+                0,
+                dynamic(),
+                two(),
+            ),
+        ];
+        let framings: [&[usize]; 3] = [&[1024], &[1152, 1, 4096, 333, 7000], &[48000]];
+        for (name, fmt, rate, ch, secs, shape, fr, p1, p2) in cases {
+            let frames = source(fmt, rate, ch, secs, shape, framings[fr], 11);
+            let spec = sink(fmt, rate);
+            for threads in [false, true] {
+                let ctx = format!("{name} threads={threads}");
+                let t = record(&frames, &p1, &spec, threads);
+                assert!(!t.is_empty(), "{ctx}: empty trace");
+                let base = run(&frames, &p2, &spec, threads, true, true).unwrap();
+                let rep = run_traced(
+                    &frames,
+                    &p2,
+                    &spec,
+                    threads,
+                    true,
+                    true,
+                    InTraceMode::Replay(t),
+                )
+                .unwrap();
+                assert!(rep.replaying && !base.replaying, "{ctx}: replay engaged");
+                same(&base, &rep, &ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn replay_not_used_for_linear_or_other_key() {
+        let frames = source(
+            ff::AV_SAMPLE_FMT_FLT,
+            48000,
+            2,
+            8.0,
+            Shape::Music,
+            &[1024],
+            5,
+        );
+        let spec = sink(ff::AV_SAMPLE_FMT_FLT, 48000);
+        let t = record(&frames, &dynamic(), &spec, true);
+        for threads in [false, true] {
+            // linear pass 2: no replay, same result as without
+            let base = run(&frames, &linear(), &spec, threads, true, true).unwrap();
+            let rep = run_traced(
+                &frames,
+                &linear(),
+                &spec,
+                threads,
+                true,
+                true,
+                InTraceMode::Replay(t.clone()),
+            )
+            .unwrap();
+            assert!(!rep.replaying, "linear pass 2 must not replay");
+            same(&base, &rep, "linear");
+
+            // other key: another channel count must not replay (the rate in
+            // the key is loudnorm's 192 kHz link whatever the source; a
+            // different source is caught by the frame hashes)
+            let mono = source(
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                1,
+                8.0,
+                Shape::Music,
+                &[1024],
+                5,
+            );
+            let six = source(
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                6,
+                8.0,
+                Shape::Music,
+                &[1024],
+                5,
+            );
+            for (name, f) in [("mono", &mono), ("5.1", &six)] {
+                let sp = sink(ff::AV_SAMPLE_FMT_FLT, f[0].sample_rate());
+                let base = run(f, &two_pass_dynamic(), &sp, threads, true, true).unwrap();
+                let rep = run_traced(
+                    f,
+                    &two_pass_dynamic(),
+                    &sp,
+                    threads,
+                    true,
+                    true,
+                    InTraceMode::Replay(t.clone()),
+                )
+                .unwrap();
+                assert!(!rep.replaying, "{name}: key mismatch must not replay");
+                same(&base, &rep, name);
+            }
+            // dual_mono differs on a mono input
+            let tm = record(
+                &mono,
+                &dynamic(),
+                &sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+                threads,
+            );
+            let p2 = LoudnormParams {
+                dual_mono: true,
+                ..two_pass_dynamic()
+            };
+            let sp = sink(ff::AV_SAMPLE_FMT_FLT, 48000);
+            let base = run(&mono, &p2, &sp, threads, true, true).unwrap();
+            let rep = run_traced(
+                &mono,
+                &p2,
+                &sp,
+                threads,
+                true,
+                true,
+                InTraceMode::Replay(tm),
+            )
+            .unwrap();
+            assert!(!rep.replaying, "dual_mono mismatch must not replay");
+            same(&base, &rep, "dual_mono");
+        }
+    }
+
+    #[test]
+    fn replay_notices_a_different_chunk_count() {
+        let long = source(
+            ff::AV_SAMPLE_FMT_FLT,
+            48000,
+            2,
+            8.0,
+            Shape::Music,
+            &[1024],
+            5,
+        );
+        let shorter = source(
+            ff::AV_SAMPLE_FMT_FLT,
+            48000,
+            2,
+            6.0,
+            Shape::Music,
+            &[1024],
+            5,
+        );
+        let longer = source(
+            ff::AV_SAMPLE_FMT_FLT,
+            48000,
+            2,
+            10.0,
+            Shape::Music,
+            &[1024],
+            5,
+        );
+        let spec = sink(ff::AV_SAMPLE_FMT_FLT, 48000);
+        for threads in [false, true] {
+            let t = record(&long, &dynamic(), &spec, threads);
+            // more input than recorded: an error
+            let r = run_traced(
+                &longer,
+                &two_pass_dynamic(),
+                &spec,
+                threads,
+                true,
+                true,
+                InTraceMode::Replay(t.clone()),
+            );
+            assert!(
+                matches!(r, Err(crate::error::Error::ReplayMismatch(_))),
+                "threads={threads}: {:?}",
+                r.err()
+            );
+            // less input: the statistics are withheld
+            let r = run_traced(
+                &shorter,
+                &two_pass_dynamic(),
+                &spec,
+                threads,
+                true,
+                true,
+                InTraceMode::Replay(t),
+            );
+            match r {
+                Ok(o) => assert!(
+                    o.stats.is_none(),
+                    "threads={threads}: stats from a short replay"
+                ),
+                Err(crate::error::Error::ReplayMismatch(_)) => {}
+                Err(e) => panic!("threads={threads}: {e}"),
+            }
         }
     }
 }

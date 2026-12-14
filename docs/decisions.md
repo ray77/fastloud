@@ -124,3 +124,21 @@ seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheid
   `Reference`, bis eine eigene Auswahl-Logik (Stufe 9) dort entscheidet.
 * `native-cref` (Cargo-Feature `cref`) ist nur Diagnose: Rust-loudnorm über FFmpegs kompiliertem
   ebur128, Konvertierung durch libavfilter. Damit lassen sich Integrations- von Portfehlern trennen.
+
+## D12 – Pass 2 spielt die Eingangsmessung von Pass 1 ab (2026-12-14)
+* Ist Pass 2 dynamisch, sieht loudnorms `r128_in` exakt dieselbe Eingabe wie in Pass 1 (gleicher
+  Decoder, gleiche Aufwärtskonvertierung, gleiche Chunks, gleiche `r128_in`-Konfiguration). Pass 1
+  zeichnet darum jede `InMeasure` und die vier Eingangsergebnisse von `uninit()` auf (`InTrace`,
+  mit Schlüssel aus Kanalzahl, Layout, Rate, `dual_mono`, dynamischem Start); Pass 2 spielt sie ab
+  (`InSource::Replay`): keine `InMeter`-Stufe, keine ebur128-Arbeit auf der Eingangsseite. Es
+  wird nichts neu gerechnet, nur Werte übernommen, die Pass 1 mit derselben Operationsfolge
+  berechnet hat.
+* Absicherung: jeder dekodierte Frame wird vor der Kette gehasht (FNV-1a über u64-Wörter, 4 Bahnen;
+  Sample-Anzahl, Format, Kanäle, Rate, Rohbytes). Pass 2 vergleicht Frame für Frame; Abweichung,
+  andere Frame-Zahl, andere Chunk-Zahl/-Größe in loudnorm oder fehlende Chunks ergeben
+  `Error::ReplayMismatch`, `normalize()` (und `pcm --two-pass` in eine Datei) loggt eine Warnung
+  und wiederholt Pass 2 ohne Replay.
+* Nicht abgespielt wird bei linearem Start von Pass 2, bei abweichendem Schlüssel, beim
+  Referenz-Backend, in Einzel-Pass-Läufen und bei `pcm` nach stdout (ein Fallback könnte
+  Geschriebenes nicht zurücknehmen). `FASTLOUD_REPLAY=0` schaltet es ab.
+  `FASTLOUD_TEST_CORRUPT_REPLAY=1` (nur Test) erzwingt eine Abweichung beim 3. Frame.

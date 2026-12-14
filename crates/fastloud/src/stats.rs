@@ -19,6 +19,11 @@ pub struct LoudnormStats {
     pub output_thresh: String,
     pub normalization_type: String,
     pub target_offset: String,
+    /// What loudnorm's input meter produced (native backend, only when the
+    /// run was asked to record it). Never part of the report; the pipeline
+    /// moves it out of the statistics.
+    #[serde(skip)]
+    pub trace: Option<std::sync::Arc<crate::native::loudnorm::InTrace>>,
 }
 
 impl LoudnormStats {

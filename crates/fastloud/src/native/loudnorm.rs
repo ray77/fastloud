@@ -77,6 +77,7 @@ use crate::params::LoudnormParams;
 use crate::stats::LoudnormStats;
 use fastloud_ffi as ff;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 const AV_NOPTS_VALUE: i64 = i64::MIN;
 
@@ -512,6 +513,46 @@ struct InMeasure {
     true_peak: f64,
 }
 
+/// Everything `r128_in`'s answers depend on besides the samples themselves.
+/// Two loudnorm instances with equal keys that are fed the same input make
+/// the same input-side measurements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InKey {
+    channels: u32,
+    layout: String,
+    sample_rate: i32,
+    /// `dual_mono` as it applies (mono input only).
+    dual_mono: bool,
+    /// The filter starts in dynamic mode (first chunk 3 s, then 100 ms).
+    dynamic_start: bool,
+}
+
+/// What loudnorm's input-side ebur128 produced during a run: every
+/// [`InMeasure`] `filter_frame()` consumed, in order (the flush frame's
+/// included), and the four input results `uninit()` reads. A later run with
+/// the same [`InKey`] over the same input can replay it instead of running
+/// `r128_in` (see [`Loudnorm::replay_in_trace`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InTrace {
+    key: InKey,
+    measures: Vec<InMeasure>,
+    lra: f64,
+    global: f64,
+    thresh: f64,
+    peak: f64,
+}
+
+impl InTrace {
+    /// Number of recorded chunk measures.
+    pub fn len(&self) -> usize {
+        self.measures.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.measures.is_empty()
+    }
+}
+
 /// `ff_ebur128_add_frames_double(r128_in, src, nb)` followed by the queries
 /// `filter_frame()` makes for a chunk of type `ft` (af_loudnorm.c:452-587),
 /// in the same order. `FIRST` chunks shorter than 3 s turn the filter into
@@ -568,6 +609,11 @@ enum InSource<E> {
     },
     /// Received from the meter at the final (flush) frame.
     Owned(E),
+    /// Pass 1's recorded answers, handed out in order; no ebur128 at all.
+    Replay {
+        trace: std::sync::Arc<InTrace>,
+        pos: usize,
+    },
     /// Transient while the variant changes.
     Empty,
 }
@@ -579,7 +625,7 @@ impl<E> InSource<E> {
         match self {
             InSource::Sync(e) | InSource::Owned(e) => Some(e),
             InSource::Ahead { end, .. } => end.recv().ok(),
-            InSource::Empty => None,
+            InSource::Replay { .. } | InSource::Empty => None,
         }
     }
 }
@@ -700,6 +746,9 @@ pub struct Loudnorm<E: Ebur128Api> {
 
     r128_in: InSource<E>,
     r128_out: OutMeter<E>,
+    in_key: InKey,
+    /// Records every consumed [`InMeasure`] (see [`Loudnorm::record_in_trace`]).
+    rec: Option<Vec<InMeasure>>,
     /// Offload `r128_out` to a worker once it no longer steers the audio.
     offload_out: bool,
 
@@ -798,6 +847,14 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             channels: nb_channels,
             r128_in: InSource::Sync(r128_in),
             r128_out: OutMeter::Sync(r128_out),
+            in_key: InKey {
+                channels: nb_channels as u32,
+                layout: layout.describe(),
+                sample_rate,
+                dual_mono: nb_channels == 1 && opt.dual_mono,
+                dynamic_start: frame_type != FrameType::Linear,
+            },
+            rec: None,
             offload_out: false,
             sample_rate,
             time_base,
@@ -1166,9 +1223,58 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
         })
     }
 
-    /// `r128_in` for one chunk: adds it and answers the queries of the
-    /// current frame type, either right here or from the input meter.
+    /// Whether nothing was pushed yet and `r128_in` still lives here.
+    fn pristine(&self) -> bool {
+        matches!(self.frame_type, FrameType::First | FrameType::Linear)
+            && !self.framer.status_in
+            && self.framer.fifo.is_empty()
+            && matches!(self.r128_in, InSource::Sync(_))
+    }
+
+    /// Makes [`Loudnorm::finish`] attach an [`InTrace`] of this run to the
+    /// statistics. Must be called before any input was pushed.
+    pub fn record_in_trace(&mut self) -> Result<()> {
+        if !self.pristine() {
+            return invalid("loudnorm: the input trace can only be recorded from the start");
+        }
+        self.rec = Some(Vec::new());
+        Ok(())
+    }
+
+    /// Replays `trace` instead of running `r128_in`, if it was recorded by an
+    /// instance with the same [`InKey`] (and this one starts in dynamic
+    /// mode, so it chunks like the recording did). Returns whether it will.
+    /// The caller guarantees that the input is the one that was recorded;
+    /// any deviation that loudnorm itself can see (chunk sizes, number of
+    /// chunks) ends the run with [`crate::error::Error::ReplayMismatch`].
+    /// Must be called before any input was pushed.
+    pub fn replay_in_trace(&mut self, trace: &std::sync::Arc<InTrace>) -> Result<bool> {
+        if !self.pristine() {
+            return invalid("loudnorm: the input trace can only be replayed from the start");
+        }
+        if !self.in_key.dynamic_start || trace.key != self.in_key {
+            return Ok(false);
+        }
+        self.r128_in = InSource::Replay {
+            trace: trace.clone(),
+            pos: 0,
+        };
+        Ok(true)
+    }
+
+    /// [`Loudnorm::measure_source`], recording the answer if asked to.
     fn in_measure(&mut self, src: &[f64], nb: usize) -> Result<InMeasure> {
+        let m = self.measure_source(src, nb)?;
+        if let Some(r) = self.rec.as_mut() {
+            r.push(m);
+        }
+        Ok(m)
+    }
+
+    /// `r128_in` for one chunk: adds it and answers the queries of the
+    /// current frame type, either right here, from the input meter or from
+    /// a recorded trace.
+    fn measure_source(&mut self, src: &[f64], nb: usize) -> Result<InMeasure> {
         let ft = self.frame_type;
         if ft == FrameType::Final && matches!(self.r128_in, InSource::Ahead { .. }) {
             // The flush frame adds to the state itself: take it over.
@@ -1191,6 +1297,20 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                     m.nb
                 )),
                 Err(_) => invalid("loudnorm: the input meter ended early"),
+            },
+            InSource::Replay { trace, pos } => match trace.measures.get(*pos) {
+                Some(m) if m.nb == nb => {
+                    *pos += 1;
+                    Ok(*m)
+                }
+                Some(m) => Err(crate::error::Error::ReplayMismatch(format!(
+                    "chunk {pos} has {nb} samples, the recording has {}",
+                    m.nb
+                ))),
+                None => Err(crate::error::Error::ReplayMismatch(format!(
+                    "more chunks than recorded ({})",
+                    trace.measures.len()
+                ))),
             },
             InSource::Empty => invalid("loudnorm: input state lost"),
         }
@@ -1610,19 +1730,42 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
         let (mut lra_out, mut i_out, mut thresh_out) = (0.0, 0.0, 0.0);
         let (mut tp_in, mut tp_out) = (0.0, 0.0);
 
-        let Some(mut r128_in) = self.r128_in.into_inner() else {
-            // The input meter ended without handing its state over (it
-            // failed); the error is reported by the pipeline.
-            return None;
-        };
-        r128_in.loudness_range(&mut lra_in);
-        r128_in.loudness_global(&mut i_in);
-        r128_in.relative_threshold(&mut thresh_in);
-        for c in 0..ch {
-            let mut tmp = 0.0;
-            r128_in.sample_peak(c as u32, &mut tmp);
-            if (c == 0) || (tmp > tp_in) {
-                tp_in = tmp;
+        let mut recorded: Option<Arc<InTrace>> = None;
+        if let InSource::Replay { trace, pos } = &self.r128_in {
+            // Everything recorded must have been consumed, else the input
+            // was shorter than the recording.
+            if *pos != trace.measures.len() {
+                return None;
+            }
+            lra_in = trace.lra;
+            i_in = trace.global;
+            thresh_in = trace.thresh;
+            tp_in = trace.peak;
+        } else {
+            let Some(mut r128_in) = self.r128_in.into_inner() else {
+                // The input meter ended without handing its state over (it
+                // failed); the error is reported by the pipeline.
+                return None;
+            };
+            r128_in.loudness_range(&mut lra_in);
+            r128_in.loudness_global(&mut i_in);
+            r128_in.relative_threshold(&mut thresh_in);
+            for c in 0..ch {
+                let mut tmp = 0.0;
+                r128_in.sample_peak(c as u32, &mut tmp);
+                if (c == 0) || (tmp > tp_in) {
+                    tp_in = tmp;
+                }
+            }
+            if let Some(measures) = self.rec {
+                recorded = Some(Arc::new(InTrace {
+                    key: self.in_key,
+                    measures,
+                    lra: lra_in,
+                    global: i_in,
+                    thresh: thresh_in,
+                    peak: tp_in,
+                }));
             }
         }
 
@@ -1654,6 +1797,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             }
             .to_string(),
             target_offset: c_format("%.2f", self.target_i - i_out),
+            trace: recorded,
         })
     }
 }
