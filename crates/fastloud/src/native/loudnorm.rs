@@ -65,13 +65,15 @@
 //!   (filters.h:639) makes every further activation a no-op.
 //!
 //! Frames in the C code are written in place when writable (`out = in`); the
-//! port keeps separate buffers except in FINAL_FRAME, where the C code writes
-//! `dst` over `src` (see [`Loudnorm::filter_frame`]).
+//! port writes every output frame into a fresh (pooled) buffer and only in
+//! FINAL_FRAME, where the C code writes `dst` over `src`, starts it as a
+//! copy of the input (see [`Loudnorm::filter_frame`]). Input frames are
+//! queued by reference and read in place where a chunk is one whole frame.
 
 use super::Ebur128Api;
 use super::libm;
 use super::{channel, mode};
-use crate::av::{ChannelLayout, Frame};
+use crate::av::{ChannelLayout, Frame, FramePool};
 use crate::error::{Result, check, invalid};
 use crate::params::LoudnormParams;
 use crate::stats::LoudnormStats;
@@ -208,20 +210,48 @@ pub fn input_sample_rate(params: &LoudnormParams, source_rate: i32) -> i32 {
     }
 }
 
-/// One frame in the input fifo (`FFFrameQueue` bucket). `data` holds the
-/// whole interleaved frame; `off` samples at the front were already skipped.
+/// One frame in the input fifo (`FFFrameQueue` bucket): a reference to the
+/// pushed frame (packed `dbl`, checked on push); `off` samples at the front
+/// were already skipped, `nb` remain.
 struct QFrame {
-    data: Vec<f64>,
+    frame: Frame,
     off: usize,
     nb: usize,
     pts: i64,
 }
 
+impl QFrame {
+    /// The `nb` remaining interleaved samples.
+    fn samples(&self, chu: usize) -> &[f64] {
+        // SAFETY: only packed dbl frames with `channels == chu` are queued.
+        let all = unsafe { self.frame.dbl_samples() };
+        &all[self.off * chu..(self.off + self.nb) * chu]
+    }
+}
+
+/// Where the samples of a [`Chunk`] live.
+enum ChunkData {
+    /// Assembled from several frames (or built by `flush_frame`).
+    Owned(Vec<f64>),
+    /// A whole queued frame, used in place; the range is in values.
+    Frame(Frame, std::ops::Range<usize>),
+}
+
 /// A frame as handed to `filter_frame()`.
 struct Chunk {
-    data: Vec<f64>,
+    data: ChunkData,
     nb: usize,
     pts: i64,
+}
+
+impl Chunk {
+    fn samples(&self) -> &[f64] {
+        match &self.data {
+            ChunkData::Owned(v) => v,
+            // SAFETY: as `QFrame::samples`.
+            ChunkData::Frame(f, r) => unsafe { &f.dbl_samples()[r.clone()] },
+        }
+    }
 }
 
 /// Test-only branch coverage counters (which limiter/gain paths ran).
@@ -265,6 +295,8 @@ struct Framer {
     samples_skipped: bool,
     /// EOF was queued on the input link (`status_in`).
     status_in: bool,
+    /// Buffer of the last assembled chunk, reused for the next one.
+    spare: Vec<f64>,
 }
 
 impl Framer {
@@ -277,21 +309,31 @@ impl Framer {
             queued_samples: 0,
             samples_skipped: false,
             status_in: false,
+            spare: Vec::new(),
         }
     }
 
-    /// `ff_filter_frame()` on the link (queues a copy of the frame) or, with
-    /// `None`, the EOF status.
+    /// Takes back the buffer of a chunk that was handed out.
+    fn recycle(&mut self, c: Chunk) {
+        if let ChunkData::Owned(v) = c.data
+            && v.capacity() > self.spare.capacity()
+        {
+            self.spare = v;
+        }
+    }
+
+    /// `ff_filter_frame()` on the link (queues a reference to the frame)
+    /// or, with `None`, the EOF status.
     fn push(&mut self, frame: Option<&Frame>) -> Result<()> {
         match frame {
             Some(f) => {
-                let samples = frame_samples(f, self.channels, self.sample_rate)?;
+                check_frame(f, self.channels, self.sample_rate)?;
                 let nb = f.nb_samples();
                 if self.status_in {
                     return invalid("loudnorm: frame after EOF");
                 }
                 self.fifo.push_back(QFrame {
-                    data: samples.to_vec(),
+                    frame: f.new_ref()?,
                     off: 0,
                     nb,
                     pts: f.pts(),
@@ -340,7 +382,7 @@ impl Framer {
         if !self.samples_skipped && frame0.nb >= min && frame0.nb <= max {
             let f = self.fifo_take();
             return Chunk {
-                data: f.data[f.off * chu..(f.off + f.nb) * chu].to_vec(),
+                data: ChunkData::Frame(f.frame, f.off * chu..(f.off + f.nb) * chu),
                 nb: f.nb,
                 pts: f.pts,
             };
@@ -365,22 +407,23 @@ impl Framer {
             idx = nb_frames;
         }
 
-        let mut data = vec![0.0f64; nb_samples * chu];
+        let mut data = std::mem::take(&mut self.spare);
+        data.clear();
+        data.reserve(nb_samples * chu);
         let mut p = 0usize;
         for _ in 0..nb_frames {
             let f = self.fifo_take();
-            data[p * chu..(p + f.nb) * chu]
-                .copy_from_slice(&f.data[f.off * chu..(f.off + f.nb) * chu]);
+            data.extend_from_slice(f.samples(chu));
             p += f.nb;
         }
         if p < nb_samples {
             let n = nb_samples - p;
-            let f = &self.fifo[0];
-            data[p * chu..(p + n) * chu].copy_from_slice(&f.data[f.off * chu..(f.off + n) * chu]);
+            data.extend_from_slice(&self.fifo[0].samples(chu)[..n * chu]);
             self.fifo_skip_samples(n);
         }
+        debug_assert_eq!(data.len(), nb_samples * chu);
         Chunk {
-            data,
+            data: ChunkData::Owned(data),
             nb: nb_samples,
             pts,
         }
@@ -409,7 +452,7 @@ impl Framer {
         let chu = self.channels;
         let f = self.fifo_take();
         Some(Chunk {
-            data: f.data[f.off * chu..(f.off + f.nb) * chu].to_vec(),
+            data: ChunkData::Frame(f.frame, f.off * chu..(f.off + f.nb) * chu),
             nb: f.nb,
             pts: f.pts,
         })
@@ -426,7 +469,7 @@ enum OutMeter<E> {
 }
 
 struct OutWorker<E> {
-    tx: Option<std::sync::mpsc::SyncSender<Vec<f64>>>,
+    tx: Option<std::sync::mpsc::SyncSender<Frame>>,
     handle: Option<std::thread::JoinHandle<E>>,
 }
 
@@ -440,20 +483,25 @@ impl<E> Drop for OutWorker<E> {
 }
 
 impl<E: Ebur128Api + Send + 'static> OutMeter<E> {
-    /// `ff_ebur128_add_frames_double` on the (possibly offloaded) state.
-    /// `chu` is the channel count; `offload` allows moving to a worker.
-    fn add_frames_double(&mut self, src: &[f64], frames: usize, chu: usize, offload: bool) {
+    /// `ff_ebur128_add_frames_double(r128_out, out, out->nb_samples)` on the
+    /// (possibly offloaded) state: `out` is the finished output frame
+    /// (packed `dbl`, `chu` channels); `offload` allows moving to a worker,
+    /// which then reads the frame through its own reference.
+    fn add_frame(&mut self, out: &Frame, chu: usize, offload: bool) -> Result<()> {
         if offload && matches!(self, OutMeter::Sync(_)) {
             let OutMeter::Sync(mut e) = std::mem::replace(self, OutMeter::Empty) else {
                 unreachable!()
             };
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f64>>(16);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(16);
             let handle = std::thread::Builder::new()
                 .name("fl-r128-out".into())
                 .spawn(move || {
-                    while let Ok(chunk) = rx.recv() {
-                        let n = chunk.len() / chu;
-                        e.add_frames_double(&chunk, n);
+                    while let Ok(f) = rx.recv() {
+                        // SAFETY: loudnorm only sends finished packed dbl
+                        // frames that nobody writes to any more.
+                        let samples = unsafe { f.dbl_samples() };
+                        debug_assert_eq!(samples.len(), f.nb_samples() * chu);
+                        e.add_frames_double(samples, f.nb_samples());
                     }
                     e
                 })
@@ -464,14 +512,18 @@ impl<E: Ebur128Api + Send + 'static> OutMeter<E> {
             });
         }
         match self {
-            OutMeter::Sync(e) => e.add_frames_double(src, frames),
+            // SAFETY: a finished packed dbl frame (see above).
+            OutMeter::Sync(e) => {
+                e.add_frames_double(unsafe { out.dbl_samples() }, out.nb_samples())
+            }
             OutMeter::Worker(w) => {
                 let tx = w.tx.as_ref().expect("r128_out worker open");
                 // A send error means the worker died; into_inner() reports it.
-                let _ = tx.send(src[..frames * chu].to_vec());
+                let _ = tx.send(out.new_ref()?);
             }
             OutMeter::Empty => unreachable!("r128_out used after into_inner"),
         }
+        Ok(())
     }
 
     /// The synchronous state; only valid before the offload (callers query
@@ -688,7 +740,7 @@ impl<E: Ebur128Api> InMeter<E> {
     fn measure(&mut self, chunk: Chunk) -> Result<()> {
         let e = self.r128.as_mut().expect("state present until EOF");
         let ft = self.frame_type;
-        let m = measure_chunk(e, ft, &chunk.data, chunk.nb, self.channels, self.rate);
+        let m = measure_chunk(e, ft, chunk.samples(), chunk.nb, self.channels, self.rate);
         if ft == FrameType::First {
             self.frame_type = if (chunk.nb as i32) < frame_size(self.rate, 3000) {
                 FrameType::Linear
@@ -696,6 +748,7 @@ impl<E: Ebur128Api> InMeter<E> {
                 FrameType::Inner
             };
         }
+        self.framer.recycle(chunk);
         if self.tx.send(m).is_err() {
             return invalid("loudnorm input meter: the loudnorm stage is gone");
         }
@@ -760,6 +813,8 @@ pub struct Loudnorm<E: Ebur128Api> {
     /// loudnorm acknowledged EOF and set the status on its output link.
     status_out: bool,
     out: VecDeque<Frame>,
+    /// Buffers of the output frames.
+    pool: FramePool,
 }
 
 impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
@@ -862,6 +917,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             framer: Framer::new(nb_channels as usize, sample_rate, time_base),
             status_out: false,
             out: VecDeque::new(),
+            pool: FramePool::new(),
         };
         s.init_gaussian_filter();
         // af_loudnorm.c:797-800
@@ -1318,22 +1374,11 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
 
     /// `filter_frame()` (af_loudnorm.c:415). The result is queued in
     /// `self.out`.
-    fn filter_frame(&mut self, input: Chunk) -> Result<()> {
+    fn filter_frame(&mut self, input: &Chunk) -> Result<()> {
         let ch = self.channels;
         let chu = ch as usize;
         let in_nb = input.nb as i32;
-        let src: &[f64] = &input.data;
-
-        // In C `out = in` if writable (always the case for frames coming from
-        // libavfilter's buffer pool / the flush frame), otherwise a fresh
-        // buffer; the only place where the aliasing is observable is
-        // FINAL_FRAME, handled below.
-        let mut dst: Vec<f64> = if self.frame_type == FrameType::Final {
-            src.to_vec()
-        } else {
-            vec![0.0; src.len()]
-        };
-        let mut out_nb = in_nb;
+        let src: &[f64] = input.samples();
 
         let out_pts = self.pts[0];
         self.pts.copy_within(1..30, 0);
@@ -1353,6 +1398,29 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                 self.target_tp / true_peak
             };
             self.frame_type = FrameType::Linear;
+        }
+
+        // The output frame, written in place. Every frame type writes all of
+        // its samples (the limiter writes `nb_samples * channels` values,
+        // linear mode every value), except FINAL_FRAME: in C `out = in`
+        // there (the flush frame is writable), so the input stays where the
+        // limiter does not write.
+        let out_nb = if self.frame_type == FrameType::First {
+            frame_size(self.sample_rate, 100)
+        } else {
+            in_nb
+        };
+        let mut out = self.pool.packed_audio(
+            ff::AV_SAMPLE_FMT_DBL,
+            self.sample_rate,
+            &self.layout,
+            out_nb as usize,
+        )?;
+        // SAFETY: a fresh pooled frame, no other reference exists until it
+        // is handed to r128_out below, after the last write.
+        let dst: &mut [f64] = unsafe { out.dbl_samples_mut() };
+        if self.frame_type == FrameType::Final {
+            dst.copy_from_slice(src);
         }
 
         match self.frame_type {
@@ -1408,16 +1476,9 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                 }
 
                 let subframe_length = frame_size(self.sample_rate, 100);
-                self.true_peak_limiter(&mut dst, subframe_length, ch);
+                self.true_peak_limiter(dst, subframe_length, ch);
                 let offload = self.offload_out && self.above_threshold;
-                self.r128_out.add_frames_double(
-                    &dst[..subframe_length as usize * chu],
-                    subframe_length as usize,
-                    chu,
-                    offload,
-                );
-
-                out_nb = subframe_length;
+                self.r128_out.add_frame(&out, chu, offload)?;
 
                 self.frame_type = FrameType::Inner;
             }
@@ -1469,12 +1530,11 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                         self.limiter_buf_index + subframe_length - self.limiter_buf_size
                     };
 
-                self.true_peak_limiter(&mut dst, in_nb, ch);
+                self.true_peak_limiter(dst, in_nb, ch);
                 // Once above the threshold nothing reads r128_out again
                 // before finish() (the shortterm query below is guarded).
                 let offload = self.offload_out && self.above_threshold;
-                self.r128_out
-                    .add_frames_double(&dst, input.nb, chu, offload);
+                self.r128_out.add_frame(&out, chu, offload)?;
 
                 let (global, shortterm, relative_threshold) = (m.global, m.shortterm, m.rel_thresh);
 
@@ -1567,8 +1627,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                 }
 
                 let offload = self.offload_out && self.above_threshold;
-                self.r128_out
-                    .add_frames_double(&dst, input.nb, chu, offload);
+                self.r128_out.add_frame(&out, chu, offload)?;
             }
 
             FrameType::Linear => {
@@ -1577,28 +1636,20 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                 }
 
                 let offload = self.offload_out;
-                self.r128_out
-                    .add_frames_double(&dst, input.nb, chu, offload);
+                self.r128_out.add_frame(&out, chu, offload)?;
             }
         }
 
         // ff_filter_frame(outlink, out): duration is recomputed there.
-        dst.truncate(out_nb as usize * chu);
         let duration = rescale_q(
             out_nb as i64,
             (1, self.sample_rate as i64),
             (self.time_base.num as i64, self.time_base.den as i64),
         );
-        let frame = make_dbl_frame(
-            &self.layout,
-            self.sample_rate,
-            self.time_base,
-            out_pts,
-            duration,
-            out_nb as usize,
-            &dst,
-        )?;
-        self.out.push_back(frame);
+        out.set_pts(out_pts);
+        out.set_duration(duration);
+        out.set_time_base(self.time_base);
+        self.out.push_back(out);
         Ok(())
     }
 
@@ -1634,8 +1685,8 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             }
 
             self.frame_type = FrameType::Final;
-            self.filter_frame(Chunk {
-                data: src,
+            self.filter_frame(&Chunk {
+                data: ChunkData::Owned(src),
                 nb: nb_samples as usize,
                 pts: AV_NOPTS_VALUE,
             })?;
@@ -1681,7 +1732,8 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             } else {
                 self.pts[29] = input.pts;
             }
-            self.filter_frame(input)?;
+            self.filter_frame(&input)?;
+            self.framer.recycle(input);
         }
 
         // ff_inlink_acknowledge_status: only when the fifo is empty.
@@ -1820,22 +1872,16 @@ fn c_format(fmt: &str, v: f64) -> String {
     String::from_utf8(buf).expect("ASCII")
 }
 
-/// The interleaved `dbl` samples of an audio frame.
-fn frame_samples(f: &Frame, channels: usize, rate: i32) -> Result<&[f64]> {
+/// Checks that an input frame is packed `dbl` with the configured layout
+/// and rate.
+fn check_frame(f: &Frame, channels: usize, rate: i32) -> Result<()> {
     if f.format() != ff::AV_SAMPLE_FMT_DBL {
         return invalid("loudnorm: input frames must be packed dbl");
     }
     if f.channels() != channels || f.sample_rate() != rate {
         return invalid("loudnorm: input frame layout/rate changed");
     }
-    let n = f.nb_samples();
-    if n == 0 {
-        return Ok(&[]);
-    }
-    unsafe {
-        let p = *(*f.as_ptr()).extended_data as *const f64;
-        Ok(std::slice::from_raw_parts(p, n * channels))
-    }
+    Ok(())
 }
 
 /// Builds a packed `dbl` audio frame (`ff_get_audio_buffer` + props).

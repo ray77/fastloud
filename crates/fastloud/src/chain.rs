@@ -20,7 +20,7 @@
 //! time base), the second one converts loudnorm's output like the reference
 //! graph's output side.
 
-use crate::av::{ChannelLayout, Frame, Recv, sample_fmt_name};
+use crate::av::{ChannelLayout, Frame, FramePool, Recv, sample_fmt_name};
 use crate::error::{Result, check, invalid};
 use crate::graph::{LoudnormGraph, SinkFormat, SinkSpec};
 use crate::native::Ebur128Api;
@@ -504,6 +504,8 @@ struct NativeConv {
     ready: VecDeque<OutFrame>,
     buf: Vec<OutFrame>,
     eof: bool,
+    /// Buffers of the packed output frames.
+    pool: FramePool,
 }
 
 fn native_fmt(f: ff::AVSampleFormat) -> Option<SampleFormat> {
@@ -573,6 +575,7 @@ impl Conv {
                 ready: VecDeque::new(),
                 buf: Vec::new(),
                 eof: false,
+                pool: FramePool::new(),
             })));
         }
         log::debug!("conversion {what}: libswresample");
@@ -631,7 +634,8 @@ impl Conv {
             },
             Conv::Native(n) => match n.ready.pop_front() {
                 Some(o) => {
-                    *frame = out_frame(o, &n.out)?;
+                    *frame = out_frame(&o, &n.out, &mut n.pool)?;
+                    n.rs.recycle(o.samples);
                     Ok(Recv::Got)
                 }
                 None if n.eof => Ok(Recv::Eof),
@@ -722,14 +726,28 @@ impl NativeConv {
 
 /// An `AVFrame` (as the abuffersink would deliver it) from a native
 /// resampler output frame.
-fn out_frame(o: OutFrame, fmt: &SinkFormat) -> Result<Frame> {
-    let mut f = format_frame(fmt.sample_fmt, fmt.sample_rate, &fmt.ch_layout)?;
+/// The frame `abuffersink` would deliver for `o`; packed formats get a
+/// pooled buffer (the large 192 kHz frames), planar ones a fresh one.
+fn out_frame(o: &OutFrame, fmt: &SinkFormat, pool: &mut FramePool) -> Result<Frame> {
+    let packed = matches!(o.samples, OutSamples::Flt(_) | OutSamples::Dbl(_));
+    let mut f = if packed {
+        pool.packed_audio(
+            fmt.sample_fmt,
+            fmt.sample_rate,
+            &fmt.ch_layout,
+            o.nb_samples,
+        )?
+    } else {
+        format_frame(fmt.sample_fmt, fmt.sample_rate, &fmt.ch_layout)?
+    };
     unsafe {
         let p = f.as_mut_ptr();
-        (*p).nb_samples = o.nb_samples as i32;
-        check(ff::av_frame_get_buffer(p, 0), || {
-            "av_frame_get_buffer".into()
-        })?;
+        if !packed {
+            (*p).nb_samples = o.nb_samples as i32;
+            check(ff::av_frame_get_buffer(p, 0), || {
+                "av_frame_get_buffer".into()
+            })?;
+        }
         let ed = (*p).extended_data;
         fn copy<T: Copy>(dst: *mut u8, src: &[T]) {
             // SAFETY: the plane was allocated for at least `src.len()` values.
@@ -746,8 +764,8 @@ fn out_frame(o: OutFrame, fmt: &SinkFormat) -> Result<Frame> {
                     copy(*ed.add(c), &pl[..o.nb_samples]);
                 }
             }
-            OutSamples::Flt(v) => copy(*ed, v),
-            OutSamples::Dbl(v) => copy(*ed, v),
+            OutSamples::Flt(v) => copy(*ed, &v[..o.nb_samples * fmt.ch_layout.nb_channels()]),
+            OutSamples::Dbl(v) => copy(*ed, &v[..o.nb_samples * fmt.ch_layout.nb_channels()]),
         }
     }
     f.set_pts(o.pts);
