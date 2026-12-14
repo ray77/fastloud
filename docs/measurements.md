@@ -384,3 +384,27 @@ Direkt nach dem Bench gemessen, Load nur durch die eigenen Läufe.
   Aufteilen von `add_frames` die Denormal-Flush-Punkte des K-Filters verschieben würde.
 * Der kritische Pfad ist unverändert der InMeter-Thread (96 % belegt, davon 79 % Fenstersummen der
   3-s-Abfragen); loudnorm hat jetzt fast die Hälfte Leerlauf.
+
+## M10 – Spur für Spur als Standard (D13) (2026-12-14)
+Binary `work/verify/fastloud-1a9d19b` (Commit `fd3e212`; der Dateiname trägt den Hash vor dem
+Umschreiben der Historie; SHA-1 7f5e92de…). Abnahme vor der Messung: synthetische Suite 119 identisch /
+6 XFAIL / 0 Fehler, 8 Ausschnitt-Prüfungen identisch, ganze Filme (testmovie1, testmovie2, testmovie3)
+identisch, dazu 5 Spurmodus-Prüfungen (beide Modi, `--audio 1,0`, 1 Pass) identisch, keine
+Spool-Datei übrig. Logs `work/verify/{accept,film,bench}-tracks-1a9d19b*`, `film-1a9d19b-*`.
+
+### Nacheinander gegen gleichzeitig (e2e `normalize`, 2 Pässe, `-I -16 --lra 11 --true-peak -1.5`)
+Ausschnitte: je 1 Aufwärm- + 3 Läufe, Modi abwechselnd, Median. Ganzer Film: je 1 Lauf. Das Skript
+wartete 30 min auf Load < 1,5; die Maschine blieb durch fremde Prozesse bei Load 3–4 (Start 4,16).
+Die Werte sind nur innerhalb von M10 vergleichbar.
+
+| Eingabe | nacheinander: Wand / CPU-s | gleichzeitig: Wand / CPU-s | Wand | CPU-Zeit |
+|---|---|---|---|---|
+| testmovie2 120 s (2 Spuren) | 3,86 / 14,3 | 3,39 / 18,9 | +14 % | −25 % |
+| testmovie3 120 s (2 Spuren) | 4,02 / 14,6 | 3,50 / 19,3 | +15 % | −24 % |
+| testmovie1 120 s (1 Spur) | 2,15 / 7,0 | 2,17 / 7,0 | ±0 | ±0 |
+| testmovie2, ganzer Film (2 Spuren) | 195,3 / 757 | 160,7 / 1021 | +21 % | −26 % |
+
+* Bestätigt D13: nacheinander spart ein Viertel der CPU-Zeit und kostet 14–21 % Wandzeit. Bei einer
+  Spur sind beide Modi gleich (kein Spool).
+* Der echte Modus liegt unter der Schätzung aus M9 (Summe zweier Einzelläufe 4,12 / 4,30 s), weil
+  Demux und Mux nur einmal laufen; andere Zielwerte und Last, also nur grob vergleichbar.
