@@ -230,3 +230,76 @@ Gegen die FFmpeg-CLI (gleiches Rezept wie ffref; Wand- und CPU-Zeit, Median):
 * Offen: Mit Threads steigt die CPU-Zeit bei zwei Spuren deutlich (22,9 statt 15,1 CPU-s, bei einer
   Spur 7,8 statt 6,8). Vermutlich laufen dann Stufen auf den Effizienzkernen (~10 Threads auf 4P+4E);
   per Profil prüfen, bevor weitere Threads dazukommen.
+
+## M8 – Stufe 5: `r128_in` als eigene Stufe (A1) und Pass-2-Abspielen (D12) (2026-12-14)
+Binaries: `m7` = `work/verify/fastloud-eb2a270` (Stand M7), `a1` = `fastloud-ed3ba0c` (SHA-1 8775b631…,
+`r128_in` eine Pipeline-Stufe vor loudnorm), `d12` = `fastloud-b1828e1` (SHA-1 dc27f321…, zusätzlich D12:
+Pass 2 spielt die Eingangsmessung von Pass 1 ab), `d12off` = dasselbe mit `FASTLOUD_REPLAY=0`, `ref` =
+`fastloud-b1828e1 --backend reference`. Rohdaten `work/bench/20261214-164612-m8`, Logs
+`work/verify/{accept,film,bench}-{ed3ba0c,b1828e1}*`, Profil `work/profile/20261214-171001-m8-tm2-threads`.
+
+### Bitvergleich (ffref gegen FFmpeg 9.0.2)
+| Prüfung | ed3ba0c (A1) | b1828e1 (A1 + D12) |
+|---|---|---|
+| synthetische Suite | 119 identisch, 6 XFAIL, 0 Fehler | 119 identisch, 6 XFAIL, 0 Fehler |
+| 6 Ausschnitt-Prüfungen wie M7 (inkl. `FASTLOUD_THREADS=0`) | identisch | identisch |
+| testmovie2 2 Pässe mit `FASTLOUD_REPLAY=0` | – | identisch |
+| testmovie1 2 Pässe mit `FASTLOUD_TEST_CORRUPT_REPLAY=1` (erzwungener Hash-Fehler in Frame 3) | – | identisch; Warnung, Pass 2 läuft ohne Abspielen neu |
+| **ganze Filme** (testmovie1, testmovie2, testmovie3) | **identisch** | **identisch** (Pass 2 mit Abspielen) |
+
+Die SHA-1 der Binaries war vor und nach jeder Abnahme gleich.
+
+### Geschwindigkeit (120 s Audio; 1 Aufwärm- + 3 Messläufe, Median)
+Load beim Start 1,48, am Ende 3,36; Spannweite der drei Läufe meist < 1 %, e2e bis 2 %.
+
+| Stufe (Median, s) | ref | m7 | a1 | d12 | d12off |
+|---|---|---|---|---|---|
+| up | 0,74 | 0,58 | 0,58–0,59 | 0,58–0,60 | 0,57–0,59 |
+| loudnorm (dynamisch, 192k) | 9,20–9,25 | 1,50–1,52 | 1,08–1,09 | 1,07–1,08 | 1,08 |
+| down | 1,86 | 0,54 | 0,54–0,56 | 0,55–0,56 | 0,55–0,56 |
+| chain | 11,81–11,88 | 1,60–1,62 | 1,20–1,21 | 1,20–1,22 | 1,20–1,21 |
+| Faktor chain gegen ref | 1 | 7,3–7,4× | **9,8–9,9×** | 9,7–9,9× | 9,8–9,9× |
+
+Die Stufen `chain`/`loudnorm` laufen einen Pass ohne Pass-1-Spur, D12 wirkt dort nicht (d12 ≈ a1).
+
+e2e (`fastloud IN OUT`, 2 Pässe, alle Spuren) gegen die FFmpeg-CLI, Wandzeit in s und Faktor gegen FFmpeg:
+
+| Ausschnitt | ffmpeg | m7 | a1 | d12 | d12off |
+|---|---|---|---|---|---|
+| testmovie1 (1 Spur 5.1) | 24,48 | 3,55 (6,9×) | 2,62 (9,3×) | **2,31 (10,6×)** | 2,68 (9,1×) |
+| testmovie2 (2 Spuren) | 26,16 | 4,63 (5,7×) | 4,60 (5,7×) | **3,78 (6,9×)** | 4,70 (5,6×) |
+| testmovie3 (2 Spuren) | 26,01 | 4,78 (5,4×) | 4,69 (5,5×) | **3,78 (6,9×)** | 4,76 (5,5×) |
+
+CPU-Sekunden e2e (Median):
+
+| Ausschnitt | ffmpeg | m7 | a1 | d12 | d12off |
+|---|---|---|---|---|---|
+| testmovie1 | 25,6 | 7,7 | 9,1 | 7,8 | 9,3 |
+| testmovie2 | 55,3 | 22,4 | 29,5 | 23,3 | 29,4 |
+| testmovie3 | 54,9 | 22,7 | 29,8 | 23,6 | 29,8 |
+
+* A1 verkürzt die Kette um 25 % (1,60 → 1,20 s) und e2e mit einer Spur um 26 %, kostet aber
+  ~0,7 CPU-s je Kettenlauf mehr (eigener Thread, Übergaben). Mit zwei Spuren bringt A1 e2e fast nichts
+  (4,63 → 4,60 s) bei +7 CPU-s: Zwei Spuren × zwei Pässe belegen dann ~6 Kerne auf 4P+4E; der Lauf ist
+  durch die CPU begrenzt, nicht mehr durch einen einzelnen Thread.
+* D12 spart in Pass 2 `r128_in` ganz ein: e2e −12 % (1 Spur) bzw. −18–19 % (2 Spuren), CPU-Zeit wieder
+  auf Höhe von M7. Mit `FASTLOUD_REPLAY=0` entspricht `d12off` dem Stand `a1`.
+* Ergebnis gegen die FFmpeg-CLI: e2e **6,9–10,6×** schneller bei 2,3–3,3× weniger CPU-Zeit.
+
+### Profil (ganzer Film testmovie2, Pass 1, `b1828e1`, 20 s ab Sekunde 5)
+Je Spur ein Thread pro Stufe; Belegung und Eigenzeit-Anteile (`sample`, nach Threads getrennt):
+
+| Thread (je Spur) | belegt | größte Anteile |
+|---|---|---|
+| InMeter (`r128_in`) | 94–97 % | Fenstersummen (`acc_sq`, 3-s-Fenster alle 100 ms) 73–75 %, `memmove` 10 %, K-Filter 7–9 %, `madvise` 3 % |
+| loudnorm (+ `r128_out`-Übergabe) | 67–72 % | `filter_frame` (Gain) 31–33 %, `memmove` 30–32 %, `detect_peak` 18 %, Limiter 9–10 %, `madvise` 7–8 % |
+| up / down (je ein Thread) | 56–60 % | Resampler-Kern 55 %, `swr_convert` 21 %, `memmove` 14–15 % |
+| `r128_out`-Worker | 38–41 % | Quadratsummen 57–60 %, K-Filter 29–34 % |
+| Decoder/Demux | 9–28 % | libavcodec, `content_hash` (Pass-1-Spur für D12) 9–10 % |
+
+* Kritischer Pfad ist jetzt der InMeter-Thread; fast seine ganze Zeit sind die seriellen Ketten der
+  3-s-Fenster. Jede Fensterabfrage ist eine eigene, unabhängige Kette → auf mehrere Threads verteilbar
+  (A1b), ohne die Summenreihenfolge zu ändern.
+* Kopien (`memmove`) und Freigaben großer Puffer (`madvise`) kosten zusammen ~17 % der gesamten
+  CPU-Zeit, im loudnorm-Thread 38 %. Sie ändern keine Rechnung und sind der nächste Hebel für die
+  CPU-Zeit (zwei Spuren sind CPU-begrenzt).

@@ -96,10 +96,21 @@ loudnorm-Threads sind zu 97–100 % belegt, alle anderen warten überwiegend. An
 `r128_in.loudness_shortterm` (3-s-Fenster alle 100 ms) 38 %, `r128_in.add_frames` 18 %, Limiter 15 %,
 Gain-Schleife 14 %, Kopien/`malloc` (große Puffer → `madvise`) ~10 %. Daraus:
 * #2 (A1) als eigene Pipeline-Stufe vor loudnorm (Messwerte je Chunk über einen Seitenkanal,
-  `r128_in` geht am Ende für den Flush-Frame an loudnorm zurück) – in Arbeit.
+  `r128_in` geht am Ende für den Flush-Frame an loudnorm zurück) – erledigt (M8).
 * Danach ist die `r128_in`-Stufe der Engpass (~56 % des heutigen Threads); die Fenstersummen sind je
   Fenster unabhängige Ketten und ließen sich auf mehrere Threads verteilen (A1b).
 * Puffer wiederverwenden statt je Chunk neu anlegen (spart `malloc`/`madvise` und Kopien).
+
+**Stand 2026-12-14 (M8):** umgesetzt #2 (A1: `r128_in` als eigene Stufe, Kette 1,60 → 1,20 s) und D12
+(Pass 2 spielt die Eingangsmessung von Pass 1 ab, `r128_in` entfällt dort). e2e 6,9–10,6× schneller als
+die FFmpeg-CLI, alles bitidentisch. Profil M8: Engpass ist der InMeter-Thread (Fenstersummen ~74 %);
+zwei Spuren sind CPU-begrenzt (~6 belegte Kerne). Nächste Schritte nach Hebel:
+* B1 Kopien und Pufferwechsel abbauen (`memmove`/`madvise` ~17 % der CPU-Zeit, im loudnorm-Thread 38 %):
+  Framer-FIFO mit Leseposition statt Verschieben, Puffer-Pool für die 192-kHz-Frames. Klasse A, senkt
+  die CPU-Zeit und hilft damit vor allem bei mehreren Spuren.
+* A1b Fensterabfragen auf mehrere Threads verteilen (je Abfrage unveränderte Kette über eine zeitlineare
+  Kopie des Rings). Verkürzt den kritischen Pfad bei einer Spur; kostet etwas CPU.
+* Danach Gain-Schleife/`detect_peak` und Limiter (#7).
 
 Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
 `r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
