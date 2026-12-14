@@ -34,6 +34,9 @@ use std::sync::OnceLock;
 
 use super::{Ebur128Api, libm};
 
+mod kernels;
+use kernels::{FGroup, SumPlan};
+
 /// `AVERROR(EINVAL)` on Darwin/Linux.
 const AVERROR_EINVAL: i32 = -22;
 
@@ -210,6 +213,22 @@ pub struct Ebur128 {
     sample_peak: Vec<f64>,
     window: u64,
     tables: &'static Tables,
+    // ---- optimisation state (not part of the C struct) ----
+    /// Use the NEON kernels (aarch64 only; tests switch it off to cover the scalar path).
+    simd: bool,
+    /// Channels taking part in the window sums (`channel_map[c] != UNUSED`).
+    sum_plan: SumPlan,
+    /// Lane plan of the K-filter; `None` if two channels share a filter state.
+    filter_plan: Option<Vec<FGroup>>,
+    /// Prefix cache: `pfx_acc[c]` is the chain `fma(s, s, acc)` over the ring
+    /// slots `[0, pfx_q)` as they are now (`pfx_q == 0`: empty, `pfx_acc` zero).
+    pfx_q: usize,
+    pfx_acc: Vec<f64>,
+    tmp_acc: Vec<f64>,
+    /// Incremented whenever the ring contents or the channel map change.
+    version: u64,
+    /// Last short-term window: `(version, audio_data_index, frames_per_block, sum)`.
+    memo: Option<(u64, usize, usize, f64)>,
 }
 
 impl Ebur128 {
@@ -244,7 +263,7 @@ impl Ebur128 {
         let audio_data = vec![0.0_f64; audio_data_frames * channels as usize];
         let (b, a) = init_filter_coefficients(samplerate);
 
-        Some(Self {
+        let mut this = Self {
             mode,
             channels,
             samplerate,
@@ -264,7 +283,29 @@ impl Ebur128 {
             sample_peak: vec![0.0; channels as usize],
             window,
             tables: tables(),
-        })
+            simd: cfg!(target_arch = "aarch64"),
+            sum_plan: SumPlan::default(),
+            filter_plan: None,
+            pfx_q: 0,
+            pfx_acc: vec![0.0; channels as usize],
+            tmp_acc: vec![0.0; channels as usize],
+            version: 0,
+            memo: None,
+        };
+        this.update_plans();
+        Some(this)
+    }
+
+    /// Recompute the channel plans and drop everything derived from the map.
+    fn update_plans(&mut self) {
+        let ch = self.channels as usize;
+        let map = &self.channel_map;
+        self.sum_plan = SumPlan::new(ch, |c| map[c] != FF_EBUR128_UNUSED);
+        self.filter_plan = kernels::plan_filter(ch, |c| filter_state_index(map[c]));
+        self.pfx_q = 0;
+        self.pfx_acc.iter_mut().for_each(|x| *x = 0.0);
+        self.version += 1;
+        self.memo = None;
     }
 
     /// `ff_ebur128_set_channel` (ebur128.c:445-457).
@@ -276,6 +317,7 @@ impl Ebur128 {
             return 1;
         }
         self.channel_map[channel_number as usize] = value;
+        self.update_plans();
         0
     }
 
@@ -288,25 +330,75 @@ impl Ebur128 {
         let ch = self.channels as usize;
         let base = self.audio_data_index; // `audio_data = st->d->audio_data + audio_data_index`
 
+        if frames > 0 {
+            // The ring slots [base/ch, base/ch + frames) are rewritten: any
+            // cached prefix reaching into them is stale.
+            if base / ch < self.pfx_q {
+                self.pfx_q = 0;
+                self.pfx_acc.iter_mut().for_each(|x| *x = 0.0);
+            }
+            self.version += 1;
+        }
+
         if (self.mode & MODE_SAMPLE_PEAK) == MODE_SAMPLE_PEAK {
-            // independent per channel
-            for c in 0..ch {
-                let mut max = 0.0_f64;
-                for i in 0..frames {
-                    let v = src[c + src_index + i * stride];
-                    if v > max {
-                        max = v;
-                    } else if -v > max {
-                        max = -1.0 * v;
-                    }
-                }
-                max /= 1.0;
-                if max > self.sample_peak[c] {
-                    self.sample_peak[c] = max;
-                }
+            if stride == ch {
+                kernels::sample_peaks(self.simd, src, src_index, ch, frames, &mut self.sample_peak);
+            } else {
+                self.sample_peaks_strided(src, src_index, frames, stride);
             }
         }
 
+        #[cfg(target_arch = "aarch64")]
+        if self.simd
+            && stride == ch
+            && frames > 0
+            && let Some(plan) = &self.filter_plan
+        {
+            kernels::filter_neon(
+                plan,
+                &self.b,
+                &self.a,
+                &mut self.v,
+                src,
+                src_index,
+                ch,
+                frames,
+                &mut self.audio_data[base..],
+            );
+            return;
+        }
+        self.filter_scalar(src, src_index, frames, stride);
+    }
+
+    /// The sample-peak scan for an arbitrary stride (never used by loudnorm).
+    fn sample_peaks_strided(
+        &mut self,
+        src: &[f64],
+        src_index: usize,
+        frames: usize,
+        stride: usize,
+    ) {
+        for c in 0..self.channels as usize {
+            let mut max = 0.0_f64;
+            for i in 0..frames {
+                let v = src[c + src_index + i * stride];
+                if v > max {
+                    max = v;
+                } else if -v > max {
+                    max = -1.0 * v;
+                }
+            }
+            max /= 1.0;
+            if max > self.sample_peak[c] {
+                self.sample_peak[c] = max;
+            }
+        }
+    }
+
+    /// Scalar K-filter, literal port of the C loop.
+    fn filter_scalar(&mut self, src: &[f64], src_index: usize, frames: usize, stride: usize) {
+        let ch = self.channels as usize;
+        let base = self.audio_data_index;
         // independent per channel as long as the filter states `v[ci]` differ
         for c in 0..ch {
             let mut ci = self.channel_map[c] - 1;
@@ -361,34 +453,98 @@ impl Ebur128 {
     /// chain) is part of the result.
     fn calc_gating_block(&mut self, frames_per_block: usize, optional_output: Option<&mut f64>) {
         let ch = self.channels as usize;
+        let idx = self.audio_data_index;
+        let sum = match (optional_output.is_some(), self.memo) {
+            (true, Some((v, i, f, s)))
+                if v == self.version && i == idx && f == frames_per_block =>
+            {
+                s
+            }
+            _ => {
+                let s = self.window_sum(frames_per_block, ch);
+                if optional_output.is_some() {
+                    self.memo = Some((self.version, idx, frames_per_block, s));
+                }
+                s
+            }
+        };
+        if let Some(out) = optional_output {
+            *out = sum;
+        } else if sum >= self.tables.boundaries[0] {
+            let idx = find_histogram_index(self.tables, sum);
+            self.block_energy_histogram[idx] = self.block_energy_histogram[idx].wrapping_add(1);
+        }
+    }
+
+    /// Extend the cached prefix chain to the ring slots `[0, p)`.
+    fn extend_prefix(&mut self, p: usize) {
+        let ch = self.channels as usize;
+        if self.pfx_q > p {
+            // the window head moved back (ring reset): start over
+            self.pfx_q = 0;
+            self.pfx_acc.iter_mut().for_each(|x| *x = 0.0);
+        }
+        kernels::accumulate_squares(
+            self.simd,
+            &self.audio_data,
+            ch,
+            &self.sum_plan,
+            self.pfx_q,
+            p,
+            &mut self.pfx_acc,
+        );
+        self.pfx_q = p;
+    }
+
+    /// The per-channel chains and the weighted channel sum of
+    /// `ebur128_calc_gating_block` (ebur128.c:391-443), without the output.
+    ///
+    /// Per channel one sequential FMA chain in ring-slot order. The wrapped
+    /// branch (`[0, p)` then `[N - (fpb - p), N)`) and a chronological window that
+    /// starts at slot 0 begin with the chain over `[0, p)`, which is identical for
+    /// every window in the same ring cycle: it comes from the prefix cache and only
+    /// the remainder is evaluated here, starting from the cached accumulators.
+    fn window_sum(&mut self, frames_per_block: usize, ch: usize) -> f64 {
+        let p = self.audio_data_index / ch;
+        let mut tmp = std::mem::take(&mut self.tmp_acc);
+        if self.audio_data_index < frames_per_block * ch {
+            // window wraps around the ring end
+            self.extend_prefix(p);
+            tmp.copy_from_slice(&self.pfx_acc);
+            let start = self
+                .audio_data_frames
+                .wrapping_sub(frames_per_block - self.audio_data_index / ch);
+            kernels::accumulate_squares(
+                self.simd,
+                &self.audio_data,
+                ch,
+                &self.sum_plan,
+                start,
+                self.audio_data_frames,
+                &mut tmp,
+            );
+        } else if p == frames_per_block {
+            // chronological window starting at slot 0: exactly the prefix chain
+            self.extend_prefix(p);
+            tmp.copy_from_slice(&self.pfx_acc);
+        } else {
+            tmp.iter_mut().for_each(|x| *x = 0.0);
+            kernels::accumulate_squares(
+                self.simd,
+                &self.audio_data,
+                ch,
+                &self.sum_plan,
+                p - frames_per_block,
+                p,
+                &mut tmp,
+            );
+        }
         let mut sum = 0.0_f64;
         for c in 0..ch {
             if self.channel_map[c] == FF_EBUR128_UNUSED {
                 continue;
             }
-            let mut channel_sum = 0.0_f64;
-            let ad = &self.audio_data;
-            if self.audio_data_index < frames_per_block * ch {
-                // window wraps around the ring end
-                for i in 0..self.audio_data_index / ch {
-                    let s = ad[i * ch + c];
-                    channel_sum = s.mul_add(s, channel_sum); // FMA
-                }
-                let start = self
-                    .audio_data_frames
-                    .wrapping_sub(frames_per_block - self.audio_data_index / ch);
-                for i in start..self.audio_data_frames {
-                    let s = ad[i * ch + c];
-                    channel_sum = s.mul_add(s, channel_sum); // FMA
-                }
-            } else {
-                for i in
-                    (self.audio_data_index / ch - frames_per_block)..(self.audio_data_index / ch)
-                {
-                    let s = ad[i * ch + c];
-                    channel_sum = s.mul_add(s, channel_sum); // FMA
-                }
-            }
+            let mut channel_sum = tmp[c];
             let m = self.channel_map[c];
             if m == FF_EBUR128_MP110
                 || m == FF_EBUR128_MM110
@@ -403,13 +559,9 @@ impl Ebur128 {
             }
             sum += channel_sum;
         }
+        self.tmp_acc = tmp;
         sum /= frames_per_block as f64;
-        if let Some(out) = optional_output {
-            *out = sum;
-        } else if sum >= self.tables.boundaries[0] {
-            let idx = find_histogram_index(self.tables, sum);
-            self.block_energy_histogram[idx] = self.block_energy_histogram[idx].wrapping_add(1);
-        }
+        sum
     }
 
     /// `ebur128_energy_in_interval` (ebur128.c:577-585).
@@ -538,6 +690,17 @@ impl Ebur128 {
     pub fn samplerate(&self) -> u64 {
         self.samplerate
     }
+}
+
+/// Filter state index `ci` of a channel type (`None` for `UNUSED`).
+fn filter_state_index(map: i32) -> Option<usize> {
+    let mut ci = map - 1;
+    if ci < 0 {
+        return None;
+    } else if ci == FF_EBUR128_DUAL_MONO - 1 {
+        ci = 0;
+    }
+    Some(ci as usize)
 }
 
 /// `v = fabs(v) < DBL_MIN ? 0.0 : v` (ebur128.c:360-363); NaN is kept.
@@ -752,6 +915,16 @@ mod tests {
     fn comparisons() -> u64 {
         COMPARISONS.with(|c| c.get())
     }
+    thread_local! {
+        /// Run the Rust side with the portable scalar kernels.
+        static FORCE_SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    fn with_scalar<T>(f: impl FnOnce() -> T) -> T {
+        FORCE_SCALAR.with(|c| c.set(true));
+        let t = f();
+        FORCE_SCALAR.with(|c| c.set(false));
+        t
+    }
 
     macro_rules! require_oracle {
         () => {
@@ -952,6 +1125,8 @@ mod tests {
         mode: i32,
         /// extra `set_channel` calls applied to both (value must be legal for ci < 5)
         set_channels: Vec<(u32, i32)>,
+        /// `set_channel` calls applied (to both) before add_frames call number `k`
+        mid_sets: Vec<(usize, u32, i32)>,
     }
 
     impl Case {
@@ -966,6 +1141,7 @@ mod tests {
                     | super::super::mode::LRA
                     | super::super::mode::SAMPLE_PEAK,
                 set_channels: vec![],
+                mid_sets: vec![],
             }
         }
         fn dual_mono(mut self) -> Self {
@@ -1052,6 +1228,28 @@ mod tests {
         }
     }
 
+    /// The cached prefix chain must equal the literal per-channel chain over the
+    /// current ring contents.
+    fn check_prefix_cache(r: &Ebur128) {
+        let ch = r.channels as usize;
+        for c in 0..ch {
+            if r.channel_map[c] == FF_EBUR128_UNUSED {
+                continue;
+            }
+            let mut acc = 0.0_f64;
+            for i in 0..r.pfx_q {
+                let s = r.audio_data[i * ch + c];
+                acc = s.mul_add(s, acc);
+            }
+            assert_eq!(
+                acc.to_bits(),
+                r.pfx_acc[c].to_bits(),
+                "prefix cache ch {c} q {}",
+                r.pfx_q
+            );
+        }
+    }
+
     /// `full` also compares the whole ring buffer (expensive).
     fn compare_internals(r: &Ebur128, c: &mut CRef, ctx: &str, full: bool) {
         let ch = r.channels as usize;
@@ -1123,6 +1321,9 @@ mod tests {
                     "sample_peak[{k}] ({ctx})"
                 );
             }
+            if full || r.audio_data_frames * ch <= 200_000 {
+                check_prefix_cache(r);
+            }
             if full {
                 let ca = c_slice::<f64>(c, 0x00, r.audio_data_frames * ch);
                 for (i, (x, y)) in ca.iter().zip(r.audio_data.iter()).enumerate() {
@@ -1159,12 +1360,22 @@ mod tests {
                 "set_channel status"
             );
         }
+        r.simd = !FORCE_SCALAR.with(|f| f.get());
         compare_internals(&r, &mut c, &format!("{} init", case.name), true);
         let mut sg = SigGen::new(sig, case.rate, seed);
         let mut buf = Vec::new();
         let sizes = chunks.sizes(total_frames);
         let mut fed = 0usize;
         for (k, &n) in sizes.iter().enumerate() {
+            for &(at, chn, val) in &case.mid_sets {
+                if at == k {
+                    assert_eq!(
+                        Ebur128Api::set_channel(&mut r, chn, val),
+                        Ebur128Api::set_channel(&mut c, chn, val),
+                        "mid set_channel status"
+                    );
+                }
+            }
             sg.fill(&mut buf, n, ch);
             r.add_frames_double(&buf, n);
             c.add_frames_double(&buf, n);
@@ -1673,5 +1884,433 @@ mod tests {
             &Chunks::Random(8192, 55),
         );
         report("long_48k_5_1_3min_random_chunks", t0, before);
+    }
+
+    // ---- scalar kernels, lane plans, prefix cache ------------------------------
+
+    /// The portable scalar kernels (what non-aarch64 builds run) against C.
+    #[test]
+    fn scalar_path_matrix() {
+        require_oracle!();
+        with_scalar(|| {
+            let t0 = std::time::Instant::now();
+            let before = comparisons();
+            for ch in [1u32, 2, 3, 5, 6, 8] {
+                for (k, &rate) in [8000u64, 44100, 48000].iter().enumerate() {
+                    let case = Case::new(ch, rate);
+                    let s100 = (rate / 10) as usize;
+                    let chunks = match k {
+                        0 => Chunks::Random(30_000, 7 + ch as u64),
+                        1 => Chunks::FirstThen(secs(rate, 3.0), s100),
+                        _ => Chunks::Random(2 * s100, 9),
+                    };
+                    run_case(
+                        &case,
+                        Sig::Program,
+                        600 + ch as u64,
+                        secs(rate, 7.5),
+                        &chunks,
+                    );
+                }
+            }
+            run_case(
+                &Case::new(6, 192_000),
+                Sig::Program,
+                611,
+                secs(192_000, 7.0),
+                &Chunks::FirstThen(576_000, 19_200),
+            );
+            report("scalar_path_matrix", t0, before);
+        });
+    }
+
+    /// Channel maps that exercise the lane plans: unused channels inside pairs,
+    /// permuted (distinct) filter states, shared filter states (scalar filter
+    /// fallback), dual mono; with scalar and NEON kernels.
+    #[test]
+    fn lane_plans_custom_maps() {
+        require_oracle!();
+        use super::super::channel as chn;
+        let maps: Vec<(u32, Vec<(u32, i32)>)> = vec![
+            (
+                6,
+                vec![
+                    (0, chn::RIGHT_SURROUND),
+                    (1, chn::CENTER),
+                    (2, chn::LEFT),
+                    (3, chn::UNUSED),
+                    (4, chn::RIGHT),
+                    (5, chn::LEFT_SURROUND),
+                ],
+            ),
+            (6, vec![(0, chn::UNUSED), (1, chn::UNUSED)]),
+            (
+                6,
+                vec![(1, chn::UNUSED), (2, chn::UNUSED), (4, chn::UNUSED)],
+            ),
+            (6, vec![(3, chn::CENTER), (2, chn::UNUSED)]),
+            (7, vec![(3, chn::LEFT_SURROUND), (6, chn::RIGHT_SURROUND)]),
+            (
+                8,
+                vec![
+                    (5, chn::UNUSED),
+                    (6, chn::LEFT_SURROUND),
+                    (7, chn::RIGHT_SURROUND),
+                ],
+            ),
+            (3, vec![(0, chn::UNUSED)]),
+            (3, vec![(2, chn::UNUSED)]),
+            (5, vec![(1, chn::UNUSED), (3, chn::UNUSED)]),
+            (4, vec![(0, chn::DUAL_MONO)]),
+            (4, vec![(0, chn::CENTER), (1, chn::CENTER)]),
+            (2, vec![(0, chn::LEFT_SURROUND), (1, chn::LEFT_SURROUND)]),
+            (1, vec![(0, chn::DUAL_MONO)]),
+        ];
+        for scalar in [false, true] {
+            let t0 = std::time::Instant::now();
+            let before = comparisons();
+            for (k, (ch, sets)) in maps.iter().cloned().enumerate() {
+                let mut case = Case::new(ch, 8000);
+                case.name = format!("lanemap{k}{}", if scalar { "-scalar" } else { "" });
+                case.set_channels = sets;
+                let go = || {
+                    run_case(
+                        &case,
+                        Sig::Program,
+                        700 + k as u64,
+                        secs(8000, 30.0),
+                        &Chunks::Random(30_000, k as u64 + 1),
+                    )
+                };
+                if scalar {
+                    with_scalar(go);
+                } else {
+                    go();
+                }
+            }
+            report("lane_plans_custom_maps", t0, before);
+        }
+    }
+
+    /// `set_channel` between add_frames calls (prefix cache, memo and lane plans
+    /// must be dropped), tiny rate so that many ring cycles are crossed.
+    #[test]
+    fn set_channel_mid_stream() {
+        require_oracle!();
+        use super::super::channel as chn;
+        for scalar in [false, true] {
+            let t0 = std::time::Instant::now();
+            let before = comparisons();
+            for (k, ch) in [2u32, 6, 7].into_iter().enumerate() {
+                let mut case = Case::new(ch, 8000);
+                case.name = format!("midset{ch}");
+                case.mid_sets = vec![
+                    (5, 1, chn::UNUSED),
+                    (9, 0, chn::LEFT_SURROUND),
+                    (14, 1, chn::RIGHT),
+                    (22, 1, chn::UNUSED),
+                    (23, 1, chn::RIGHT),
+                    (40, 0, chn::LEFT),
+                ];
+                let chunks = Chunks::Random(9000, 3 + k as u64);
+                let go = || {
+                    run_case(
+                        &case,
+                        Sig::Program,
+                        800 + k as u64,
+                        secs(8000, 40.0),
+                        &chunks,
+                    )
+                };
+                if scalar {
+                    with_scalar(go);
+                } else {
+                    go();
+                }
+            }
+            report("set_channel_mid_stream", t0, before);
+        }
+    }
+
+    /// Long runs over many ring cycles with chunk sizes around the ring size
+    /// (8 kHz: ring = 24000 frames), queries after every call and several times
+    /// per state.
+    #[test]
+    fn ring_cycles_chunk_patterns() {
+        require_oracle!();
+        for scalar in [false, true] {
+            let t0 = std::time::Instant::now();
+            let before = comparisons();
+            let ring = 24_000usize;
+            let patterns = [
+                Chunks::Fixed(1),
+                Chunks::Fixed(800),
+                Chunks::Fixed(ring),
+                Chunks::Fixed(ring - 1),
+                Chunks::Fixed(ring + 1),
+                Chunks::Fixed(3 * ring),
+                Chunks::FirstThen(ring, 800),
+                Chunks::FirstThen(5 * ring + 17, 800),
+                Chunks::Random(100_000, 77),
+                Chunks::Random(1_000, 78),
+            ];
+            for (k, chunks) in patterns.iter().enumerate() {
+                for &ch in &[1u32, 2, 6, 7] {
+                    let tiny = matches!(chunks, Chunks::Fixed(1));
+                    if tiny && ch > 2 {
+                        continue;
+                    }
+                    let case = Case::new(ch, 8000);
+                    let total = if tiny { 6_000 } else { secs(8000, 70.0) };
+                    let go = || run_case(&case, Sig::Program, 900 + k as u64, total, chunks);
+                    if scalar {
+                        with_scalar(go);
+                    } else {
+                        go();
+                    }
+                }
+            }
+            report("ring_cycles_chunk_patterns", t0, before);
+        }
+    }
+
+    /// Repeated getter calls on an unchanged state and denormal/silence content
+    /// across ring cycles on the lane kernels.
+    #[test]
+    fn repeated_queries_and_silence() {
+        require_oracle!();
+        let rate = 8000u64;
+        for &ch in &[2u32, 6] {
+            let mut r = Ebur128::init(ch, rate, 0, 0x1f).unwrap();
+            let mut c = CRef::init(ch, rate, 0, 0x1f).unwrap();
+            let mut sg = SigGen::new(Sig::BurstSilence, rate, 5);
+            let mut buf = Vec::new();
+            let mut rng = Rng::new(ch as u64);
+            for k in 0..80 {
+                let n = 1 + rng.below(9000) as usize;
+                sg.fill(&mut buf, n, ch as usize);
+                r.add_frames_double(&buf, n);
+                c.add_frames_double(&buf, n);
+                for q in 0..3 {
+                    let ctx = format!("ch{ch} call {k} query {q}");
+                    compare_all(&mut r, &mut c, ch, &ctx);
+                }
+                compare_internals(&r, &mut c, &format!("ch{ch} call {k}"), false);
+            }
+        }
+    }
+
+    /// NEON kernels against the scalar kernels without the C oracle: all channel
+    /// counts, random channel maps, NaN/Inf/denormal input, bitwise (NaN == NaN).
+    #[test]
+    fn simd_equals_scalar_kernels() {
+        use super::super::channel as chn;
+        let eq = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        let mut rng = Rng::new(31337);
+        let t0 = std::time::Instant::now();
+        for ch in 1u32..=9 {
+            for trial in 0..6 {
+                let rate = 8000u64;
+                let mk = || Ebur128::init(ch, rate, 0, 0x1f).unwrap();
+                let (mut a, mut b) = (mk(), mk());
+                a.simd = true;
+                b.simd = false;
+                if trial > 0 {
+                    for k in 0..ch {
+                        let v = [
+                            chn::UNUSED,
+                            chn::LEFT,
+                            chn::RIGHT,
+                            chn::CENTER,
+                            chn::LEFT_SURROUND,
+                            chn::RIGHT_SURROUND,
+                        ][rng.below(6) as usize];
+                        // duplicate states are allowed: they select the scalar filter fallback
+                        a.set_channel(k, v);
+                        b.set_channel(k, v);
+                    }
+                }
+                let mut buf = Vec::new();
+                for call in 0..40 {
+                    let n = if call == 0 {
+                        24_000 + 5
+                    } else {
+                        1 + rng.below(5000) as usize
+                    };
+                    buf.clear();
+                    for _ in 0..n * ch as usize {
+                        let x = match rng.below(2000) {
+                            0 => f64::NAN,
+                            1 => f64::INFINITY,
+                            2 => -f64::INFINITY,
+                            3 => 1e-310,
+                            4 => -0.0,
+                            _ => 0.3 * rng.unit(),
+                        };
+                        buf.push(x);
+                    }
+                    // NaN poisons the recursion forever; use clean data after a few calls
+                    if call > 3 {
+                        buf.iter_mut().for_each(|x| {
+                            if !x.is_finite() {
+                                *x = 0.1;
+                            }
+                        });
+                    }
+                    a.add_frames_double(&buf, n);
+                    b.add_frames_double(&buf, n);
+                    let (mut oa, mut ob) = (0.0, 0.0);
+                    a.loudness_shortterm(&mut oa);
+                    b.loudness_shortterm(&mut ob);
+                    assert!(eq(oa, ob), "shortterm ch{ch} trial {trial} call {call}");
+                    assert_eq!(a.audio_data_index, b.audio_data_index);
+                    for (i, (x, y)) in a.audio_data.iter().zip(&b.audio_data).enumerate() {
+                        assert!(
+                            eq(*x, *y),
+                            "audio_data[{i}] ch{ch} trial {trial} call {call}"
+                        );
+                    }
+                    for i in 0..5 {
+                        for j in 0..5 {
+                            assert!(
+                                eq(a.v[i][j], b.v[i][j]),
+                                "v[{i}][{j}] ch{ch} trial {trial} call {call}"
+                            );
+                        }
+                    }
+                    for k in 0..ch as usize {
+                        assert!(eq(a.sample_peak[k], b.sample_peak[k]), "peak {k}");
+                    }
+                    assert_eq!(a.block_energy_histogram[..], b.block_energy_histogram[..]);
+                    check_prefix_cache_nan(&a);
+                }
+            }
+        }
+        eprintln!(
+            "simd_equals_scalar_kernels: {:.1}s",
+            t0.elapsed().as_secs_f64()
+        );
+    }
+
+    fn check_prefix_cache_nan(r: &Ebur128) {
+        let ch = r.channels as usize;
+        for c in 0..ch {
+            if r.channel_map[c] == FF_EBUR128_UNUSED {
+                continue;
+            }
+            let mut acc = 0.0_f64;
+            for i in 0..r.pfx_q {
+                let s = r.audio_data[i * ch + c];
+                acc = s.mul_add(s, acc);
+            }
+            assert!(
+                acc.to_bits() == r.pfx_acc[c].to_bits() || (acc.is_nan() && r.pfx_acc[c].is_nan())
+            );
+        }
+    }
+
+    /// Without the LRA mode nothing evaluates the 3 s window at the ring end, so a
+    /// cached prefix survives the ring reset and must be invalidated when the
+    /// slots it covers are rewritten.
+    #[test]
+    fn prefix_cache_without_lra_over_ring_cycles() {
+        require_oracle!();
+        use super::super::mode as md;
+        for scalar in [false, true] {
+            let t0 = std::time::Instant::now();
+            let before = comparisons();
+            for (k, mode) in [md::S, md::S | md::SAMPLE_PEAK, md::I | md::S, md::M | md::S]
+                .into_iter()
+                .enumerate()
+            {
+                for &ch in &[1u32, 2, 6] {
+                    let mut case = Case::new(ch, 8000);
+                    case.mode = mode;
+                    case.name = format!("nolra{k}-ch{ch}");
+                    let chunks = match (k + ch as usize) % 4 {
+                        0 => Chunks::Random(7000, 40 + k as u64),
+                        1 => Chunks::Random(60_000, 41 + k as u64),
+                        2 => Chunks::Fixed(30_011),
+                        _ => Chunks::FirstThen(24_000, 25_000),
+                    };
+                    let go = || {
+                        run_case(
+                            &case,
+                            Sig::Program,
+                            950 + k as u64,
+                            secs(8000, 60.0),
+                            &chunks,
+                        )
+                    };
+                    if scalar {
+                        with_scalar(go);
+                    } else {
+                        go();
+                    }
+                }
+            }
+            report("prefix_cache_without_lra_over_ring_cycles", t0, before);
+        }
+    }
+
+    // ---- micro-benchmark (run: cargo test --release -p fastloud bench_ebur128 -- --ignored --nocapture)
+
+    /// 192 kHz, 120 s: one 576000-frame call, then 19200-frame calls with
+    /// `loudness_shortterm` after each. Prints the minimum over several runs of
+    /// the time spent in `add_frames` with all modes (filter + 400 ms blocks +
+    /// LRA windows), in `add_frames` with `M|SAMPLE_PEAK` only (filter), and in
+    /// `loudness_shortterm`.
+    #[test]
+    #[ignore]
+    fn bench_ebur128() {
+        use super::super::mode as md;
+        let rate = 192_000u64;
+        for ch in [6u32, 2, 1] {
+            let mut rng = Rng::new(5);
+            let mut big = Vec::new();
+            for _ in 0..576_000 * ch as usize {
+                big.push(0.1 * rng.unit());
+            }
+            let small: Vec<f64> = big[..19_200 * ch as usize].to_vec();
+            let secs_total = 120usize;
+            let calls = secs_total * 10 - 30;
+            let mut best_full = f64::MAX;
+            let mut best_filter = f64::MAX;
+            let mut best_short = f64::MAX;
+            let mut chk = 0u64;
+            for _rep in 0..5 {
+                let mode = md::I | md::S | md::LRA | md::SAMPLE_PEAK;
+                let mut e = Ebur128::init(ch, rate, 0, mode).unwrap();
+                let t = std::time::Instant::now();
+                e.add_frames_double(&big, 576_000);
+                let mut ta = t.elapsed().as_secs_f64();
+                let mut ts = 0.0;
+                for _ in 0..calls {
+                    let t = std::time::Instant::now();
+                    e.add_frames_double(&small, 19_200);
+                    ta += t.elapsed().as_secs_f64();
+                    let t = std::time::Instant::now();
+                    let mut o = 0.0;
+                    e.loudness_shortterm(&mut o);
+                    ts += t.elapsed().as_secs_f64();
+                    chk = chk.wrapping_add(o.to_bits());
+                }
+                best_full = best_full.min(ta);
+                best_short = best_short.min(ts);
+                let mut e = Ebur128::init(ch, rate, 0, md::M | md::SAMPLE_PEAK).unwrap();
+                let t = std::time::Instant::now();
+                e.add_frames_double(&big, 576_000);
+                for _ in 0..calls {
+                    e.add_frames_double(&small, 19_200);
+                }
+                best_filter = best_filter.min(t.elapsed().as_secs_f64());
+            }
+            eprintln!(
+                "BENCH ch{ch}: add_frames(all modes) {:.1} ms, filter only {:.1} ms, shortterm x{calls} {:.1} ms (chk {chk:x})",
+                best_full * 1e3,
+                best_filter * 1e3,
+                best_short * 1e3
+            );
+        }
     }
 }
