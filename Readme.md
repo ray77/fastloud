@@ -1,148 +1,148 @@
 # FastLoud – High Performance Audio Normalization
 
-## 1. Projektziel
+## 1. Project Goal
 
-Entwickle ein eigenständiges, plattformübergreifendes High-Performance-Tool zur Lautheitsnormalisierung von Audio- und Videodateien in Rust.
+Develop a standalone, cross-platform, high-performance tool in Rust for loudness normalization of audio and video files.
 
-FastLoud spezialisiert sich ausschließlich auf:
+FastLoud specializes exclusively in:
 
 - Demuxing
-- Audio-Decoding
-- Lautheitsanalyse und Normalisierung
-- Audio-Encoding
+- Audio decoding
+- Loudness analysis and normalization
+- Audio encoding
 - Muxing
-- Unveränderte Übernahme aller nicht bearbeiteten Streams
+- Passing through all unprocessed streams unchanged
 
-Ziel ist eine erhebliche Beschleunigung gegenüber FFmpeg Loudnorm durch konsequente Ausnutzung moderner CPU- und GPU-Technologien.
+The goal is a substantial speedup over FFmpeg loudnorm by consistently exploiting modern CPU and GPU technologies.
 
-**Gleicher Input, gleiche Parameter, gleicher Output – nur schneller.**
+**Same input, same parameters, same output – just faster.**
 
-Zunächst muss das Ergebnis 1:1 dem originalen FFmpeg-Loudnorm entsprechen, um sämtliche Optimierungen zuverlässig überprüfen zu können.
+First, the result must match the original FFmpeg loudnorm 1:1, so that every optimization can be verified reliably.
 
-## 2. Technische Grundlage
+## 2. Technical Foundation
 
-Verwende Rust als primäre Programmiersprache. C, Assembler und native GPU-Shader sind zulässig, sofern sinnvoll.
+Use Rust as the primary programming language. C, assembly and native GPU shaders are permitted where sensible.
 
-FastLoud benötigt kein externes FFmpeg-Kommandozeilenprogramm, sondern verwendet direkt:
+FastLoud does not require an external FFmpeg command-line program; instead it uses directly:
 
-- `libavformat` – Demuxing und Muxing
-- `libavcodec` – Audio-Decoding und Encoding
-- `libavutil` – Grundfunktionen
-- `libswresample` – Resampling
-- `libavfilter` – Loudnorm-Referenzimplementierung
+- `libavformat` – demuxing and muxing
+- `libavcodec` – audio decoding and encoding
+- `libavutil` – basic functions
+- `libswresample` – resampling
+- `libavfilter` – loudnorm reference implementation
 
-Langfristig soll die eigene Normalisierungsengine ohne `libavfilter` auskommen.
+In the long term, the own normalization engine should work without `libavfilter`.
 
-Nicht benötigte FFmpeg-Komponenten sollen aus dem Build ausgeschlossen werden.
+FFmpeg components that are not needed should be excluded from the build.
 
-Unterstützte Plattformen sind macOS, Windows und Linux auf ARM64 und x86_64. Apple Silicon soll frühzeitig berücksichtigt werden.
+Supported platforms are macOS, Windows and Linux on ARM64 and x86_64. Apple Silicon should be taken into account early on.
 
-## 3. Loudnorm-Kompatibilität
+## 3. Loudnorm Compatibility
 
-Verwende den originalen FFmpeg-Quellcode als verbindliche Referenz:
+Use the original FFmpeg source code as the binding reference:
 
 - https://github.com/FFmpeg/FFmpeg/blob/master/libavfilter/af_loudnorm.c
 - https://github.com/FFmpeg/FFmpeg/blob/master/libavfilter/ebur128.c
 - https://github.com/FFmpeg/FFmpeg/tree/master/libswresample
 - https://ffmpeg.org/ffmpeg-filters.html#loudnorm
 
-Fixiere einen konkreten FFmpeg-Commit.
+Pin a specific FFmpeg commit.
 
-Übernimm sämtliche Parameter, Standardwerte und Betriebsarten:
+Adopt all parameters, default values and operating modes:
 
-- Single-Pass und Two-Pass
-- Lineare und dynamische Normalisierung
-- Integrated Loudness
-- Loudness Range
-- True Peak
-- K-Weighting und Gating
-- Dynamischer Limiter
-- JSON-Statistiken
-- Automatische Normalisierungsentscheidungen
+- Single-pass and two-pass
+- Linear and dynamic normalization
+- Integrated loudness
+- Loudness range
+- True peak
+- K-weighting and gating
+- Dynamic limiter
+- JSON statistics
+- Automatic normalization decisions
 
-Unterstütze sämtliche vom Originalfilter unterstützten Sampleraten, Kanalbelegungen und Audioformate.
+Support all sample rates, channel layouts and audio formats supported by the original filter.
 
-Zunächst muss ein unverändertes Referenzbackend funktionieren. Anschließend erfolgt die schrittweise Optimierung bzw. Portierung.
+First, an unmodified reference backend must work. After that, optimization and porting proceed step by step.
 
-Der Standardmodus muss innerhalb derselben Referenz-, Hardware- und Build-Umgebung bitidentische PCM-Ergebnisse liefern. Abweichende Näherungsverfahren dürfen erst später als ausdrücklich aktivierbare Optionen ergänzt werden.
+Within the same reference, hardware and build environment, the default mode must deliver bit-identical PCM results. Deviating approximation methods may only be added later as explicitly enabled options.
 
-## 4. Performance-Optimierungen
+## 4. Performance Optimizations
 
-Untersuche systematisch sämtliche Möglichkeiten zur Beschleunigung:
+Systematically investigate all ways to speed things up:
 
-### CPU und Multithreading
+### CPU and Multithreading
 
-- Parallele Verarbeitung unabhängiger Audiokanäle und Tonspuren
-- Blockbasierte Parallelisierung
-- Adaptive Thread-Pools
-- Nutzung aller verfügbaren CPU-Kerne
-- NEON, SVE, AVX2 und AVX-512
-- Cache-Optimierungen
-- Vermeidung redundanter Berechnungen
-- Optimierte Floating-Point-Operationen
+- Parallel processing of independent audio channels and audio tracks
+- Block-based parallelization
+- Adaptive thread pools
+- Use of all available CPU cores
+- NEON, SVE, AVX2 and AVX-512
+- Cache optimizations
+- Avoiding redundant computations
+- Optimized floating-point operations
 
-Filterzustände, Summationsreihenfolgen und zeitabhängige Berechnungen müssen im strikten Modus erhalten bleiben.
+Filter states, summation orders and time-dependent computations must be preserved in strict mode.
 
 ### GPU
 
-Untersuche geeignete Compute-Backends:
+Investigate suitable compute backends:
 
 - Metal
 - CUDA
 - Vulkan Compute
 - DirectCompute
-- Optional wgpu als gemeinsame Abstraktion
+- Optionally wgpu as a common abstraction
 
-Besonders interessante GPU-Operationen:
+Particularly interesting GPU operations:
 
-- Oversampling auf 192 kHz
-- Polyphase-Resampling
-- FIR-Filter
-- True-Peak-Erkennung
-- Blockenergieberechnung
-- Maximumsuche
-- Gain-Multiplikation
-- Parallele Reduktionen
+- Oversampling to 192 kHz
+- Polyphase resampling
+- FIR filters
+- True-peak detection
+- Block energy computation
+- Maximum search
+- Gain multiplication
+- Parallel reductions
 
-Untersuche parallele IIR-Filterverfahren, Prefix-Scans und zustandsbasierte Blocktransformationen.
+Investigate parallel IIR filter methods, prefix scans and state-based block transforms.
 
-Beachte die fehlende native FP64-Unterstützung auf Apple-GPUs. Präzisionskritische Operationen müssen gegebenenfalls auf der CPU verbleiben.
+Keep in mind the lack of native FP64 support on Apple GPUs. Precision-critical operations may have to remain on the CPU.
 
-Die GPU darf ausschließlich dann automatisch verwendet werden, wenn sie einen nachweisbaren Vorteil bietet und die geforderte Genauigkeit erreicht.
+The GPU may only be used automatically if it offers a demonstrable advantage and reaches the required accuracy.
 
-### Weitere Optimierungen
+### Further Optimizations
 
-- Silent-Skipping unter vollständigem Erhalt der Filterzustände
-- Kombination mehrerer Verarbeitungsschritte
-- Vermeidung unnötiger Zwischenpuffer
-- Zero-Copy
-- Ringbuffer und Memory Pools
-- Unified Memory auf Apple Silicon
-- Asynchrone GPU-Verarbeitung
-- Double-Buffering
-- Effiziente PCM-Caching-Strategien für Two-Pass
-- Vermeidung unnötiger Formatkonvertierungen
-- Optimierung häufig verwendeter Sampleraten und Kanalbelegungen
+- Silent skipping while fully preserving filter states
+- Combining several processing steps
+- Avoiding unnecessary intermediate buffers
+- Zero-copy
+- Ring buffers and memory pools
+- Unified memory on Apple Silicon
+- Asynchronous GPU processing
+- Double buffering
+- Efficient PCM caching strategies for two-pass
+- Avoiding unnecessary format conversions
+- Optimizing frequently used sample rates and channel layouts
 
-Keine Optimierung darf ohne vorherige Validierung übernommen werden.
+No optimization may be adopted without prior validation.
 
-## 5. Verarbeitungspipeline
+## 5. Processing Pipeline
 
-Entwickle eine effiziente, parallele Pipeline:
+Develop an efficient, parallel pipeline:
 
 ```text
 Input
   |
 Demuxer
   |
-  +-- Video / Untertitel / Metadaten --------+
+  +-- Video / Subtitles / Metadata ----------+
   |                                          |
-  +-- Audio-Decoder                          |
+  +-- Audio decoder                          |
          |                                   |
       FastLoud Engine                        |
       CPU / SIMD / GPU                       |
          |                                   |
-      Audio-Encoder                          |
+      Audio encoder                          |
          |                                   |
          +-----------------------------------+
                             |
@@ -151,23 +151,23 @@ Demuxer
                           Output
 ```
 
-Demuxing, Decoding, Normalisierung, Encoding und Muxing sollen soweit möglich gleichzeitig erfolgen.
+Demuxing, decoding, normalization, encoding and muxing should run concurrently as far as possible.
 
-Verwende begrenzte Queues mit Backpressure und kontrolliertem Speicherverbrauch.
+Use bounded queues with backpressure and controlled memory usage.
 
-Bei Two-Pass-Verarbeitung muss die vollständige Analyse vor der endgültigen Normalisierung berücksichtigt werden.
+For two-pass processing, the complete analysis must be taken into account before the final normalization.
 
-Video-Streams dürfen nicht dekodiert oder neu encodiert werden.
+Video streams must not be decoded or re-encoded.
 
-Erhalte soweit vom Zielcontainer unterstützt sämtliche Metadaten, Kapitel, Untertitel, Anhänge, HDR-Informationen, Stream-Flags und die Audio-Video-Synchronisation.
+Preserve, as far as the target container supports it, all metadata, chapters, subtitles, attachments, HDR information, stream flags and audio-video synchronization.
 
-Berücksichtige den möglichen Verlust objektbasierter Audioinformationen bei Dolby Atmos und DTS:X durch Audio-Neukodierung.
+Take into account the possible loss of object-based audio information for Dolby Atmos and DTS:X caused by audio re-encoding.
 
-## 6. Bedienung und Integration
+## 6. Usage and Integration
 
-FastLoud soll sowohl als CLI als auch als eigenständige Rust-Library mit C-ABI verfügbar sein.
+FastLoud should be available both as a CLI and as a standalone Rust library with a C ABI.
 
-Beispiel:
+Example:
 
 ```bash
 fastloud input.mkv output.mkv \
@@ -182,7 +182,7 @@ fastloud input.mkv output.mkv \
     --strict
 ```
 
-Weitere Funktionen:
+Further functions:
 
 ```bash
 fastloud analyze input.mkv
@@ -193,115 +193,115 @@ fastloud probe input.mkv
 fastloud devices
 ```
 
-Implementiere automatische Hardware-Erkennung, Backend-Auswahl, Fortschrittsanzeige und maschinenlesbare JSON-Ausgaben.
+Implement automatic hardware detection, backend selection, progress display and machine-readable JSON output.
 
-Der strikte Kompatibilitätsmodus ist standardmäßig aktiviert.
+The strict compatibility mode is enabled by default.
 
-## 7. Validierung und Benchmarks
+## 7. Validation and Benchmarks
 
-Erstelle frühzeitig eigene automatisierte Test- und Benchmark-Tools.
+Build your own automated test and benchmark tools early on.
 
-Diese sollen insbesondere:
+In particular, they should:
 
-- FFmpeg-Referenzausgaben erzeugen
-- PCM-Daten bitweise vergleichen
-- SHA-256-Prüfsummen vergleichen
-- Abweichende Samples lokalisieren
-- Interne Filterzustände vergleichen
-- LUFS, LRA und True Peak überprüfen
-- CPU- und GPU-Performance messen
-- Flaschenhälse identifizieren
-- Speicherverbrauch analysieren
-- Container und unveränderte Streams überprüfen
-- Automatisch Regressionstests ausführen
+- Generate FFmpeg reference outputs
+- Compare PCM data bit by bit
+- Compare SHA-256 checksums
+- Locate deviating samples
+- Compare internal filter states
+- Check LUFS, LRA and true peak
+- Measure CPU and GPU performance
+- Identify bottlenecks
+- Analyze memory usage
+- Check containers and unchanged streams
+- Run regression tests automatically
 
-Verwende synthetische Testsignale, offizielle EBU-Testsignale, Musik, Sprache und mehrstündige Filme.
+Use synthetic test signals, official EBU test signals, music, speech and multi-hour films.
 
-**Im Projektordner `Samples/` befinden sich Filme zum Testen.** Verwende diese für reale Referenzvergleiche, Regressionstests, Profiling und End-to-End-Benchmarks. Die Originaldateien in `Samples/` dürfen nicht verändert oder überschrieben werden. Speichere Testergebnisse und erzeugte Mediendateien separat.
+**The project folder `Samples/` contains films for testing.** Use them for real reference comparisons, regression tests, profiling and end-to-end benchmarks. The original files in `Samples/` must not be modified or overwritten. Store test results and generated media files separately.
 
-Messe sowohl die reine Normalisierungsengine als auch die vollständige Medienverarbeitung.
+Measure both the pure normalization engine and the complete media processing.
 
-Ein angestrebter Beschleunigungsfaktor von 5 bis 10 ist ein Forschungsziel, keine garantierte Eigenschaft. Entscheidend sind reproduzierbare Messergebnisse.
+A targeted speedup factor of 5 to 10 is a research goal, not a guaranteed property. What counts are reproducible measurement results.
 
-## 8. Agentenstrategie – Opus und Sonnet
+## 8. Agent Strategy – Opus and Sonnet
 
-**Opus übernimmt die vollständige Projektleitung, Architektur, Koordination und Qualitätskontrolle.**
+**Opus takes over complete project management, architecture, coordination and quality control.**
 
-Sonnet-Agenten sollen gezielt und parallel für unabhängige Aufgaben eingesetzt werden:
+Sonnet agents should be used selectively and in parallel for independent tasks:
 
-- Quellcodeanalysen
-- Recherche bestehender Implementierungen
-- Analyse mathematischer Algorithmen
-- Identifikation von Performance-Flaschenhälsen
-- SIMD-Optimierungen
-- GPU-Shader-Entwicklung
-- Analyse von Compiler-Ausgaben
-- Implementierung einzelner Komponenten
-- Erstellung von Testfällen
-- Code-Reviews
-- Benchmark-Auswertung
+- Source code analyses
+- Research of existing implementations
+- Analysis of mathematical algorithms
+- Identification of performance bottlenecks
+- SIMD optimizations
+- GPU shader development
+- Analysis of compiler output
+- Implementation of individual components
+- Creation of test cases
+- Code reviews
+- Benchmark evaluation
 
-Bevorzuge jedoch die Erstellung spezialisierter, wiederverwendbarer Tools gegenüber wiederholten manuellen Analysen durch KI-Agenten.
+However, prefer building specialized, reusable tools over repeated manual analyses by AI agents.
 
-Wenn eine Aufgabe deterministisch, automatisierbar oder wiederkehrend ist, soll grundsätzlich ein entsprechendes Tool oder Script entwickelt werden.
+If a task is deterministic, automatable or recurring, a corresponding tool or script should be developed as a rule.
 
-Beispiele:
+Examples:
 
-- Automatischer PCM-Differenzanalysator
-- Benchmark-Harness
-- Performance-Profiler
-- Automatischer Parameter-Sweep
-- CPU/GPU-Kernel-Benchmark
-- Regressionstest-Runner
-- Filterzustands-Vergleich
-- Automatischer Vergleich verschiedener Optimierungsvarianten
-- Hardware- und Backend-Tester
+- Automatic PCM difference analyzer
+- Benchmark harness
+- Performance profiler
+- Automatic parameter sweep
+- CPU/GPU kernel benchmark
+- Regression test runner
+- Filter state comparison
+- Automatic comparison of different optimization variants
+- Hardware and backend tester
 
-Sonnet-Agenten können diese Werkzeuge entwickeln, ausführen und deren Ergebnisse analysieren.
+Sonnet agents may develop and run these tools and analyze their results.
 
-Opus kontrolliert sämtliche relevanten Ergebnisse, Architekturentscheidungen und Codeänderungen. Sonnet-Agenten dürfen nicht eigenständig grundlegende Algorithmen, Genauigkeitsanforderungen oder Projektziele verändern.
+Opus reviews all relevant results, architecture decisions and code changes. Sonnet agents must not independently change fundamental algorithms, accuracy requirements or project goals.
 
-Keine unkontrollierten Änderungen am Hauptbranch. Unabhängige Entwicklungsaufgaben möglichst isoliert durchführen.
+No uncontrolled changes to the main branch. Carry out independent development tasks in isolation where possible.
 
-**Opus entscheidet, Sonnet arbeitet zu, Tools messen und verifizieren.**
+**Opus decides, Sonnet contributes, tools measure and verify.**
 
-## 9. Arbeitsweise
+## 9. Way of Working
 
-Arbeite weitgehend eigenständig und zielorientiert.
+Work largely autonomously and goal-oriented.
 
-- Recherchiere vorhandene Algorithmen und Open-Source-Projekte.
-- Vermeide die Neuerfindung bereits optimierter Verfahren.
-- Ermittle tatsächliche Flaschenhälse durch Profiling.
-- Parallelisiere unabhängige Entwicklungsaufgaben.
-- Verwirf nachweislich ineffiziente Ansätze.
-- Automatisiere wiederkehrende Untersuchungen.
-- Verifiziere jede einzelne Optimierung.
-- Dokumentiere relevante Entscheidungen und Messergebnisse.
-- Stelle keine unnötigen Rückfragen.
-- Gib keine erfundenen Benchmark-Ergebnisse aus.
+- Research existing algorithms and open-source projects.
+- Avoid reinventing already optimized methods.
+- Determine actual bottlenecks through profiling.
+- Parallelize independent development tasks.
+- Discard demonstrably inefficient approaches.
+- Automate recurring investigations.
+- Verify every single optimization.
+- Document relevant decisions and measurement results.
+- Do not ask unnecessary questions.
+- Do not report made-up benchmark results.
 
-Untersuche insbesondere folgende Projekte:
+Examine the following projects in particular:
 
 - https://github.com/descriptinc/audiotools
 - https://github.com/boris-kuz/jaxloudnorm
 - https://github.com/adefossez/julius
 - https://github.com/sdroege/ebur128
 
-Beachte sämtliche Lizenzbedingungen.
+Observe all license terms.
 
-## 10. Entwicklungsreihenfolge
+## 10. Development Order
 
-1. Funktionierendes Grundprogramm mit originalem Loudnorm erstellen.
-2. Automatisierte Referenztests und Benchmark-Tools entwickeln.
-3. Tatsächliche Flaschenhälse analysieren.
-4. Eigenständige Loudnorm-Engine mit bitidentischen Ergebnissen implementieren.
-5. Speicherverwaltung und CPU-Verarbeitung optimieren.
-6. SIMD und Multithreading implementieren.
-7. GPU-Beschleunigung untersuchen und integrieren.
-8. Adaptive Hardware- und Backend-Auswahl entwickeln.
-9. End-to-End-Performance optimieren.
-10. Plattformübergreifende Builds und Dokumentation erstellen.
+1. Build a working base program with the original loudnorm.
+2. Develop automated reference tests and benchmark tools.
+3. Analyze the actual bottlenecks.
+4. Implement a standalone loudnorm engine with bit-identical results.
+5. Optimize memory management and CPU processing.
+6. Implement SIMD and multithreading.
+7. Investigate and integrate GPU acceleration.
+8. Develop adaptive hardware and backend selection.
+9. Optimize end-to-end performance.
+10. Create cross-platform builds and documentation.
 
-Jede Entwicklungsstufe muss funktionsfähig und überprüfbar bleiben.
+Every development stage must remain functional and verifiable.
 
-**FastLoud soll kein allgemeiner FFmpeg-Ersatz werden, sondern ein kompromisslos auf Lautheitsnormalisierung spezialisiertes High-Performance-Medienwerkzeug. Korrektheit vor Geschwindigkeit, Messungen vor Vermutungen und Automatisierung vor wiederholter manueller Analyse.**
+**FastLoud is not meant to become a general FFmpeg replacement, but an uncompromisingly specialized high-performance media tool for loudness normalization. Correctness before speed, measurements before assumptions, and automation before repeated manual analysis.**
