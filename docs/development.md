@@ -10,8 +10,9 @@ Messwerte: [`measurements.md`](measurements.md). CLI-Referenzanalyse: [`ffmpeg-c
 | 1. Grundprogramm mit originalem Loudnorm | **fertig** – Referenz-Backend über libavfilter; bitidentisch zum CLI verifiziert (ganzer Film, 3 Ausschnitte, 39 synthetische Fälle) |
 | 2. Referenztests und Benchmark-Tools | **fertig** – `scripts/ffref.py`, `scripts/synth.py`, `pcmdiff`, `fastloud benchmark`, `scripts/bench.py`, `scripts/profile.py`, `scripts/build-ffmpeg.sh` |
 | 3. Flaschenhalsanalyse | **fertig** – Profil mit Symbolen (M5), Rechenmodell `docs/loudnorm-algorithm.md`, Recherche `docs/prior-art.md`, Plan `docs/optimization-plan.md` |
-| 4. Eigene bitidentische Engine | **fertig** – `--backend native` (D11): Rust-Ports von ebur128, loudnorm (+ libavfilter-Framing) und aresample/swresample; 78 Differenztests gegen den C-Code; ffref identisch auf 3 Ausschnitten (dynamisch, linear, 1 Pass), allen 39 synthetischen Fällen und allen drei ganzen Filmen (M6). Noch nicht schneller als `reference`, `auto` bleibt `reference` |
-| 5.–10. | offen – nächster Schritt: Optimierungen nach `docs/optimization-plan.md`, beginnend mit dem NEON-Upsampler und den Fenstersummen |
+| 4. Eigene bitidentische Engine | **fertig** – `--backend native` (D11): Rust-Ports von ebur128, loudnorm (+ libavfilter-Framing) und aresample/swresample; 78 Differenztests gegen den C-Code; ffref identisch auf 3 Ausschnitten (dynamisch, linear, 1 Pass), allen 39 synthetischen Fällen und allen drei ganzen Filmen (M6) |
+| 5. Optimierungen | **erster Durchgang fertig** – NEON-Resampler, ebur128 mit Kanal-Lanes und 3-s-Präfix-Cache, Thread-Pipeline mit `r128_out`-Worker; bitidentisch auf Ausschnitten, Suite und ganzen Filmen; Kette 7,3× schneller als `reference`, e2e 5,5–6,9× schneller als die FFmpeg-CLI (M7). `auto` = `native` (D11). Offen: `r128_in` vorab (Plan #2), Limiter, CPU-Zeit mit Threads (M7) |
+| 6.–10. | offen – SIMD-Restarbeiten, GPU (zurückgestellt), Backend-Auswahl, Builds, Doku |
 
 ## Voraussetzungen
 
@@ -58,7 +59,8 @@ fastloud input.mkv output.mkv --backend native          # eigene Engine statt li
 ```
 
 Backends (`--backend`, für `normalize`, `analyze`, `pcm`, `benchmark`): `reference` = FFmpegs loudnorm
-über libavfilter, `native` = eigene bitidentische Engine (D11), `auto` = derzeit `reference`.
+über libavfilter, `native` = eigene bitidentische Engine (D11), `auto` (Standard) = `native`.
+`FASTLOUD_THREADS=0` schaltet die Threads der nativen Kette ab (Ausgabe identisch, langsamer).
 `native-cref` (nur mit `cargo build --features fastloud-cli/cref`) ist ein Diagnose-Backend: eigener
 loudnorm über FFmpegs kompiliertem ebur128, Konvertierung durch libavfilter.
 
@@ -76,6 +78,14 @@ python3 -I scripts/ffref.py work/clips/clip.mkv --lufs -16 --lra 11 --tp -1.5 --
 
 Vergleicht Statistik (Pass 1 und 2), PCM-SHA-256, Paketdaten aller Ausgabestreams, Audio-Zeitstempel,
 Tags/Dispositionen und Kapitel gegen das ffmpeg-CLI. Bericht unter `work/ref/<name>-<zeit>/report.json`.
+
+Längere Prüfungen und Messungen laufen nie gegen `target/`, sondern gegen eine eingefrorene Kopie,
+die garantiert zum Commit passt:
+
+```bash
+B=$(scripts/freeze-bin.sh)     # baut den sauberen HEAD, legt work/verify/fastloud-<rev> (+ .txt) an
+python3 -I scripts/ffref.py work/clips/clip.mkv --passes 2 --fastloud "$B"
+```
 
 Synthetische Grenzfälle erzeugen und alle prüfen (Ergebnis in `work/synth/summary.json`):
 

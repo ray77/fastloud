@@ -180,3 +180,53 @@ ffmpeg-CLI decode + chain (Median): 11,99 / 12,50 / 12,94 s – wie in M5 auf H�
 * `loudnorm`: Der reine Port ist ohne Optimierung bereits gleich schnell wie der C-Code.
 * Fazit: Stufe 4 liefert Bitgleichheit, noch keine Beschleunigung (wie geplant: erst treu portieren,
   dann optimieren). `auto` bleibt deshalb `reference` (D11).
+
+## M7 – Stufe 5: optimierte `native`-Engine (2026-12-14)
+Binary: `work/verify/fastloud-1e244b2` (Commit 1e244b2, SHA-1 d79b170c…), alle Varianten aus
+demselben Binary; `serial` = dasselbe Binary mit `FASTLOUD_THREADS=0` (keine Pipeline-Threads, kein
+`r128_out`-Worker). Rohdaten `work/bench/20261214-115757-stage5`, Logs `work/verify/*-1e244b2*`.
+Enthalten (D11, `docs/loudnorm-algorithm.md` §6): NEON-Resampler (A6/A7), ebur128 mit Kanal-Lanes
+und 3-s-Präfix-Cache (A2/A3), Kette als Thread-Pipeline mit `r128_out` auf eigenem Worker (A4a).
+
+**Korrektur:** Ein erster Lauf (`work/bench/20261214-101211-stage5`, Logs `*-fbaacc7*`) lief
+versehentlich mit dem Build von fbaacc7 (ohne Threads); er ist nur für fbaacc7 gültig und deckt sich
+mit der Spalte `serial` unten. Seitdem friert `scripts/freeze-bin.sh` Binaries nur noch direkt nach
+einem Build des sauberen HEAD ein.
+
+### Bitvergleich (ffref gegen FFmpeg 9.0.2)
+| Prüfung | Ergebnis |
+|---|---|
+| 3 Ausschnitte, 2 Pässe dynamisch (I=-16/LRA=11/TP=-1.5), `native` | identisch |
+| testmovie1 linear (I=-24/LRA=25/TP=-2), testmovie2 1 Pass (I=-14/LRA=5/TP=-1), `native` | identisch |
+| testmovie3 2 Pässe mit `FASTLOUD_THREADS=0` | identisch |
+| synthetische Suite, `native` | 119 identisch, 6 XFAIL (bewusste Ablehnungen), 0 Fehler |
+| **ganze Filme** (testmovie1, testmovie2, testmovie3), `native` | **identisch** (alle Prüfpunkte wie M6) |
+| Commit eb2a270 (`auto` = `native`), Suite und 5 Ausschnitt-Prüfungen ohne `--backend` | identisch (Suite 119 / 6 XFAIL / 0 Fehler) |
+
+### Geschwindigkeit (120 s Audio; 1 Aufwärm- + 3 Messläufe, Median)
+Load beim Start 1,47 (Ziel ≤ 1,5), am Ende 3,24; Streuung der drei Läufe meist < 1 %.
+
+| Stufe (Median, s) | reference | native | serial | Faktor native/ref |
+|---|---|---|---|---|
+| up (fltp 48k → dbl 192k) | 0,74 | 0,58 | 0,58 | 1,28× |
+| loudnorm (dynamisch, 192k) | 9,19–9,36 | 1,50–1,53 | 1,74–1,76 | 6,1× |
+| down (dbl 192k → fltp 48k) | 1,85–1,86 | 0,54 | 0,54 | 3,4× |
+| chain | 11,81–11,89 | 1,60–1,62 | 2,87–2,89 | **7,3–7,4×** |
+
+Gegen die FFmpeg-CLI (gleiches Rezept wie ffref; Wand- und CPU-Zeit, Median):
+
+| Ausschnitt | ffmpeg decode+chain | native decode+chain | ffmpeg e2e (2 Pässe) | native e2e | serial e2e | CPU-s e2e ffmpeg / native / serial |
+|---|---|---|---|---|---|---|
+| testmovie1 (1 Spur 5.1) | 11,94 | 1,75 (**6,8×**) | 24,57 | 3,57 (**6,9×**) | 5,90 (4,2×) | 25,8 / 7,8 / 6,8 |
+| testmovie2 (2 Spuren) | 11,92 | 1,77 (**6,7×**) | 26,02 | 4,70 (**5,5×**) | 6,61 (3,9×) | 55,0 / 22,9 / 15,1 |
+| testmovie3 (2 Spuren) | 11,92 | 1,78 (**6,7×**) | 26,50 | 4,74 (**5,6×**) | 6,66 (4,0×) | 54,8 / 22,7 / 15,4 |
+
+* `reference` liegt wie in M5/M6 auf Höhe der FFmpeg-CLI (e2e 24,4 / 25,6 / 25,7 s).
+* Ohne Threads ist `native` 4,1× (Kette) bzw. 3,9–4,2× (e2e) schneller; die Threads bringen weitere
+  1,8× in der Kette bei ~2 Kernen. Der kritische Pfad ist jetzt der loudnorm-Thread
+  (1,5 s ≈ Kettenzeit 1,6 s): `r128_in`, Limiter und das 3-s-Fenster bestimmen die Laufzeit.
+* Das Ziel aus Readme §1 (5–10× gegenüber FFmpeg) ist auf diesem Rechner (M1) und diesen Ausschnitten
+  erreicht: e2e 5,5–6,9×, bei 2,4–3,3× weniger CPU-Zeit als FFmpeg.
+* Offen: Mit Threads steigt die CPU-Zeit bei zwei Spuren deutlich (22,9 statt 15,1 CPU-s, bei einer
+  Spur 7,8 statt 6,8). Vermutlich laufen dann Stufen auf den Effizienzkernen (~10 Threads auf 4P+4E);
+  per Profil prüfen, bevor weitere Threads dazukommen.

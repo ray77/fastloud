@@ -84,6 +84,13 @@ Klasse A = bitidentisch durch Konstruktion (Details: docs/loudnorm-algorithm.md 
 | 7 | Limiter-Scan mit SIMD-Vorfilter | ~3 % | A |
 | 8 | `r128_out` ganz weglassen, wenn keine Statistik gebraucht wird und `above_threshold == 1` bzw. linear | bis ~40 % im Pass 2 | B (Bedingung) |
 
+**Stand 2026-12-14 (M7):** umgesetzt #1b (NEON-Resampler: `up` 0,58 s, `down` 0,54 s), #3 (Präfix-Cache),
+#4 (Kanal-Lanes für K-Filter, Quadratsummen, Sample-Peak), #5 (`r128_out` auf eigenem Worker ab
+`above_threshold == 1`) und eine Thread-Pipeline up → loudnorm → down. Ergebnis: loudnorm 9,2 → 1,5 s,
+Kette 11,8 → 1,6 s (7,3×), e2e 5,5–6,9× schneller als die FFmpeg-CLI; alles bitidentisch.
+Noch offen: #1 (Encoder/Decoder-Threads), #2 (`r128_in` vorab – jetzt der kritische Pfad im
+loudnorm-Thread), #6 über Threads, #7, #8 (B).
+
 Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
 `r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
 nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).

@@ -118,5 +118,9 @@ seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheid
 * **Nachtrag 2026-12-13:** Bitgleichheit ist erreicht (alle drei Filme identisch, M6). `native` ist
   aber noch nicht schneller (Kette ≈ 4–9 % langsamer, Upsampler ≈ 2,8×, M6). `auto` wählt das
   schnellste bitidentische Backend und bleibt darum `reference`, bis `native` messbar schneller ist.
+* **Nachtrag 2026-12-14:** Nach Stufe 5 ist `native` identisch auf Ausschnitten, Suite und allen drei
+  Filmen und 7,3× (Kette) bzw. 5,5–6,9× (e2e gegen FFmpeg) schneller (M7). Die CLI wählt mit `auto`
+  (Standard) darum `native`; `reference` bleibt wählbar. Die Bibliothek (`Backend::default()`) bleibt
+  `Reference`, bis eine eigene Auswahl-Logik (Stufe 9) dort entscheidet.
 * `native-cref` (Cargo-Feature `cref`) ist nur Diagnose: Rust-loudnorm über FFmpegs kompiliertem
   ebur128, Konvertierung durch libavfilter. Damit lassen sich Integrations- von Portfehlern trennen.
