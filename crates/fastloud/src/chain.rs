@@ -31,9 +31,12 @@ use crate::native::resample::{
 use crate::params::LoudnormParams;
 use crate::stats::LoudnormStats;
 use fastloud_ffi as ff;
+use pipe::{Pipe, SendBox, Stage};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::path::Path;
+
+mod pipe;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +90,7 @@ impl Chain {
                 sink_spec,
                 stats_path.is_some(),
                 true,
+                threads_default(),
             )?))),
             #[cfg(feature = "cref")]
             Backend::NativeCRef => {
@@ -100,6 +104,7 @@ impl Chain {
                     sink_spec,
                     stats_path.is_some(),
                     false,
+                    threads_default(),
                 )?)))
             }
             #[cfg(not(feature = "cref"))]
@@ -138,15 +143,32 @@ impl Chain {
     pub fn finish(self) -> Result<Option<LoudnormStats>> {
         match self {
             Chain::Reference(g) => g.finish(),
-            Chain::Native(c) => Ok(c.finish()),
+            Chain::Native(c) => c.finish(),
             #[cfg(feature = "cref")]
-            Chain::NativeCRef(c) => Ok(c.finish()),
+            Chain::NativeCRef(c) => c.finish(),
         }
     }
 }
 
-/// `convert -> native loudnorm -> convert` (see the module docs).
+/// Whether the native chain runs its stages in threads: on unless the
+/// environment says `FASTLOUD_THREADS=0`.
+pub fn threads_default() -> bool {
+    std::env::var("FASTLOUD_THREADS").map_or(true, |v| v != "0")
+}
+
+/// `convert -> native loudnorm -> convert` (see the module docs), either
+/// serial (in the caller's thread) or as a pipeline of threads ([`pipe`]).
 pub struct NativeChain<E: Ebur128Api> {
+    mode: Mode<E>,
+    sink_format: SinkFormat,
+}
+
+enum Mode<E: Ebur128Api> {
+    Serial(Box<Serial<E>>),
+    Threaded(Pipe),
+}
+
+struct Serial<E: Ebur128Api> {
     up: Conv,
     ln: Loudnorm<E>,
     down: Conv,
@@ -154,9 +176,12 @@ pub struct NativeChain<E: Ebur128Api> {
     eof: bool,
 }
 
-impl<E: Ebur128Api> NativeChain<E> {
+impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
     /// `native_resample`: use the native aresample port where it applies
-    /// (otherwise libavfilter converts).
+    /// (otherwise libavfilter converts). `threads`: run up conversion,
+    /// loudnorm and down conversion (and loudnorm's output-side meter) in
+    /// separate threads; conversions that are no-ops cost no thread. The
+    /// output is identical either way.
     pub fn new(
         first: &Frame,
         time_base: ff::AVRational,
@@ -164,6 +189,7 @@ impl<E: Ebur128Api> NativeChain<E> {
         sink_spec: &SinkSpec,
         want_stats: bool,
         native_resample: bool,
+        threads: bool,
     ) -> Result<Self> {
         // loudnorm's input link: packed dbl at the rate query_formats demands,
         // channel layout unchanged (loudnorm accepts any).
@@ -179,7 +205,7 @@ impl<E: Ebur128Api> NativeChain<E> {
             native_resample,
         )?;
         let link = up.out_format().clone();
-        let ln = Loudnorm::new(
+        let mut ln = Loudnorm::new(
             params,
             want_stats,
             &link.ch_layout,
@@ -189,21 +215,63 @@ impl<E: Ebur128Api> NativeChain<E> {
         // loudnorm's output link has the input link's format and time base.
         let proto = format_frame(ff::AV_SAMPLE_FMT_DBL, link.sample_rate, &link.ch_layout)?;
         let down = Conv::new(&proto, link.time_base, sink_spec, native_resample)?;
-        Ok(NativeChain {
-            up,
-            ln,
-            down,
-            tmp: Frame::new(),
-            eof: false,
-        })
+        let sink_format = down.out_format().clone();
+        let mode = if threads {
+            ln.enable_offload_out();
+            let mut stages: Vec<Box<dyn Stage>> = Vec::new();
+            if !up.is_pass() {
+                stages.push(Box::new(ConvStage(SendBox(up))));
+            }
+            stages.push(Box::new(LoudnormStage(SendBox(ln))));
+            if !down.is_pass() {
+                stages.push(Box::new(ConvStage(SendBox(down))));
+            }
+            Mode::Threaded(Pipe::new(stages)?)
+        } else {
+            Mode::Serial(Box::new(Serial {
+                up,
+                ln,
+                down,
+                tmp: Frame::new(),
+                eof: false,
+            }))
+        };
+        Ok(NativeChain { mode, sink_format })
     }
 
     pub fn sink_format(&self) -> Result<SinkFormat> {
-        Ok(self.down.out_format().clone())
+        Ok(self.sink_format.clone())
     }
 
     /// Feeds a frame (takes its data), or signals EOF with `None`.
     pub fn push(&mut self, frame: Option<&mut Frame>) -> Result<()> {
+        match &mut self.mode {
+            Mode::Serial(s) => s.push(frame),
+            Mode::Threaded(p) => p.push(frame),
+        }
+    }
+
+    /// With threads, `Again` also means "not ready yet"; after EOF was
+    /// pushed this blocks until a frame or `Eof` is available.
+    pub fn pull(&mut self, frame: &mut Frame) -> Result<Recv> {
+        match &mut self.mode {
+            Mode::Serial(s) => s.down.pull(frame),
+            Mode::Threaded(p) => p.pull(frame),
+        }
+    }
+
+    /// loudnorm's statistics (if requested in [`NativeChain::new`]); joins
+    /// all threads.
+    pub fn finish(self) -> Result<Option<LoudnormStats>> {
+        match self.mode {
+            Mode::Serial(s) => Ok(s.ln.finish()),
+            Mode::Threaded(p) => p.finish(),
+        }
+    }
+}
+
+impl<E: Ebur128Api + Send + 'static> Serial<E> {
+    fn push(&mut self, frame: Option<&mut Frame>) -> Result<()> {
         if self.eof {
             return invalid("native chain: input after EOF");
         }
@@ -233,14 +301,43 @@ impl<E: Ebur128Api> NativeChain<E> {
         }
         Ok(())
     }
+}
 
-    pub fn pull(&mut self, frame: &mut Frame) -> Result<Recv> {
-        self.down.pull(frame)
+/// A conversion as a pipeline stage.
+struct ConvStage(SendBox<Conv>);
+
+impl Stage for ConvStage {
+    fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()> {
+        let conv = &mut self.0.0;
+        match input {
+            Some(mut f) => conv.push(Some(&mut f))?,
+            None => conv.push(None)?,
+        }
+        loop {
+            let mut f = Frame::new();
+            match conv.pull(&mut f)? {
+                Recv::Got => out.push(f),
+                Recv::Again | Recv::Eof => return Ok(()),
+            }
+        }
+    }
+}
+
+/// The native loudnorm as a pipeline stage; returns the statistics.
+struct LoudnormStage<E: Ebur128Api>(SendBox<Loudnorm<E>>);
+
+impl<E: Ebur128Api + Send + 'static> Stage for LoudnormStage<E> {
+    fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()> {
+        let ln = &mut self.0.0;
+        ln.push(input.as_ref())?;
+        while let Some(f) = ln.pull() {
+            out.push(f);
+        }
+        Ok(())
     }
 
-    /// loudnorm's statistics (if requested in [`NativeChain::new`]).
-    pub fn finish(self) -> Option<LoudnormStats> {
-        self.ln.finish()
+    fn finish(self: Box<Self>) -> Option<LoudnormStats> {
+        self.0.0.finish()
     }
 }
 
@@ -367,6 +464,10 @@ impl Conv {
         }
         log::debug!("conversion {what}: libswresample");
         Ok(Conv::Graph { graph, out })
+    }
+
+    fn is_pass(&self) -> bool {
+        matches!(self, Conv::Pass { .. })
     }
 
     fn out_format(&self) -> &SinkFormat {
@@ -556,4 +657,505 @@ fn format_frame(fmt: ff::AVSampleFormat, rate: i32, layout: &ChannelLayout) -> R
         )?;
     }
     Ok(f)
+}
+
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+mod tests {
+    use super::*;
+    use crate::native::ebur128::Ebur128;
+    use crate::params::Measured;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        Music,
+        QuietThenLoud,
+        Silence,
+    }
+
+    fn layout(ch: usize) -> ChannelLayout {
+        let mut l = ff::AVChannelLayout::default();
+        unsafe { ff::av_channel_layout_default(&mut l, ch as i32) };
+        ChannelLayout(l)
+    }
+
+    /// Source frames in `fmt` (flt/fltp/dbl), `sizes` cycled, pts in 1/rate.
+    fn source(
+        fmt: ff::AVSampleFormat,
+        rate: i32,
+        ch: usize,
+        secs: f64,
+        shape: Shape,
+        sizes: &[usize],
+        seed: u64,
+    ) -> Vec<Frame> {
+        let total = (secs * rate as f64) as usize;
+        let mut rng = Lcg(seed);
+        let lay = layout(ch);
+        let mut frames = Vec::new();
+        let (mut pos, mut k) = (0usize, 0usize);
+        while pos < total {
+            let n = sizes[k % sizes.len()].min(total - pos);
+            k += 1;
+            let mut vals = Vec::with_capacity(n * ch); // interleaved
+            for i in 0..n {
+                let t = (pos + i) as f64 / rate as f64;
+                let env = match shape {
+                    Shape::Silence => 0.0,
+                    Shape::Music => {
+                        let burst = if (t % 4.0) < 0.5 { 2.0 } else { 1.0 };
+                        (0.35 + 0.3 * (t * 0.37).sin()) * burst * (0.2 + 0.8 * (t / 6.0).min(1.0))
+                    }
+                    Shape::QuietThenLoud => {
+                        if t < secs / 2.0 {
+                            0.003
+                        } else {
+                            0.5
+                        }
+                    }
+                };
+                for c in 0..ch {
+                    let f0 = 110.0 * (c as f64 + 1.0);
+                    let tone = (2.0 * std::f64::consts::PI * f0 * t).sin();
+                    vals.push(env * (0.6 * tone + 0.4 * rng.next()));
+                }
+            }
+            let mut f = Frame::new();
+            unsafe {
+                let p = f.as_mut_ptr();
+                (*p).format = fmt;
+                (*p).nb_samples = n as i32;
+                (*p).sample_rate = rate;
+                ff::av_channel_layout_copy(&mut (*p).ch_layout, lay.as_ptr());
+                assert!(ff::av_frame_get_buffer(p, 0) >= 0);
+                let ed = (*p).extended_data;
+                match fmt {
+                    ff::AV_SAMPLE_FMT_DBL => {
+                        std::ptr::copy_nonoverlapping(vals.as_ptr(), *ed as *mut f64, n * ch)
+                    }
+                    ff::AV_SAMPLE_FMT_FLT => {
+                        for (i, v) in vals.iter().enumerate() {
+                            *(*ed as *mut f32).add(i) = *v as f32;
+                        }
+                    }
+                    ff::AV_SAMPLE_FMT_FLTP => {
+                        for c in 0..ch {
+                            for i in 0..n {
+                                *(*ed.add(c) as *mut f32).add(i) = vals[i * ch + c] as f32;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            f.set_pts(pos as i64);
+            f.set_duration(n as i64);
+            f.set_time_base(ff::av_make_q(1, rate));
+            frames.push(f);
+            pos += n;
+        }
+        frames
+    }
+
+    struct Out {
+        frames: Vec<(Vec<u8>, usize, i64, i64, (i32, i32))>,
+        stats: Option<LoudnormStats>,
+        eof_again: bool,
+    }
+
+    fn run(
+        frames: &[Frame],
+        params: &LoudnormParams,
+        spec: &SinkSpec,
+        threads: bool,
+        native_resample: bool,
+        stats: bool,
+    ) -> Result<Out> {
+        let tb = ff::av_make_q(1, frames[0].sample_rate());
+        let mut c = NativeChain::<Ebur128>::new(
+            &frames[0],
+            tb,
+            params,
+            spec,
+            stats,
+            native_resample,
+            threads,
+        )?;
+        let mut out = Vec::new();
+        let mut f = Frame::new();
+        let mut grab = |c: &mut NativeChain<Ebur128>, out: &mut Vec<_>| -> Result<Recv> {
+            loop {
+                match c.pull(&mut f)? {
+                    Recv::Got => {
+                        let mut b = Vec::new();
+                        f.append_packed_bytes(&mut b);
+                        let t = f.time_base();
+                        out.push((b, f.nb_samples(), f.pts(), f.duration(), (t.num, t.den)));
+                        f.unref();
+                    }
+                    r => return Ok(r),
+                }
+            }
+        };
+        for fr in frames {
+            let mut r = fr.new_ref()?;
+            c.push(Some(&mut r))?;
+            let _ = grab(&mut c, &mut out)?;
+        }
+        c.push(None)?;
+        let r = grab(&mut c, &mut out)?;
+        assert!(matches!(r, Recv::Eof), "pull after EOF must end in Eof");
+        // Eof is sticky.
+        let eof_again = matches!(c.pull(&mut f)?, Recv::Eof);
+        Ok(Out {
+            frames: out,
+            stats: c.finish()?,
+            eof_again,
+        })
+    }
+
+    fn same(a: &Out, b: &Out, ctx: &str) {
+        assert_eq!(a.frames.len(), b.frames.len(), "{ctx}: frame count");
+        for (i, (x, y)) in a.frames.iter().zip(&b.frames).enumerate() {
+            assert!(x == y, "{ctx}: frame {i} differs");
+        }
+        assert!(a.eof_again && b.eof_again, "{ctx}: sticky eof");
+        assert_eq!(a.stats, b.stats, "{ctx}: stats");
+    }
+
+    fn sink(fmt: ff::AVSampleFormat, rate: i32) -> SinkSpec {
+        SinkSpec {
+            sample_fmts: Some(vec![fmt]),
+            sample_rate: Some(rate),
+            ch_layout: None,
+        }
+    }
+
+    fn dynamic() -> LoudnormParams {
+        LoudnormParams {
+            target_i: -16.0,
+            target_lra: 11.0,
+            target_tp: -1.5,
+            ..Default::default()
+        }
+    }
+
+    fn linear() -> LoudnormParams {
+        LoudnormParams {
+            target_i: -24.0,
+            target_lra: 25.0,
+            target_tp: -2.0,
+            measured: Some(Measured {
+                i: "-30.00".into(),
+                lra: "5.00".into(),
+                tp: "-10.00".into(),
+                thresh: "-40.00".into(),
+                offset: "0.30".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn threaded_equals_serial() {
+        let cases: Vec<(
+            &str,
+            ff::AVSampleFormat,
+            i32,
+            usize,
+            f64,
+            Shape,
+            LoudnormParams,
+            SinkSpec,
+        )> = vec![
+            (
+                "dyn 48k flt st 12s",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                12.0,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "dyn 44.1k fltp 5.1 8s",
+                ff::AV_SAMPLE_FMT_FLTP,
+                44100,
+                6,
+                8.0,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLTP, 44100),
+            ),
+            (
+                "dyn 96k mono quiet->loud",
+                ff::AV_SAMPLE_FMT_FLT,
+                96000,
+                1,
+                9.0,
+                Shape::QuietThenLoud,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 96000),
+            ),
+            (
+                "dyn analysis dbl@192k",
+                ff::AV_SAMPLE_FMT_FLTP,
+                48000,
+                2,
+                7.0,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_DBL, 192000),
+            ),
+            (
+                "dyn 192k source (no up/down)",
+                ff::AV_SAMPLE_FMT_DBL,
+                192000,
+                2,
+                4.0,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_DBL, 192000),
+            ),
+            (
+                "dyn 22.05k",
+                ff::AV_SAMPLE_FMT_FLT,
+                22050,
+                2,
+                6.0,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 22050),
+            ),
+            (
+                "dyn short 1s",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                1.0,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "dyn 3.0s edge",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                3.0,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "dyn 3.1s edge",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                3.1,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "dyn 10 ms",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                0.01,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "dyn silence",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                6.0,
+                Shape::Silence,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "lin 48k flt",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                10.0,
+                Shape::Music,
+                linear(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "lin 44.1k fltp 5.1",
+                ff::AV_SAMPLE_FMT_FLTP,
+                44100,
+                6,
+                6.0,
+                Shape::Music,
+                linear(),
+                sink(ff::AV_SAMPLE_FMT_FLTP, 44100),
+            ),
+            (
+                "lin short",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                1,
+                0.5,
+                Shape::Music,
+                linear(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+        ];
+        let framings: [&[usize]; 3] = [&[1024], &[1152, 1, 4096, 333, 7000], &[48000]];
+        for (i, (name, fmt, rate, ch, secs, shape, params, spec)) in cases.iter().enumerate() {
+            let sizes = framings[i % framings.len()];
+            let frames = source(*fmt, *rate, *ch, *secs, *shape, sizes, 7 + i as u64);
+            for stats in [true, false] {
+                let a = run(&frames, params, spec, false, true, stats).unwrap();
+                let b = run(&frames, params, spec, true, true, stats).unwrap();
+                same(&a, &b, &format!("{name} stats={stats}"));
+                assert_eq!(a.stats.is_some(), stats);
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_equals_serial_libav_conversions() {
+        // conversions by libavfilter (native_resample = false) in threads
+        let frames = source(
+            ff::AV_SAMPLE_FMT_FLT,
+            44100,
+            2,
+            7.0,
+            Shape::Music,
+            &[1024],
+            3,
+        );
+        let spec = sink(ff::AV_SAMPLE_FMT_FLT, 44100);
+        for params in [dynamic(), linear()] {
+            let a = run(&frames, &params, &spec, false, false, true).unwrap();
+            let b = run(&frames, &params, &spec, true, false, true).unwrap();
+            same(&a, &b, "libav conversions");
+        }
+    }
+
+    #[test]
+    fn eof_without_frames_and_early_drop() {
+        let frames = source(
+            ff::AV_SAMPLE_FMT_FLT,
+            48000,
+            2,
+            5.0,
+            Shape::Music,
+            &[1024],
+            1,
+        );
+        let tb = ff::av_make_q(1, 48000);
+        let spec = sink(ff::AV_SAMPLE_FMT_FLT, 48000);
+        for threads in [false, true] {
+            // EOF right away
+            let mut c =
+                NativeChain::<Ebur128>::new(&frames[0], tb, &dynamic(), &spec, true, true, threads)
+                    .unwrap();
+            c.push(None).unwrap();
+            let mut f = Frame::new();
+            assert!(matches!(c.pull(&mut f).unwrap(), Recv::Eof));
+            assert!(c.push(None).is_err(), "input after EOF is an error");
+            drop(c.finish().unwrap());
+
+            // dropped / finished without EOF, with frames in flight
+            let mut c =
+                NativeChain::<Ebur128>::new(&frames[0], tb, &dynamic(), &spec, true, true, threads)
+                    .unwrap();
+            for fr in frames.iter().take(100) {
+                let mut r = fr.new_ref().unwrap();
+                c.push(Some(&mut r)).unwrap();
+            }
+            drop(c);
+            let mut c =
+                NativeChain::<Ebur128>::new(&frames[0], tb, &dynamic(), &spec, true, true, threads)
+                    .unwrap();
+            for fr in frames.iter().take(100) {
+                let mut r = fr.new_ref().unwrap();
+                c.push(Some(&mut r)).unwrap();
+            }
+            c.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn stage_error_reaches_the_caller() {
+        // A frame with a different format after the first: the up conversion
+        // fails; the error must come out of push/pull, not hang.
+        let a = source(
+            ff::AV_SAMPLE_FMT_FLT,
+            48000,
+            2,
+            2.0,
+            Shape::Music,
+            &[1024],
+            1,
+        );
+        let b = source(
+            ff::AV_SAMPLE_FMT_FLT,
+            44100,
+            2,
+            1.0,
+            Shape::Music,
+            &[1024],
+            1,
+        );
+        let tb = ff::av_make_q(1, 48000);
+        let spec = sink(ff::AV_SAMPLE_FMT_FLT, 48000);
+        for threads in [false, true] {
+            let mut c =
+                NativeChain::<Ebur128>::new(&a[0], tb, &dynamic(), &spec, true, true, threads)
+                    .unwrap();
+            let mut f = Frame::new();
+            let mut failed = false;
+            let mut r = a[0].new_ref().unwrap();
+            c.push(Some(&mut r)).unwrap();
+            let mut bad = b[0].new_ref().unwrap();
+            failed |= c.push(Some(&mut bad)).is_err();
+            for _ in 0..50 {
+                if failed {
+                    break;
+                }
+                failed |= c.pull(&mut f).is_err();
+                let mut x = a[1].new_ref().unwrap();
+                failed |= c.push(Some(&mut x)).is_err();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if threads {
+                // the error may surface at EOF at the latest
+                failed |= c.push(None).is_err();
+                loop {
+                    match c.pull(&mut f) {
+                        Ok(Recv::Got) => {}
+                        Ok(_) => break,
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(failed, "threads={threads}: format change must be an error");
+            let _ = c.finish();
+        }
+    }
 }
