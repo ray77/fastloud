@@ -1,5 +1,18 @@
 # FastLoud – High Performance Audio Normalization
 
+## Current Status
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/progress-dark.svg">
+  <img alt="FastLoud vs. FFmpeg loudnorm: 7.5 to 11.5 times faster end to end than the FFmpeg CLI with bit-identical output, speed-up per milestone and status of the development stages" src="docs/img/progress-light.svg" width="100%">
+</picture>
+
+FastLoud's own engine reproduces FFmpeg loudnorm bit for bit – loudness statistics of both passes,
+PCM SHA-256 of every normalized track, packet data of all output streams – and runs 7.5–11.5× faster
+end to end than the FFmpeg CLI on the test films (Apple M1, two passes including re-encoding).
+Measurements and method: [`docs/measurements.md`](docs/measurements.md) (German); the graphic is
+generated from those numbers by `scripts/progress-graphic.py`.
+
 ## 1. Project Goal
 
 Develop a standalone, cross-platform, high-performance tool in Rust for loudness normalization of audio and video files.
