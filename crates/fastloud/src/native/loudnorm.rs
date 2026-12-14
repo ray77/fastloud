@@ -252,6 +252,169 @@ macro_rules! cov {
     ($s:ident . $f:ident) => {};
 }
 
+/// The input link of the filter: the frame queue and the `ff_inlink_*`
+/// calls that drain it (see the module docs). Used by [`Loudnorm`] and, with
+/// identical behaviour, by [`InMeter`].
+struct Framer {
+    channels: usize,
+    sample_rate: i32,
+    time_base: ff::AVRational,
+    fifo: VecDeque<QFrame>,
+    queued_samples: usize,
+    samples_skipped: bool,
+    /// EOF was queued on the input link (`status_in`).
+    status_in: bool,
+}
+
+impl Framer {
+    fn new(channels: usize, sample_rate: i32, time_base: ff::AVRational) -> Self {
+        Framer {
+            channels,
+            sample_rate,
+            time_base,
+            fifo: VecDeque::new(),
+            queued_samples: 0,
+            samples_skipped: false,
+            status_in: false,
+        }
+    }
+
+    /// `ff_filter_frame()` on the link (queues a copy of the frame) or, with
+    /// `None`, the EOF status.
+    fn push(&mut self, frame: Option<&Frame>) -> Result<()> {
+        match frame {
+            Some(f) => {
+                let samples = frame_samples(f, self.channels, self.sample_rate)?;
+                let nb = f.nb_samples();
+                if self.status_in {
+                    return invalid("loudnorm: frame after EOF");
+                }
+                self.fifo.push_back(QFrame {
+                    data: samples.to_vec(),
+                    off: 0,
+                    nb,
+                    pts: f.pts(),
+                });
+                self.queued_samples += nb;
+            }
+            None => self.status_in = true,
+        }
+        Ok(())
+    }
+
+    /// `ff_inlink_check_available_samples(link, min)` (avfilter.c:1495).
+    fn check_available_samples(&self, min: usize) -> bool {
+        self.queued_samples >= min || (self.status_in && self.queued_samples > 0)
+    }
+
+    /// `ff_framequeue_take`: the head frame (complete part).
+    fn fifo_take(&mut self) -> QFrame {
+        let f = self.fifo.pop_front().expect("fifo not empty");
+        self.queued_samples -= f.nb;
+        self.samples_skipped = false;
+        f
+    }
+
+    /// `ff_framequeue_skip_samples(fq, n, time_base)` (framequeue.c:133).
+    fn fifo_skip_samples(&mut self, n: usize) {
+        let f = self.fifo.front_mut().expect("fifo not empty");
+        assert!(n < f.nb);
+        if f.pts != AV_NOPTS_VALUE {
+            f.pts += rescale_q(
+                n as i64,
+                (1, self.sample_rate as i64),
+                (self.time_base.num as i64, self.time_base.den as i64),
+            );
+        }
+        f.nb -= n;
+        f.off += n;
+        self.queued_samples -= n;
+        self.samples_skipped = true;
+    }
+
+    /// `take_samples()` (avfilter.c:1131).
+    fn take_samples(&mut self, min: usize, max: usize) -> Chunk {
+        let chu = self.channels;
+        let frame0 = &self.fifo[0];
+        if !self.samples_skipped && frame0.nb >= min && frame0.nb <= max {
+            let f = self.fifo_take();
+            return Chunk {
+                data: f.data[f.off * chu..(f.off + f.nb) * chu].to_vec(),
+                nb: f.nb,
+                pts: f.pts,
+            };
+        }
+        let pts = frame0.pts;
+        let mut nb_frames = 0usize;
+        let mut nb_samples = 0usize;
+        let mut idx = 0usize;
+        loop {
+            let fnb = self.fifo[idx].nb;
+            if nb_samples + fnb > max {
+                if nb_samples < min {
+                    nb_samples = max;
+                }
+                break;
+            }
+            nb_samples += fnb;
+            nb_frames += 1;
+            if nb_frames == self.fifo.len() {
+                break;
+            }
+            idx = nb_frames;
+        }
+
+        let mut data = vec![0.0f64; nb_samples * chu];
+        let mut p = 0usize;
+        for _ in 0..nb_frames {
+            let f = self.fifo_take();
+            data[p * chu..(p + f.nb) * chu]
+                .copy_from_slice(&f.data[f.off * chu..(f.off + f.nb) * chu]);
+            p += f.nb;
+        }
+        if p < nb_samples {
+            let n = nb_samples - p;
+            let f = &self.fifo[0];
+            data[p * chu..(p + n) * chu].copy_from_slice(&f.data[f.off * chu..(f.off + n) * chu]);
+            self.fifo_skip_samples(n);
+        }
+        Chunk {
+            data,
+            nb: nb_samples,
+            pts,
+        }
+    }
+
+    /// `ff_inlink_consume_samples()` (avfilter.c:1537).
+    fn consume_samples(&mut self, mut min: usize, max: usize) -> Option<Chunk> {
+        if !self.check_available_samples(min) {
+            return None;
+        }
+        if self.status_in {
+            min = min.min(self.queued_samples);
+        }
+        Some(self.take_samples(min, max))
+    }
+
+    /// `ff_inlink_consume_frame()` (avfilter.c:1517).
+    fn consume_frame(&mut self) -> Option<Chunk> {
+        if self.fifo.is_empty() {
+            return None;
+        }
+        if self.samples_skipped {
+            let n = self.fifo[0].nb;
+            return self.consume_samples(n, n);
+        }
+        let chu = self.channels;
+        let f = self.fifo_take();
+        Some(Chunk {
+            data: f.data[f.off * chu..(f.off + f.nb) * chu].to_vec(),
+            nb: f.nb,
+            pts: f.pts,
+        })
+    }
+}
+
 /// The output-side ebur128 state: synchronous while loudnorm still queries
 /// it, then (optionally) owned by a worker thread that is fed owned copies of
 /// the same chunks in the same order.
@@ -335,6 +498,165 @@ impl<E: Ebur128Api + Send + 'static> OutMeter<E> {
     }
 }
 
+/// What loudnorm reads from `r128_in` while it filters one frame: the answers
+/// of exactly the queries `filter_frame()` makes for that frame type (the
+/// other fields stay 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct InMeasure {
+    /// Frames in the chunk.
+    nb: usize,
+    shortterm: f64,
+    global: f64,
+    lra: f64,
+    rel_thresh: f64,
+    true_peak: f64,
+}
+
+/// `ff_ebur128_add_frames_double(r128_in, src, nb)` followed by the queries
+/// `filter_frame()` makes for a chunk of type `ft` (af_loudnorm.c:452-587),
+/// in the same order. `FIRST` chunks shorter than 3 s turn the filter into
+/// linear mode: they only query the global loudness and the sample peaks.
+fn measure_chunk<E: Ebur128Api>(
+    e: &mut E,
+    ft: FrameType,
+    src: &[f64],
+    nb: usize,
+    channels: usize,
+    rate: i32,
+) -> InMeasure {
+    let mut m = InMeasure {
+        nb,
+        ..InMeasure::default()
+    };
+    e.add_frames_double(src, nb);
+
+    if ft == FrameType::First && (nb as i32) < frame_size(rate, 3000) {
+        e.loudness_global(&mut m.global);
+        for c in 0..channels {
+            let mut tmp = 0.0;
+            e.sample_peak(c as u32, &mut tmp);
+            if c == 0 || tmp > m.true_peak {
+                m.true_peak = tmp;
+            }
+        }
+        return m;
+    }
+    match ft {
+        FrameType::First => {
+            e.loudness_shortterm(&mut m.shortterm);
+        }
+        FrameType::Inner => {
+            e.loudness_range(&mut m.lra);
+            e.loudness_global(&mut m.global);
+            e.loudness_shortterm(&mut m.shortterm);
+            e.relative_threshold(&mut m.rel_thresh);
+        }
+        FrameType::Final | FrameType::Linear => {}
+    }
+    m
+}
+
+/// Where loudnorm's input-side ebur128 state lives.
+enum InSource<E> {
+    /// In the loudnorm thread: add and query per frame (serial chain).
+    Sync(E),
+    /// In an [`InMeter`] running ahead: the per-chunk answers arrive on
+    /// `measures`, the state itself on `end` after the last chunk.
+    Ahead {
+        measures: std::sync::mpsc::Receiver<InMeasure>,
+        end: std::sync::mpsc::Receiver<E>,
+    },
+    /// Received from the meter at the final (flush) frame.
+    Owned(E),
+    /// Transient while the variant changes.
+    Empty,
+}
+
+impl<E> InSource<E> {
+    /// The state itself (waits for the meter to hand it over); `None` if
+    /// the meter is gone without having done so.
+    fn into_inner(self) -> Option<E> {
+        match self {
+            InSource::Sync(e) | InSource::Owned(e) => Some(e),
+            InSource::Ahead { end, .. } => end.recv().ok(),
+            InSource::Empty => None,
+        }
+    }
+}
+
+/// The input side of [`Loudnorm`] one pipeline stage earlier: frames the same
+/// chunks as `activate()` would, feeds them to `r128_in` and sends the
+/// answers loudnorm needs ([`InMeasure`]) over a channel; at EOF it hands the
+/// ebur128 state over (the flush frame adds to it and the final statistics
+/// read it). Created by [`Loudnorm::split_in_meter`]; the sequence of
+/// operations on the ebur128 state is exactly the serial one.
+pub struct InMeter<E: Ebur128Api> {
+    framer: Framer,
+    r128: Option<E>,
+    frame_type: FrameType,
+    channels: usize,
+    rate: i32,
+    tx: std::sync::mpsc::Sender<InMeasure>,
+    end: std::sync::mpsc::Sender<E>,
+    done: bool,
+}
+
+impl<E: Ebur128Api> InMeter<E> {
+    /// Feeds one input frame (the same frames, in the same order, that go to
+    /// [`Loudnorm::push`]) or EOF (`None`); sends a measure for every chunk
+    /// that became complete.
+    pub fn push(&mut self, frame: Option<&Frame>) -> Result<()> {
+        self.framer.push(frame)?;
+        while !self.done {
+            let mut progress = false;
+            let r = if self.frame_type != FrameType::Linear {
+                let n = if self.frame_type == FrameType::First {
+                    frame_size(self.rate, 3000)
+                } else {
+                    frame_size(self.rate, 100)
+                } as usize;
+                self.framer.consume_samples(n, n)
+            } else {
+                self.framer.consume_frame()
+            };
+            if let Some(chunk) = r {
+                progress = true;
+                self.measure(chunk)?;
+            }
+            if self.framer.fifo.is_empty() && self.framer.status_in {
+                self.done = true;
+                progress = true;
+                if let Some(e) = self.r128.take() {
+                    // A closed channel means loudnorm is gone; its own
+                    // error (or the shutdown) is what gets reported.
+                    let _ = self.end.send(e);
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn measure(&mut self, chunk: Chunk) -> Result<()> {
+        let e = self.r128.as_mut().expect("state present until EOF");
+        let ft = self.frame_type;
+        let m = measure_chunk(e, ft, &chunk.data, chunk.nb, self.channels, self.rate);
+        if ft == FrameType::First {
+            self.frame_type = if (chunk.nb as i32) < frame_size(self.rate, 3000) {
+                FrameType::Linear
+            } else {
+                FrameType::Inner
+            };
+        }
+        if self.tx.send(m).is_err() {
+            return invalid("loudnorm input meter: the loudnorm stage is gone");
+        }
+        Ok(())
+    }
+}
+
 /// af_loudnorm.c `LoudNormContext` + the state of its input link.
 pub struct Loudnorm<E: Ebur128Api> {
     #[cfg(test)]
@@ -376,7 +698,7 @@ pub struct Loudnorm<E: Ebur128Api> {
     prev_nb_samples: i32,
     channels: i32,
 
-    r128_in: E,
+    r128_in: InSource<E>,
     r128_out: OutMeter<E>,
     /// Offload `r128_out` to a worker once it no longer steers the audio.
     offload_out: bool,
@@ -385,11 +707,7 @@ pub struct Loudnorm<E: Ebur128Api> {
     sample_rate: i32,
     time_base: ff::AVRational,
     layout: ChannelLayout,
-    fifo: VecDeque<QFrame>,
-    queued_samples: usize,
-    samples_skipped: bool,
-    /// EOF was queued on the input link (`status_in`).
-    status_in: bool,
+    framer: Framer,
     /// loudnorm acknowledged EOF and set the status on its output link.
     status_out: bool,
     out: VecDeque<Frame>,
@@ -478,16 +796,13 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             above_threshold: false,
             prev_nb_samples: 0,
             channels: nb_channels,
-            r128_in,
+            r128_in: InSource::Sync(r128_in),
             r128_out: OutMeter::Sync(r128_out),
             offload_out: false,
             sample_rate,
             time_base,
             layout: layout.clone(),
-            fifo: VecDeque::new(),
-            queued_samples: 0,
-            samples_skipped: false,
-            status_in: false,
+            framer: Framer::new(nb_channels as usize, sample_rate, time_base),
             status_out: false,
             out: VecDeque::new(),
         };
@@ -817,6 +1132,70 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
         }
     }
 
+    /// Splits the input-side ebur128 state off into an [`InMeter`] that must
+    /// be fed the same frames as this filter, one stage earlier. Must be
+    /// called before any input was pushed. From then on this filter reads
+    /// the meter's answers instead of querying `r128_in` itself.
+    pub fn split_in_meter(&mut self) -> Result<InMeter<E>> {
+        let started = !matches!(self.frame_type, FrameType::First | FrameType::Linear)
+            || self.framer.status_in
+            || !self.framer.fifo.is_empty();
+        if started || !matches!(self.r128_in, InSource::Sync(_)) {
+            return invalid("loudnorm: the input meter can only be split off before any input");
+        }
+        let (mtx, mrx) = std::sync::mpsc::channel();
+        let (etx, erx) = std::sync::mpsc::channel();
+        let InSource::Sync(e) = std::mem::replace(
+            &mut self.r128_in,
+            InSource::Ahead {
+                measures: mrx,
+                end: erx,
+            },
+        ) else {
+            unreachable!("checked above")
+        };
+        Ok(InMeter {
+            framer: Framer::new(self.channels as usize, self.sample_rate, self.time_base),
+            r128: Some(e),
+            frame_type: self.frame_type,
+            channels: self.channels as usize,
+            rate: self.sample_rate,
+            tx: mtx,
+            end: etx,
+            done: false,
+        })
+    }
+
+    /// `r128_in` for one chunk: adds it and answers the queries of the
+    /// current frame type, either right here or from the input meter.
+    fn in_measure(&mut self, src: &[f64], nb: usize) -> Result<InMeasure> {
+        let ft = self.frame_type;
+        if ft == FrameType::Final && matches!(self.r128_in, InSource::Ahead { .. }) {
+            // The flush frame adds to the state itself: take it over.
+            let InSource::Ahead { end, .. } = std::mem::replace(&mut self.r128_in, InSource::Empty)
+            else {
+                unreachable!("checked above")
+            };
+            match end.recv() {
+                Ok(e) => self.r128_in = InSource::Owned(e),
+                Err(_) => return invalid("loudnorm: the input meter ended without its state"),
+            }
+        }
+        let (ch, rate) = (self.channels as usize, self.sample_rate);
+        match &mut self.r128_in {
+            InSource::Sync(e) | InSource::Owned(e) => Ok(measure_chunk(e, ft, src, nb, ch, rate)),
+            InSource::Ahead { measures, .. } => match measures.recv() {
+                Ok(m) if m.nb == nb => Ok(m),
+                Ok(m) => invalid(format!(
+                    "loudnorm: input meter out of step ({} samples measured, chunk has {nb})",
+                    m.nb
+                )),
+                Err(_) => invalid("loudnorm: the input meter ended early"),
+            },
+            InSource::Empty => invalid("loudnorm: input state lost"),
+        }
+    }
+
     /// `filter_frame()` (af_loudnorm.c:415). The result is queued in
     /// `self.out`.
     fn filter_frame(&mut self, input: Chunk) -> Result<()> {
@@ -839,20 +1218,12 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
         let out_pts = self.pts[0];
         self.pts.copy_within(1..30, 0);
 
-        self.r128_in.add_frames_double(src, input.nb);
+        // r128_in: add_frames_double plus the queries this frame type makes
+        // (done here, or already done ahead by the input meter).
+        let m = self.in_measure(src, input.nb)?;
 
         if self.frame_type == FrameType::First && in_nb < frame_size(self.sample_rate, 3000) {
-            let mut global = 0.0;
-            let mut true_peak = 0.0;
-
-            self.r128_in.loudness_global(&mut global);
-            for c in 0..ch {
-                let mut tmp = 0.0;
-                self.r128_in.sample_peak(c as u32, &mut tmp);
-                if c == 0 || tmp > true_peak {
-                    true_peak = tmp;
-                }
-            }
+            let (global, true_peak) = (m.global, m.true_peak);
 
             let offset = libm::exp10((self.target_i - global) / 20.);
             let offset_tp = true_peak * offset;
@@ -875,8 +1246,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                     self.buf_index += ch;
                 }
 
-                let mut shortterm = 0.0;
-                self.r128_in.loudness_shortterm(&mut shortterm);
+                let shortterm = m.shortterm;
 
                 let env_shortterm = if shortterm < self.measured_thresh {
                     self.above_threshold = false;
@@ -986,14 +1356,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                 self.r128_out
                     .add_frames_double(&dst, input.nb, chu, offload);
 
-                let mut lra = 0.0;
-                let mut global = 0.0;
-                let mut shortterm = 0.0;
-                let mut relative_threshold = 0.0;
-                self.r128_in.loudness_range(&mut lra);
-                self.r128_in.loudness_global(&mut global);
-                self.r128_in.loudness_shortterm(&mut shortterm);
-                self.r128_in.relative_threshold(&mut relative_threshold);
+                let (global, shortterm, relative_threshold) = (m.global, m.shortterm, m.rel_thresh);
 
                 if !self.above_threshold {
                     let mut shortterm_out = 0.0;
@@ -1162,118 +1525,6 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
 
     // ----------------------------------------------------------- framework
 
-    /// `ff_inlink_check_available_samples(link, min)` (avfilter.c:1495).
-    fn check_available_samples(&self, min: usize) -> bool {
-        self.queued_samples >= min || (self.status_in && self.queued_samples > 0)
-    }
-
-    /// `ff_framequeue_take`: the head frame (complete part).
-    fn fifo_take(&mut self) -> QFrame {
-        let f = self.fifo.pop_front().expect("fifo not empty");
-        self.queued_samples -= f.nb;
-        self.samples_skipped = false;
-        f
-    }
-
-    /// `ff_framequeue_skip_samples(fq, n, time_base)` (framequeue.c:133).
-    fn fifo_skip_samples(&mut self, n: usize) {
-        let f = self.fifo.front_mut().expect("fifo not empty");
-        assert!(n < f.nb);
-        if f.pts != AV_NOPTS_VALUE {
-            f.pts += rescale_q(
-                n as i64,
-                (1, self.sample_rate as i64),
-                (self.time_base.num as i64, self.time_base.den as i64),
-            );
-        }
-        f.nb -= n;
-        f.off += n;
-        self.queued_samples -= n;
-        self.samples_skipped = true;
-    }
-
-    /// `take_samples()` (avfilter.c:1131).
-    fn take_samples(&mut self, min: usize, max: usize) -> Chunk {
-        let chu = self.channels as usize;
-        let frame0 = &self.fifo[0];
-        if !self.samples_skipped && frame0.nb >= min && frame0.nb <= max {
-            let f = self.fifo_take();
-            return Chunk {
-                data: f.data[f.off * chu..(f.off + f.nb) * chu].to_vec(),
-                nb: f.nb,
-                pts: f.pts,
-            };
-        }
-        let pts = frame0.pts;
-        let mut nb_frames = 0usize;
-        let mut nb_samples = 0usize;
-        let mut idx = 0usize;
-        loop {
-            let fnb = self.fifo[idx].nb;
-            if nb_samples + fnb > max {
-                if nb_samples < min {
-                    nb_samples = max;
-                }
-                break;
-            }
-            nb_samples += fnb;
-            nb_frames += 1;
-            if nb_frames == self.fifo.len() {
-                break;
-            }
-            idx = nb_frames;
-        }
-
-        let mut data = vec![0.0f64; nb_samples * chu];
-        let mut p = 0usize;
-        for _ in 0..nb_frames {
-            let f = self.fifo_take();
-            data[p * chu..(p + f.nb) * chu]
-                .copy_from_slice(&f.data[f.off * chu..(f.off + f.nb) * chu]);
-            p += f.nb;
-        }
-        if p < nb_samples {
-            let n = nb_samples - p;
-            let f = &self.fifo[0];
-            data[p * chu..(p + n) * chu].copy_from_slice(&f.data[f.off * chu..(f.off + n) * chu]);
-            self.fifo_skip_samples(n);
-        }
-        Chunk {
-            data,
-            nb: nb_samples,
-            pts,
-        }
-    }
-
-    /// `ff_inlink_consume_samples()` (avfilter.c:1537).
-    fn consume_samples(&mut self, mut min: usize, max: usize) -> Option<Chunk> {
-        if !self.check_available_samples(min) {
-            return None;
-        }
-        if self.status_in {
-            min = min.min(self.queued_samples);
-        }
-        Some(self.take_samples(min, max))
-    }
-
-    /// `ff_inlink_consume_frame()` (avfilter.c:1517).
-    fn consume_frame(&mut self) -> Option<Chunk> {
-        if self.fifo.is_empty() {
-            return None;
-        }
-        if self.samples_skipped {
-            let n = self.fifo[0].nb;
-            return self.consume_samples(n, n);
-        }
-        let chu = self.channels as usize;
-        let f = self.fifo_take();
-        Some(Chunk {
-            data: f.data[f.off * chu..(f.off + f.nb) * chu].to_vec(),
-            nb: f.nb,
-            pts: f.pts,
-        })
-    }
-
     /// `activate()` (af_loudnorm.c:682). Returns whether anything happened
     /// (a frame was consumed or EOF was forwarded), i.e. whether the
     /// framework would schedule the filter again.
@@ -1292,9 +1543,9 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             } else {
                 frame_size(self.sample_rate, 100)
             } as usize;
-            self.consume_samples(nb_samples, nb_samples)
+            self.framer.consume_samples(nb_samples, nb_samples)
         } else {
-            self.consume_frame()
+            self.framer.consume_frame()
         };
 
         if let Some(input) = r {
@@ -1314,7 +1565,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
         }
 
         // ff_inlink_acknowledge_status: only when the fifo is empty.
-        if self.fifo.is_empty() && self.status_in {
+        if self.framer.fifo.is_empty() && self.framer.status_in {
             self.status_out = true;
             self.flush_frame()?;
             progress = true;
@@ -1339,23 +1590,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
     /// [`Loudnorm::new`]) or signals EOF with `None`; processes everything
     /// that becomes possible. Output frames are collected for [`Loudnorm::pull`].
     pub fn push(&mut self, frame: Option<&Frame>) -> Result<()> {
-        match frame {
-            Some(f) => {
-                let samples = frame_samples(f, self.channels as usize, self.sample_rate)?;
-                let nb = f.nb_samples();
-                if self.status_in {
-                    return invalid("loudnorm: frame after EOF");
-                }
-                self.fifo.push_back(QFrame {
-                    data: samples.to_vec(),
-                    off: 0,
-                    nb,
-                    pts: f.pts(),
-                });
-                self.queued_samples += nb;
-            }
-            None => self.status_in = true,
-        }
+        self.framer.push(frame)?;
         self.run()
     }
 
@@ -1366,7 +1601,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
 
     /// `uninit()` (af_loudnorm.c:831): the statistics loudnorm prints with
     /// `print_format=json`; `None` if statistics were not requested.
-    pub fn finish(mut self) -> Option<LoudnormStats> {
+    pub fn finish(self) -> Option<LoudnormStats> {
         if !self.print_json {
             return None;
         }
@@ -1375,12 +1610,17 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
         let (mut lra_out, mut i_out, mut thresh_out) = (0.0, 0.0, 0.0);
         let (mut tp_in, mut tp_out) = (0.0, 0.0);
 
-        self.r128_in.loudness_range(&mut lra_in);
-        self.r128_in.loudness_global(&mut i_in);
-        self.r128_in.relative_threshold(&mut thresh_in);
+        let Some(mut r128_in) = self.r128_in.into_inner() else {
+            // The input meter ended without handing its state over (it
+            // failed); the error is reported by the pipeline.
+            return None;
+        };
+        r128_in.loudness_range(&mut lra_in);
+        r128_in.loudness_global(&mut i_in);
+        r128_in.relative_threshold(&mut thresh_in);
         for c in 0..ch {
             let mut tmp = 0.0;
-            self.r128_in.sample_peak(c as u32, &mut tmp);
+            r128_in.sample_peak(c as u32, &mut tmp);
             if (c == 0) || (tmp > tp_in) {
                 tp_in = tmp;
             }
@@ -1999,6 +2239,57 @@ mod tests {
                 Framing::fixed(6144),
             );
         }
+    }
+
+    #[test]
+    fn in_meter_mismatch_is_an_error() {
+        use super::super::ebur128::Ebur128;
+        use std::sync::mpsc::channel;
+
+        let lay = default_layout(2);
+        let tb = ff::av_make_q(1, 192_000);
+        let params = LoudnormParams {
+            target_i: -16.0,
+            target_lra: 11.0,
+            target_tp: -1.5,
+            ..Default::default()
+        };
+        let mk = || Loudnorm::<Ebur128>::new(&params, false, &lay, 192_000, tb).unwrap();
+        let n = 576_000usize; // the first (3 s) chunk
+        let frame =
+            || make_dbl_frame(&lay, 192_000, tb, 0, n as i64, n, &vec![0.1; n * 2]).unwrap();
+
+        // The measure belongs to a chunk of another size.
+        let mut ln = mk();
+        let (mtx, mrx) = channel();
+        let (_etx, erx) = channel::<Ebur128>();
+        ln.r128_in = InSource::Ahead {
+            measures: mrx,
+            end: erx,
+        };
+        mtx.send(InMeasure {
+            nb: 5,
+            ..InMeasure::default()
+        })
+        .unwrap();
+        let e = ln.push(Some(&frame())).expect_err("nb mismatch");
+        assert!(format!("{e}").contains("out of step"), "{e}");
+
+        // The meter is gone: an error, not a hang.
+        let mut ln = mk();
+        let (mtx, mrx) = channel::<InMeasure>();
+        let (etx, erx) = channel::<Ebur128>();
+        ln.r128_in = InSource::Ahead {
+            measures: mrx,
+            end: erx,
+        };
+        drop((mtx, etx));
+        assert!(ln.push(Some(&frame())).is_err());
+
+        // The meter can only be split off once, before any input.
+        let mut ln = mk();
+        let _meter = ln.split_in_meter().unwrap();
+        assert!(ln.split_in_meter().is_err());
     }
 
     #[test]
