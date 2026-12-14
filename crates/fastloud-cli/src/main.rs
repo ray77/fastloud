@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use fastloud::pipeline::{
-    self, AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace, Progress,
+    self, AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace, Progress, TrackMode,
 };
 use fastloud::{LoudnormParams, Measured};
 use std::io::{IsTerminal, Write};
@@ -128,6 +128,10 @@ struct NormalizeArgs {
     /// Audio streams to normalize: `all` or audio indices like `0,1` (a:N).
     #[arg(long, default_value = "all")]
     audio: String,
+    /// Several audio streams: `sequential` = one after the other (less CPU
+    /// time, spools encoded tracks next to the output), `parallel` = all at once.
+    #[arg(long, default_value = "sequential", value_parser = ["sequential", "parallel"])]
+    tracks: String,
     /// Audio encoder (`ac3`, `eac3`, `aac`, `flac`, ...). Default: same codec as the source.
     #[arg(long)]
     codec: Option<String>,
@@ -173,6 +177,9 @@ struct AnalyzeArgs {
     backend: String,
     #[arg(long, default_value = "all")]
     audio: String,
+    /// Several audio streams: `sequential` = one after the other, `parallel` = all at once.
+    #[arg(long, default_value = "sequential", value_parser = ["sequential", "parallel"])]
+    tracks: String,
     #[arg(long)]
     json: bool,
 }
@@ -363,8 +370,13 @@ fn progress_printer(quiet: bool) -> Option<ProgressFn> {
         } else {
             "normalize"
         };
+        let track = if p.tracks > 1 {
+            format!(", track {}/{}", p.track, p.tracks)
+        } else {
+            String::new()
+        };
         eprint!(
-            "\r\x1b[2K[pass {}/{} {label}] {}{total}{pct}  {:.1}x realtime",
+            "\r\x1b[2K[pass {}/{} {label}{track}] {}{total}{pct}  {:.1}x realtime",
             p.pass,
             p.passes,
             fmt_time(p.position),
@@ -461,6 +473,7 @@ fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
     };
     let common = CommonOptions {
         audio: AudioSelection::parse(&a.audio)?,
+        tracks: TrackMode::parse(&a.tracks)?,
         backend: parse_backend(&a.backend),
         hash_pcm: a.hash_pcm,
         dump_pcm: a.dump_pcm.clone(),
@@ -483,7 +496,8 @@ fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
     if a.json {
         let j = serde_json::json!({
             "input": a.input, "output": a.output, "backend": common.backend, "strict": true,
-            "params": params, "passes": a.passes, "duration": duration, "reports": reports,
+            "params": params, "passes": a.passes, "tracks": common.tracks, "duration": duration,
+            "reports": reports,
         });
         println!("{}", serde_json::to_string_pretty(&j)?);
     } else {
@@ -498,6 +512,7 @@ fn cmd_analyze(a: AnalyzeArgs, quiet: bool) -> Result<()> {
     let params = a.ln.params();
     let common = CommonOptions {
         audio: AudioSelection::parse(&a.audio)?,
+        tracks: TrackMode::parse(&a.tracks)?,
         backend: parse_backend(&a.backend),
         ..Default::default()
     };
@@ -514,7 +529,8 @@ fn cmd_analyze(a: AnalyzeArgs, quiet: bool) -> Result<()> {
     end_progress(quiet);
     let r = r?;
     if a.json {
-        let j = serde_json::json!({ "input": a.input, "params": params, "duration": duration, "report": r });
+        let j = serde_json::json!({ "input": a.input, "params": params, "tracks": common.tracks,
+            "duration": duration, "report": r });
         println!("{}", serde_json::to_string_pretty(&j)?);
     } else {
         print_stats_table(std::slice::from_ref(&r), duration);

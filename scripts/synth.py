@@ -203,6 +203,7 @@ def main():
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--fastloud", help="fastloud binary passed to ffref.py (default: target/release/fastloud)")
     ap.add_argument("--backend", help="fastloud --backend passed to ffref.py")
+    ap.add_argument("--tracks", choices=("sequential", "parallel"), help="fastloud --tracks passed to ffref.py")
     a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     cases = D
@@ -233,6 +234,8 @@ def main():
                 cmd += ["--fastloud", a.fastloud]
             if a.backend:
                 cmd += ["--backend", a.backend]
+            if a.tracks:
+                cmd += ["--tracks", a.tracks]
             t0 = time.monotonic()
             p = sh(cmd)
             dt = time.monotonic() - t0

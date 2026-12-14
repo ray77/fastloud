@@ -120,6 +120,8 @@ def main():
     ap.add_argument("--fastloud", type=Path, default=ROOT / "target" / "release" / "fastloud")
     ap.add_argument("--keep", action="store_true", help="keep output media files")
     ap.add_argument("--backend", help="fastloud --backend (reference|native|auto)")
+    ap.add_argument("--tracks", choices=("sequential", "parallel"),
+                    help="fastloud --tracks (default: fastloud's default, sequential)")
     ap.add_argument("--skip-ffmpeg-container", action="store_true",
                     help="only compare stats + PCM hashes (no reference mkv)")
     a = ap.parse_args()
@@ -148,6 +150,8 @@ def main():
            "--audio", a.audio]
     if a.backend:
         cmd += ["--backend", a.backend]
+    if a.tracks:
+        cmd += ["--tracks", a.tracks]
     print(f"fastloud: {' '.join(cmd)}")
     p, dt = run(cmd)
     fl = json.loads(p.stdout)
