@@ -24,7 +24,7 @@ use crate::av::{ChannelLayout, Frame, Recv, sample_fmt_name};
 use crate::error::{Result, check, invalid};
 use crate::graph::{LoudnormGraph, SinkFormat, SinkSpec};
 use crate::native::Ebur128Api;
-use crate::native::loudnorm::{Loudnorm, input_sample_rate};
+use crate::native::loudnorm::{InMeter, Loudnorm, input_sample_rate};
 use crate::native::resample::{
     Config, InFrame, InSamples, OutFrame, OutSamples, Resampler, SampleFormat,
 };
@@ -218,10 +218,12 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
         let sink_format = down.out_format().clone();
         let mode = if threads {
             ln.enable_offload_out();
+            let meter = ln.split_in_meter()?;
             let mut stages: Vec<Box<dyn Stage>> = Vec::new();
             if !up.is_pass() {
                 stages.push(Box::new(ConvStage(SendBox(up))));
             }
+            stages.push(Box::new(InMeterStage(meter)));
             stages.push(Box::new(LoudnormStage(SendBox(ln))));
             if !down.is_pass() {
                 stages.push(Box::new(ConvStage(SendBox(down))));
@@ -320,6 +322,19 @@ impl Stage for ConvStage {
                 Recv::Again | Recv::Eof => return Ok(()),
             }
         }
+    }
+}
+
+/// loudnorm's input-side loudness meter, one stage ahead of the filter. It
+/// forwards every frame unchanged, after the measures of all chunks that
+/// frame completed were sent.
+struct InMeterStage<E: Ebur128Api>(InMeter<E>);
+
+impl<E: Ebur128Api + Send + 'static> Stage for InMeterStage<E> {
+    fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()> {
+        self.0.push(input.as_ref())?;
+        out.extend(input);
+        Ok(())
     }
 }
 
@@ -867,6 +882,22 @@ mod tests {
         }
     }
 
+    /// Second pass of a two-pass run that stays dynamic (measured values,
+    /// but `linear=false`).
+    fn two_pass_dynamic() -> LoudnormParams {
+        LoudnormParams {
+            linear: false,
+            ..linear()
+        }
+    }
+
+    fn dual_mono() -> LoudnormParams {
+        LoudnormParams {
+            dual_mono: true,
+            ..dynamic()
+        }
+    }
+
     #[test]
     fn threaded_equals_serial() {
         let cases: Vec<(
@@ -1015,6 +1046,76 @@ mod tests {
                 48000,
                 1,
                 0.5,
+                Shape::Music,
+                linear(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "2-pass dynamic 48k",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                11.0,
+                Shape::Music,
+                two_pass_dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "2-pass dynamic quiet->loud",
+                ff::AV_SAMPLE_FMT_FLTP,
+                44100,
+                6,
+                9.0,
+                Shape::QuietThenLoud,
+                two_pass_dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLTP, 44100),
+            ),
+            (
+                "dyn mono dual_mono 8s",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                1,
+                8.0,
+                Shape::Music,
+                dual_mono(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "dyn mono dual_mono short 2s (linear switch)",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                1,
+                2.0,
+                Shape::Music,
+                dual_mono(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "dyn remainder chunk 7.37s",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                7.37,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "dyn 3.0s + 1 sample",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                3.0 + 1.0 / 48000.0,
+                Shape::Music,
+                dynamic(),
+                sink(ff::AV_SAMPLE_FMT_FLT, 48000),
+            ),
+            (
+                "lin remainder chunk (odd frames)",
+                ff::AV_SAMPLE_FMT_FLT,
+                48000,
+                2,
+                4.123,
                 Shape::Music,
                 linear(),
                 sink(ff::AV_SAMPLE_FMT_FLT, 48000),
