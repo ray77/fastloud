@@ -112,6 +112,24 @@ zwei Spuren sind CPU-begrenzt (~6 belegte Kerne). Nächste Schritte nach Hebel:
   Kopie des Rings). Verkürzt den kritischen Pfad bei einer Spur; kostet etwas CPU.
 * Danach Gain-Schleife/`detect_peak` und Limiter (#7).
 
+**Stand 2026-12-14 (M9):** umgesetzt B1 (Frame-Referenzen im Framer, Puffer-Pool für die 192-kHz-Frames,
+wiederverwendete Resampler-Puffer). Kette −13–20 %, e2e 7,5–11,5× schneller als die FFmpeg-CLI bei
+2,7–3,7× weniger CPU-Zeit, alles bitidentisch. Profil M9: InMeter-Thread 96 % belegt, davon 79 %
+Fenstersummen; loudnorm nur noch 53 % belegt. Spur für Spur statt gleichzeitig: −22–27 % CPU-Zeit,
++12–22 % Wandzeit (M9). Nächster Schritt:
+* A1b, geänderter Ansatz: verzögerte, verschränkte 3-s-Abfragen statt weiterer Threads. Jede Abfrage
+  ist die Kette `[0, p)` (Präfix-Cache) und danach `[p, N)` über die noch alten Ring-Slots. Diese Slots
+  werden erst in den folgenden Schritten überschrieben; alle offenen Abfragen eines Ringumlaufs lesen
+  sie in derselben Reihenfolge. Statt jede Kette sofort allein zu rechnen (latenzgebunden, eine FMA-Kette
+  je Kanalpaar), rückt vor jedem Überschreiben eines 100-ms-Blocks jede offene Kette über genau diesen
+  Block vor – bis zu 30 unabhängige Ketten in einer Schleife, Daten nur einmal geladen. Jede einzelne
+  Kette bleibt in Reihenfolge und Startwert unverändert (bitidentisch, Klasse A). Preis: Die Messwerte
+  eines Chunks stehen erst am Ende des Ringumlaufs fest (bis 3 s später); der InMeter hält die Frames
+  so lange zurück, damit die Warteschlangen begrenzt bleiben. Die Histogramm-Abfragen (`global`,
+  `relative_threshold`, `range`) werden dann je Chunk in der alten Reihenfolge nachgerechnet. Erwartung:
+  weniger CPU-Zeit und kürzerer kritischer Pfad zugleich – hilft auch Spur für Spur.
+* Danach 400-ms-Blöcke diagonal verschränkt (4 Ketten je Block, ohne Verzögerung) und Gain/Limiter (#7).
+
 Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
 `r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
 nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).

@@ -181,6 +181,8 @@ struct Core<T: InternalSample> {
     out_fmt: SampleFormat,
     /// Deinterleaved input for packed formats (`in_convert` into `s->postin`).
     scratch: Vec<Vec<T>>,
+    /// Output buffers handed back by the caller ([`Resampler::recycle`]).
+    spare: Vec<OutSamples>,
 }
 
 impl<T: InternalSample> Core<T> {
@@ -217,35 +219,73 @@ impl<T: InternalSample> Core<T> {
         if n <= 0 {
             return (n, None);
         }
-        (n, Some(self.out_convert(n as usize)))
+        let spare = self.spare.pop();
+        (n, Some(self.out_convert(n as usize, spare)))
     }
 
     /// `swri_audio_convert(s->out_convert, out, preout, out_count)` (audioconvert.c:191):
     /// internal planar -> output format; float <-> double is a plain C cast
     /// (`conv_AV_SAMPLE_FMT_FLT_to_AV_SAMPLE_FMT_DBL` etc.), no scaling, rounding or clipping.
-    fn out_convert(&self, n: usize) -> OutSamples {
+    /// `spare` is a previously returned buffer to reuse (any variant).
+    fn out_convert(&self, n: usize, spare: Option<OutSamples>) -> OutSamples {
         let p = &self.swr.preout.ch;
+        fn planes<U>(mut v: Vec<Vec<U>>, ch: usize) -> Vec<Vec<U>> {
+            v.resize_with(ch, Vec::new);
+            for pl in &mut v {
+                pl.clear();
+            }
+            v
+        }
+        /// Interleaves the first `n` samples of every plane into `v`.
+        fn packed<T: Copy, U>(p: &[Vec<T>], n: usize, mut v: Vec<U>, f: impl Fn(T) -> U) -> Vec<U> {
+            let ch = p.len();
+            v.clear();
+            v.reserve(n * ch);
+            let dst = &mut v.spare_capacity_mut()[..n * ch];
+            for (c, plane) in p.iter().enumerate() {
+                for (d, &x) in dst[c..].iter_mut().step_by(ch).zip(&plane[..n]) {
+                    d.write(f(x));
+                }
+            }
+            // SAFETY: every one of the `n * ch` values was written above.
+            unsafe { v.set_len(n * ch) };
+            v
+        }
         match self.out_fmt {
-            SampleFormat::Fltp => OutSamples::Fltp(
-                p.iter()
-                    .map(|c| c[..n].iter().map(|v| v.to_f32()).collect())
-                    .collect(),
-            ),
-            SampleFormat::Dblp => OutSamples::Dblp(
-                p.iter()
-                    .map(|c| c[..n].iter().map(|v| v.to_f64()).collect())
-                    .collect(),
-            ),
-            SampleFormat::Flt => OutSamples::Flt(
-                (0..n)
-                    .flat_map(|i| p.iter().map(move |c| c[i].to_f32()))
-                    .collect(),
-            ),
-            SampleFormat::Dbl => OutSamples::Dbl(
-                (0..n)
-                    .flat_map(|i| p.iter().map(move |c| c[i].to_f64()))
-                    .collect(),
-            ),
+            SampleFormat::Fltp => {
+                let mut v = match spare {
+                    Some(OutSamples::Fltp(v)) => planes(v, p.len()),
+                    _ => planes(Vec::new(), p.len()),
+                };
+                for (d, c) in v.iter_mut().zip(p) {
+                    d.extend(c[..n].iter().map(|v| v.to_f32()));
+                }
+                OutSamples::Fltp(v)
+            }
+            SampleFormat::Dblp => {
+                let mut v = match spare {
+                    Some(OutSamples::Dblp(v)) => planes(v, p.len()),
+                    _ => planes(Vec::new(), p.len()),
+                };
+                for (d, c) in v.iter_mut().zip(p) {
+                    d.extend(c[..n].iter().map(|v| v.to_f64()));
+                }
+                OutSamples::Dblp(v)
+            }
+            SampleFormat::Flt => {
+                let v = match spare {
+                    Some(OutSamples::Flt(v)) => v,
+                    _ => Vec::new(),
+                };
+                OutSamples::Flt(packed(p, n, v, |x| x.to_f32()))
+            }
+            SampleFormat::Dbl => {
+                let v = match spare {
+                    Some(OutSamples::Dbl(v)) => v,
+                    _ => Vec::new(),
+                };
+                OutSamples::Dbl(packed(p, n, v, |x| x.to_f64()))
+            }
         }
     }
 }
@@ -308,6 +348,7 @@ impl Resampler {
                 channels: ch,
                 out_fmt: cfg.out_fmt,
                 scratch: Vec::new(),
+                spare: Vec::new(),
             })
         } else {
             let swr = Swr::<f64>::new(ch, cfg.in_rate, cfg.out_rate)
@@ -317,6 +358,7 @@ impl Resampler {
                 channels: ch,
                 out_fmt: cfg.out_fmt,
                 scratch: Vec::new(),
+                spare: Vec::new(),
             })
         };
         Ok(Resampler {
@@ -327,6 +369,19 @@ impl Resampler {
             conv_outpts: 0,
             finished: false,
         })
+    }
+
+    /// Hands the samples of a delivered [`OutFrame`] back for reuse, so that
+    /// later frames need no new allocation. Optional.
+    pub fn recycle(&mut self, s: OutSamples) {
+        let spare = match &mut self.engine {
+            Engine::F32(c) => &mut c.spare,
+            Engine::F64(c) => &mut c.spare,
+            Engine::Convert { .. } => return,
+        };
+        if spare.len() < 4 {
+            spare.push(s);
+        }
     }
 
     pub fn config(&self) -> &Config {

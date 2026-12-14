@@ -295,6 +295,134 @@ impl Frame {
     }
 }
 
+/// Recycles the buffers of packed audio frames (`AVBufferPool`), so that
+/// the large frames of the 192 kHz chain are not allocated and returned to
+/// the system for every chunk. Frames keep their buffer alive on their own;
+/// a buffer goes back to the pool when its last reference is dropped, from
+/// any thread. The pool grows (a new pool, the old one is released once its
+/// buffers are back) when a frame does not fit.
+pub struct FramePool {
+    pool: *mut ff::AVBufferPool,
+    size: usize,
+}
+// SAFETY: `av_buffer_pool_get` and the release of pooled buffers are
+// thread-safe; the pool pointer itself is only used by its owner.
+unsafe impl Send for FramePool {}
+
+impl FramePool {
+    pub fn new() -> Self {
+        FramePool {
+            pool: ptr::null_mut(),
+            size: 0,
+        }
+    }
+
+    fn get(&mut self, bytes: usize) -> Result<*mut ff::AVBufferRef> {
+        if bytes > self.size || self.pool.is_null() {
+            // Grow by at least a quarter so that slowly growing frame sizes
+            // do not create a new pool every time.
+            let size = bytes.max(self.size + self.size / 4).div_ceil(4096) * 4096;
+            let pool = unsafe { ff::av_buffer_pool_init(size, None) };
+            if pool.is_null() {
+                return invalid("av_buffer_pool_init failed");
+            }
+            self.release();
+            self.pool = pool;
+            self.size = size;
+        }
+        let buf = unsafe { ff::av_buffer_pool_get(self.pool) };
+        if buf.is_null() {
+            return invalid("av_buffer_pool_get failed");
+        }
+        Ok(buf)
+    }
+
+    fn release(&mut self) {
+        if !self.pool.is_null() {
+            unsafe { ff::av_buffer_pool_uninit(&mut self.pool) };
+        }
+    }
+
+    /// A packed (interleaved) audio frame of `nb` samples with a pooled
+    /// buffer; the samples are not initialized. Same properties as
+    /// `av_frame_get_buffer` gives (`format`, `sample_rate`, `ch_layout`,
+    /// `nb_samples`, one data plane).
+    pub fn packed_audio(
+        &mut self,
+        fmt: ff::AVSampleFormat,
+        rate: i32,
+        layout: &ChannelLayout,
+        nb: usize,
+    ) -> Result<Frame> {
+        if unsafe { ff::av_sample_fmt_is_planar(fmt) } != 0 {
+            return invalid("FramePool: planar sample format");
+        }
+        let bps = unsafe { ff::av_get_bytes_per_sample(fmt) }.max(0) as usize;
+        let bytes = nb * layout.nb_channels() * bps;
+        let (Ok(nb_c), Ok(bytes_c)) = (c_int::try_from(nb), c_int::try_from(bytes)) else {
+            return invalid(format!("audio frame too large: {nb} samples"));
+        };
+        let buf = self.get(bytes.max(1))?;
+        let mut f = Frame::new();
+        unsafe {
+            let p = f.as_mut_ptr();
+            (*p).buf[0] = buf; // owned by the frame from here on
+            (*p).format = fmt;
+            (*p).sample_rate = rate;
+            (*p).nb_samples = nb_c;
+            check(
+                ff::av_channel_layout_copy(&mut (*p).ch_layout, layout.as_ptr()),
+                || "av_channel_layout_copy".into(),
+            )?;
+            (*p).data[0] = (*buf).data;
+            (*p).linesize[0] = bytes_c;
+            (*p).extended_data = (*p).data.as_mut_ptr();
+        }
+        Ok(f)
+    }
+}
+
+impl Default for FramePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FramePool {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Frame {
+    /// The samples of a packed `dbl` frame (`nb_samples * channels` values).
+    ///
+    /// # Safety
+    /// The frame must be packed `AV_SAMPLE_FMT_DBL` with its data allocated.
+    pub unsafe fn dbl_samples(&self) -> &[f64] {
+        let n = self.nb_samples() * self.channels();
+        if n == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(*(*self.0).extended_data as *const f64, n) }
+    }
+
+    /// Mutable view of [`Frame::dbl_samples`].
+    ///
+    /// # Safety
+    /// As [`Frame::dbl_samples`]; additionally no other reference to the
+    /// frame's buffer may be read or written while the slice is in use
+    /// (a fresh frame from [`FramePool::packed_audio`] qualifies).
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn dbl_samples_mut(&mut self) -> &mut [f64] {
+        let n = self.nb_samples() * self.channels();
+        if n == 0 {
+            return &mut [];
+        }
+        unsafe { std::slice::from_raw_parts_mut(*(*self.0).extended_data as *mut f64, n) }
+    }
+}
+
 impl Default for Frame {
     fn default() -> Self {
         Self::new()
@@ -705,4 +833,64 @@ pub fn find_encoder_by_id(id: ff::AVCodecID) -> Result<*const ff::AVCodec> {
 
 pub(crate) fn encoder_name(codec: *const ff::AVCodec) -> String {
     unsafe { cstr_opt((*codec).name) }.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(ch: i32) -> ChannelLayout {
+        let mut l = ff::AVChannelLayout::default();
+        unsafe { ff::av_channel_layout_default(&mut l, ch) };
+        ChannelLayout(l)
+    }
+
+    fn fill(f: &mut Frame, v: f64) {
+        for x in unsafe { f.dbl_samples_mut() } {
+            *x = v;
+        }
+    }
+
+    #[test]
+    fn frame_pool_reuses_grows_and_outlives() {
+        let lay = layout(2);
+        let mut pool = FramePool::new();
+        let mut a = pool
+            .packed_audio(ff::AV_SAMPLE_FMT_DBL, 192_000, &lay, 1000)
+            .unwrap();
+        assert_eq!(a.nb_samples(), 1000);
+        assert_eq!(a.channels(), 2);
+        assert_eq!(unsafe { a.dbl_samples() }.len(), 2000);
+        fill(&mut a, 1.5);
+        let pa = unsafe { a.dbl_samples() }.as_ptr();
+        // A second reference shares the buffer; the pool hands out another one.
+        let a2 = a.new_ref().unwrap();
+        let b = pool
+            .packed_audio(ff::AV_SAMPLE_FMT_DBL, 192_000, &lay, 1000)
+            .unwrap();
+        assert_ne!(unsafe { b.dbl_samples() }.as_ptr(), pa);
+        drop(a);
+        assert!(unsafe { a2.dbl_samples() }.iter().all(|&x| x == 1.5));
+        // Back in the pool once the last reference is gone.
+        drop(a2);
+        let c = pool
+            .packed_audio(ff::AV_SAMPLE_FMT_DBL, 192_000, &lay, 999)
+            .unwrap();
+        assert_eq!(unsafe { c.dbl_samples() }.as_ptr(), pa);
+        // A larger frame grows the pool; old frames stay valid after the
+        // pool itself is gone.
+        let mut d = pool
+            .packed_audio(ff::AV_SAMPLE_FMT_DBL, 192_000, &lay, 100_000)
+            .unwrap();
+        fill(&mut d, -2.0);
+        drop(pool);
+        assert_eq!(unsafe { b.dbl_samples() }.len(), 2000);
+        assert!(unsafe { d.dbl_samples() }.iter().all(|&x| x == -2.0));
+        // Planar formats are refused.
+        let mut p2 = FramePool::new();
+        assert!(
+            p2.packed_audio(ff::AV_SAMPLE_FMT_DBLP, 48_000, &lay, 10)
+                .is_err()
+        );
+    }
 }

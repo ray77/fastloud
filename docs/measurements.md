@@ -303,3 +303,84 @@ Je Spur ein Thread pro Stufe; Belegung und Eigenzeit-Anteile (`sample`, nach Thr
 * Kopien (`memmove`) und Freigaben großer Puffer (`madvise`) kosten zusammen ~17 % der gesamten
   CPU-Zeit, im loudnorm-Thread 38 %. Sie ändern keine Rechnung und sind der nächste Hebel für die
   CPU-Zeit (zwei Spuren sind CPU-begrenzt).
+
+## M9 – Stufe 5: Kopien und Pufferwechsel abgebaut (B1) (2026-12-14)
+Binaries: `d12` = `work/verify/fastloud-b1828e1` (Stand M8), `b1` = `fastloud-7234c34` (SHA-1 1bd14ed9…),
+`ref` = `fastloud-7234c34 --backend reference`. B1: Der Framer reiht Frame-Referenzen statt Kopien ein und
+liest einen Chunk, der genau ein Frame ist, an Ort und Stelle; loudnorm schreibt direkt in Ausgabeframes aus
+einem `AVBufferPool`; der `r128_out`-Worker bekommt eine Frame-Referenz; der Resampler verwendet seine
+Ausgabepuffer wieder, gepackte Frames kommen aus dem Pool. Keine Rechnung geändert. Rohdaten
+`work/bench/20261214-190319-m9`, Logs `work/verify/{accept,film,bench}-7234c34*`, Profil
+`work/profile/20261214-192635-m9-tm2-threads`.
+
+### Bitvergleich (ffref gegen FFmpeg 9.0.2, `7234c34`)
+| Prüfung | Ergebnis |
+|---|---|
+| synthetische Suite | 119 identisch, 6 XFAIL, 0 Fehler |
+| 8 Ausschnitt-Prüfungen wie M8 (inkl. `FASTLOUD_THREADS=0`, `FASTLOUD_REPLAY=0`, erzwungener Hash-Fehler) | identisch |
+| **ganze Filme** (testmovie1, testmovie2, testmovie3) | **identisch** |
+
+Die SHA-1 des Binaries war vor und nach der Abnahme gleich. Unit-Tests: 106 bestanden (neu: Puffer-Pool).
+
+### Geschwindigkeit (120 s Audio; 1 Aufwärm- + 3 Messläufe, Median)
+Load beim Start 1,46, am Ende 6,43. `d12` lief in M9 7–10 % langsamer als in M8 (gleiches Binary); die
+Werte sind daher nur innerhalb von M9 vergleichbar.
+
+| Stufe (Median, s) | testmovie1 d12 | testmovie1 b1 | testmovie2 d12 | testmovie2 b1 | testmovie3 d12 | testmovie3 b1 |
+|---|---|---|---|---|---|---|
+| up | 0,59 | 0,54 | 0,59 | 0,49 | 0,59 | 0,52 |
+| loudnorm (dynamisch, 192k) | 1,19 | 1,19 ¹ | 1,14 | 0,94 | 1,13 | 0,97 |
+| down | 0,62 | 0,55 | 0,56 | 0,55 | 0,57 | 0,56 |
+| chain | 1,33 | **1,13** | 1,33 | **1,07** | 1,28 | **1,12** |
+| chain CPU-s | 4,20 | 3,46 | 4,21 | 3,42 | 4,16 | 3,51 |
+| Faktor chain gegen ref | 9,0× | **10,7×** | 9,2× | **11,5×** | 9,4× | **10,8×** |
+
+¹ Streuung 1,06–1,31 s (bei d12 1,18–1,27 s).
+
+e2e (`fastloud IN OUT`, 2 Pässe, alle Spuren), Wandzeit in s, Faktor gegen FFmpeg, CPU-Sekunden:
+
+| Ausschnitt | ffmpeg | d12 | b1 | CPU-s ffmpeg / d12 / b1 |
+|---|---|---|---|---|
+| testmovie1 (1 Spur 5.1) | 25,90 | 2,59 (10,0×) | **2,26 (11,5×)** | 26,8 / 8,2 / 7,3 |
+| testmovie2 (2 Spuren) | 28,34 | 4,17 (6,8×) | **3,26 (8,7×)** | 58,5 / 23,0 / 19,8 |
+| testmovie3 (2 Spuren) | 26,05 | 4,05 (6,4×) | **3,49 (7,5×)** | 54,7 / 23,6 / 20,1 |
+
+* B1 verkürzt die Kette um 13–20 % und senkt ihre CPU-Zeit um 16–19 %; e2e −13 % (1 Spur) bzw.
+  −14–22 % (2 Spuren) bei 11–15 % weniger CPU-Zeit.
+* Ergebnis gegen die FFmpeg-CLI: e2e **7,5–11,5×** schneller bei 2,7–3,7× weniger CPU-Zeit.
+* Zwischenschritt: Die erste Fassung (`2a7f850`) machte `up` langsamer (0,58 → 0,67 s), weil das
+  Verschränken der Kanäle über einen Iterator lief; die direkte Schleife (`7234c34`) brachte 0,48 s.
+
+### Spur für Spur statt beide Spuren gleichzeitig (e2e, 2 Pässe, 1 Aufwärm- + 3 Läufe, Median)
+`--audio all` gegen `--audio 0` und `--audio 1` nacheinander (jeder Einzellauf demuxt und muxt die ganze
+Datei, die andere Spur wird kopiert; die Summe überschätzt einen echten Spur-für-Spur-Modus also etwas).
+Direkt nach dem Bench gemessen, Load nur durch die eigenen Läufe.
+
+| Ausschnitt / Binary | alle Spuren: Wand / CPU-s | Spur 0 + Spur 1: Wand / CPU-s | Differenz Wand / CPU |
+|---|---|---|---|
+| testmovie2 d12 | 4,12 / 23,8 | 2,34 + 2,29 = 4,63 / 17,5 | +12 % / −27 % |
+| testmovie2 b1 | 3,48 / 20,0 | 2,08 + 2,04 = 4,12 / 15,2 | +18 % / −24 % |
+| testmovie3 d12 | 4,08 / 23,5 | 2,35 + 2,36 = 4,71 / 17,6 | +15 % / −25 % |
+| testmovie3 b1 | 3,53 / 19,9 | 2,20 + 2,10 = 4,30 / 15,6 | +22 % / −22 % |
+
+* Nacheinander braucht ~22–27 % weniger CPU-Zeit; vermutlich, weil zwei gleichzeitige Spuren mit je
+  fünf Stufen-Threads die 4 P-Kerne überbelegen (E-Kerne, Übergaben, Warten) – nicht einzeln gemessen. Die Wandzeit steigt um 12–22 %, weil eine einzelne
+  Spur die Kerne nicht füllt: ihr kritischer Pfad ist der InMeter-Thread.
+* Je kürzer dieser kritische Pfad wird (A1b), desto näher rückt Spur für Spur auch in der Wandzeit an
+  den gleichzeitigen Lauf heran.
+
+### Profil (ganzer Film testmovie2, Pass 1, `7234c34`, 20 s ab Sekunde 5)
+| Thread (je Spur) | belegt M8 → M9 | größte Anteile M9 |
+|---|---|---|
+| InMeter (`r128_in`) | 94–97 % → 96 % | Fenstersummen (`acc_sq`) 79 %, K-Filter 9 %, `memmove` 7–8 %, Sample-Peak 3 % |
+| loudnorm (+ `r128_out`-Übergabe) | 67–72 % → 53–54 % | `filter_frame` (Gain) 46–49 %, `detect_peak` 23–25 %, Limiter 14 %, `memmove` 12–13 % (vorher 30 %), `madvise` – (vorher 8 %) |
+| up / down | 56–60 % → 48–51 % | Resampler-Kern 67 %, `swr_convert` 19 %, `multiple_resample` 5 %, `memmove` 5–6 % (vorher 14–15 %) |
+| `r128_out`-Worker | 38–41 % → 41 % | Quadratsummen 63–64 %, K-Filter 25–28 %, Sample-Peak 7–9 % |
+| Decoder/Demux | 9–28 % → 11–31 % | libavcodec, `content_hash` 8–9 % |
+
+* `memmove` sinkt über alle Threads von 14,1 % auf 6,7 % der belegten Zeit, `madvise` (vorher 2,8 %)
+  kommt im Profil nicht mehr vor.
+  Der Rest im InMeter ist das Zusammensetzen von Chunks über Frame-Grenzen; diese Kopie bleibt, weil das
+  Aufteilen von `add_frames` die Denormal-Flush-Punkte des K-Filters verschieben würde.
+* Der kritische Pfad ist unverändert der InMeter-Thread (96 % belegt, davon 79 % Fenstersummen der
+  3-s-Abfragen); loudnorm hat jetzt fast die Hälfte Leerlauf.
