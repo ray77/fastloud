@@ -2794,7 +2794,8 @@ mod tests {
     }
 
     fn clip_path(name: &str) -> Option<PathBuf> {
-        let p = PathBuf::from("/Users/domy/FastLoud/work/clips").join(format!("{name}-120s.mkv"));
+        let p = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/clips"))
+            .join(format!("{name}-120s.mkv"));
         p.exists().then_some(p)
     }
 

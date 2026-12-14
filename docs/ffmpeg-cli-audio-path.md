@@ -1,9 +1,9 @@
 # What the ffmpeg CLI does on the audio / loudnorm path (FFmpeg n9.0.2)
 
-Source: `/Users/domy/FastLoud/third_party/FFmpeg` (commit 946fcce07b6dcd0331c8cc609192aeff5e1924f8, HEAD verified).
+Source: `third_party/FFmpeg` (commit 946fcce07b6dcd0331c8cc609192aeff5e1924f8, HEAD verified).
 Installed binary: `ffmpeg version 9.0.2` (Homebrew, arm64, `--enable-neon`, no libsoxr in configure line) -> matches the pin.
 Paths are relative to the FFmpeg tree. Notation: **[code]** = read in source; **[run]** = confirmed by running the installed
-`ffmpeg` on synthetic inputs in `/Users/domy/FastLoud/work/cli-analysis/` (`in_ac3.mkv`, `in2_ac3.mkv`, `in3.mkv`, 5.1(side) AC3 48 kHz fltp);
+`ffmpeg` on synthetic inputs in `work/cli-analysis/` (`in_ac3.mkv`, `in2_ac3.mkv`, `in3.mkv`, 5.1(side) AC3 48 kHz fltp);
 **[infer]** = deduced, not directly observed.
 
 ## 1. The filter chain the CLI builds (A-D)
@@ -171,7 +171,7 @@ The channel layout stays 5.1(side) everywhere (it is in the ac3 list; aac has no
 11. `-map 0 -c copy`: for copied ac3 `block_align=0`; video/subtitle side data and `codec_tag` rules above - copying `codecpar` blindly via `avcodec_parameters_copy` is close but not identical (tag rule, SAR, side data copy).
 12. DRC: the AC3 decoder applies `drc_scale=1.0` dynamic range control by default; don't change decoder options.
 
-## Appendix: reproducible checks (all under /Users/domy/FastLoud/work/cli-analysis/)
+## Appendix: reproducible checks (all under work/cli-analysis/)
 
 * `ffmpeg -v debug -i in_ac3.mkv -map 0:a:0 -af loudnorm=I=-16:TP=-1.5:LRA=11 -c:a {pcm_f64le|pcm_f32le|ac3|aac} ...` -> lines `auto-inserting filter 'auto_aresample_N'`,
   `Using fltp|dblp internally between filters`, `ch:6 chl:5.1(side) fmt:.. r:..Hz -> ..`, `format_out_#0:0 Setting 'sample_fmts'/'sample_rates'/'channel_layouts'`.
