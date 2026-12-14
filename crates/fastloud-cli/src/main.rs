@@ -141,7 +141,7 @@ struct NormalizeArgs {
     #[arg(long, default_value_t = 2)]
     passes: u32,
     /// Normalization backend: `reference` = FFmpeg's loudnorm (libavfilter),
-    /// `native` = FastLoud's bit-identical engine, `auto` = currently `reference`.
+    /// `native` = FastLoud's bit-identical engine, `auto` = fastest bit-identical (`native`).
     #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native", "native-cref"])]
     backend: String,
     /// Strict FFmpeg compatibility (bit-identical PCM). Always on in this version.
@@ -436,8 +436,10 @@ fn parse_backend(s: &str) -> fastloud::Backend {
     match s {
         "native" => fastloud::Backend::Native,
         "native-cref" => fastloud::Backend::NativeCRef,
-        // `auto` becomes `native` once that backend is verified on all test material.
-        _ => fastloud::Backend::Reference,
+        "reference" => fastloud::Backend::Reference,
+        // `auto` = the fastest bit-identical backend (D11): `native` since
+        // stage 5 (verified identical on all test material, measured faster).
+        _ => fastloud::Backend::Native,
     }
 }
 
