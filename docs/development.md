@@ -61,6 +61,7 @@ fastloud input.mkv output.mkv --backend native          # eigene Engine statt li
 Backends (`--backend`, für `normalize`, `analyze`, `pcm`, `benchmark`): `reference` = FFmpegs loudnorm
 über libavfilter, `native` = eigene bitidentische Engine (D11), `auto` (Standard) = `native`.
 `FASTLOUD_THREADS=0` schaltet die Threads der nativen Kette ab (Ausgabe identisch, langsamer).
+`FASTLOUD_REPLAY=0` schaltet das Abspielen der Eingangsmessung von Pass 1 in Pass 2 ab (D12; Ausgabe identisch, langsamer).
 `native-cref` (nur mit `cargo build --features fastloud-cli/cref`) ist ein Diagnose-Backend: eigener
 loudnorm über FFmpegs kompiliertem ebur128, Konvertierung durch libavfilter.
 

@@ -21,6 +21,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("could not parse loudnorm statistics: {0}")]
     Stats(String),
+    /// Pass 2 does not see the input pass 1 measured, so pass 1's loudness
+    /// measures cannot be replayed (the pipeline reruns pass 2 without them).
+    #[error("measure replay: {0}")]
+    ReplayMismatch(String),
     #[error("a worker thread panicked")]
     Panic,
     #[error("processing was cancelled because another stage failed")]

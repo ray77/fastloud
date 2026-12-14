@@ -15,10 +15,11 @@ use crate::av::{
     self, CodecParams, Decoder, Encoder, EncoderSetup, Frame, InputFile, Packet, Recv, codec_name,
     encoder_name, rescale,
 };
-use crate::chain::{Backend, Chain};
+use crate::chain::{Backend, Chain, InTraceMode};
 use crate::error::{Error, Result, invalid};
 use crate::graph::SinkSpec;
 use crate::mux::OutputFile;
+use crate::native::loudnorm::InTrace;
 use crate::params::{LoudnormParams, Measured};
 use crate::stats::LoudnormStats;
 use crate::timing::{AudioTs, Slicer};
@@ -28,6 +29,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -119,6 +121,72 @@ pub struct CommonOptions {
     pub dump_pcm: Option<PathBuf>,
 }
 
+// ---------------------------------------------------- measure replay (D12) ---
+
+/// What pass 1 of a two-pass run leaves for pass 2 of one audio stream:
+/// a fingerprint of every decoded frame and loudnorm's input-side measures.
+#[derive(Clone, Debug)]
+pub struct StreamTrace {
+    input_index: usize,
+    frames: Arc<Vec<u64>>,
+    /// `None` for backends without a native loudnorm.
+    ln: Option<Arc<InTrace>>,
+}
+
+/// The [`StreamTrace`]s of an analysis pass. Pass 2 may replay pass 1's
+/// input measures instead of measuring again, but only while it provably
+/// sees the same input: every decoded frame is compared with the fingerprint
+/// pass 1 recorded, and any deviation fails pass 2 with
+/// [`Error::ReplayMismatch`] (callers then rerun it without the trace).
+#[derive(Clone, Debug, Default)]
+pub struct PassTrace {
+    streams: Vec<StreamTrace>,
+    /// Test hook: pretend that this frame's fingerprint differed.
+    corrupt_frame: Option<usize>,
+}
+
+impl PassTrace {
+    /// Test hook for the fallback: makes pass 2 see a mismatch at frame
+    /// `frame` of every stream.
+    pub fn with_corrupt_frame(mut self, frame: usize) -> Self {
+        self.corrupt_frame = Some(frame);
+        self
+    }
+
+    /// Applies the test-only environment hook `FASTLOUD_TEST_CORRUPT_REPLAY=1`
+    /// (forces a mismatch at the 3rd decoded frame so the fallback can be
+    /// tested end-to-end).
+    pub fn with_env_hook(self) -> Self {
+        if std::env::var("FASTLOUD_TEST_CORRUPT_REPLAY").is_ok_and(|v| v == "1") {
+            self.with_corrupt_frame(2)
+        } else {
+            self
+        }
+    }
+
+    fn stream(&self, input_index: usize) -> Option<&StreamTrace> {
+        self.streams.iter().find(|s| s.input_index == input_index)
+    }
+}
+
+/// Whether two-pass runs may replay pass 1's measures: on unless the
+/// environment says `FASTLOUD_REPLAY=0`.
+pub fn replay_enabled() -> bool {
+    std::env::var("FASTLOUD_REPLAY").map_or(true, |v| v != "0")
+}
+
+/// How a worker treats the fingerprints of its decoded frames.
+enum FrameCheck {
+    Off,
+    /// Pass 1: collect them.
+    Record(Vec<u64>),
+    /// Pass 2 with replay: compare each frame with the recorded one.
+    Verify {
+        expected: Arc<Vec<u64>>,
+        pos: usize,
+    },
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct StreamResult {
     /// Absolute input stream index.
@@ -139,6 +207,13 @@ pub struct StreamResult {
     pub pcm_sha256: Option<String>,
     pub encoder: Option<String>,
     pub bit_rate: Option<i64>,
+    /// Recorded by an analysis pass that was asked to; moved out into a
+    /// [`PassTrace`] by [`analyze_traced`].
+    #[serde(skip)]
+    trace: Option<StreamTrace>,
+    /// This pass took loudnorm's input measures from the analysis pass.
+    #[serde(skip)]
+    pub replayed: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -203,6 +278,13 @@ struct Worker {
     sink: Sink,
     graph: Option<Chain>,
     stats_path: PathBuf,
+    /// Pass 1: record the input measures and frame fingerprints.
+    record: bool,
+    /// Pass 2: replay these if the chain accepts them.
+    replay: Option<StreamTrace>,
+    corrupt_frame: Option<usize>,
+    check: FrameCheck,
+    replayed: bool,
     // per-stream bookkeeping
     in_fmt: Option<(ff::AVSampleFormat, i32, usize)>,
     ts: AudioTs,
@@ -284,6 +366,14 @@ impl Worker {
         // flush decoder, graph and encoder
         self.decoder.send(None);
         self.drain_decoder()?;
+        if let FrameCheck::Verify { expected, pos } = &self.check
+            && *pos != expected.len()
+        {
+            return Err(Error::ReplayMismatch(format!(
+                "{pos} frames decoded, the analysis pass saw {}",
+                expected.len()
+            )));
+        }
         if let Some(g) = self.graph.as_mut() {
             g.push(None)?;
             self.drain_graph()?;
@@ -304,9 +394,23 @@ impl Worker {
                 self.input_index
             ))
         })?;
-        let stats = graph
-            .finish()?
-            .ok_or_else(|| Error::Stats("loudnorm wrote no statistics".into()))?;
+        let replayed = graph.replaying();
+        let mut stats = graph.finish()?.ok_or_else(|| {
+            if replayed {
+                Error::ReplayMismatch("fewer chunks than recorded".into())
+            } else {
+                Error::Stats("loudnorm wrote no statistics".into())
+            }
+        })?;
+        let trace = match std::mem::replace(&mut self.check, FrameCheck::Off) {
+            FrameCheck::Record(frames) => Some(StreamTrace {
+                input_index: self.input_index,
+                frames: Arc::new(frames),
+                ln: stats.trace.take(),
+            }),
+            _ => None,
+        };
+        stats.trace = None;
         if let Some(d) = self.dump.as_mut() {
             d.flush()?;
         }
@@ -330,6 +434,8 @@ impl Worker {
             // Filled in by `run` from the encoder thread.
             encoder: None,
             bit_rate: None,
+            trace,
+            replayed: self.replayed,
         })
     }
 
@@ -377,6 +483,22 @@ impl Worker {
         if self.graph.is_none() {
             self.init_graph(frame, tb)?;
         }
+        match &mut self.check {
+            FrameCheck::Off => {}
+            FrameCheck::Record(v) => v.push(frame.content_hash()),
+            FrameCheck::Verify { expected, pos } => {
+                let mut want = expected.get(*pos).copied();
+                if self.corrupt_frame == Some(*pos) {
+                    want = want.map(|h| !h);
+                }
+                if want != Some(frame.content_hash()) {
+                    return Err(Error::ReplayMismatch(format!(
+                        "decoded frame {pos} differs from the analysis pass"
+                    )));
+                }
+                *pos += 1;
+            }
+        }
         self.graph.as_mut().unwrap().push(Some(frame))?;
         self.drain_graph()
     }
@@ -413,14 +535,33 @@ impl Worker {
                 ch_layout: Some(layout.describe()),
             },
         };
-        let graph = Chain::new(
+        let mode = match (&self.replay, self.record) {
+            (Some(StreamTrace { ln: Some(t), .. }), _) => InTraceMode::Replay(t.clone()),
+            (_, true) => InTraceMode::Record,
+            _ => InTraceMode::Off,
+        };
+        let graph = Chain::new_traced(
             self.backend,
             first,
             tb,
             &self.params,
             &spec,
             Some(&self.stats_path),
+            mode,
         )?;
+        if graph.replaying()
+            && let Some(t) = self.replay.take()
+        {
+            log::debug!(
+                "stream {}: replaying the analysis pass's input measures",
+                self.input_index
+            );
+            self.replayed = true;
+            self.check = FrameCheck::Verify {
+                expected: t.frames,
+                pos: 0,
+            };
+        }
         let sf = graph.sink_format()?;
         self.output_pcm = Some(format!(
             "{}@{}",
@@ -660,6 +801,11 @@ struct WorkerSpec {
     audio_index: usize,
     params: LoudnormParams,
     sink: Sink,
+    /// Analysis pass of a run that may replay: record a trace.
+    record: bool,
+    /// Normalization pass: the trace of the analysis pass.
+    replay: Option<StreamTrace>,
+    corrupt_frame: Option<usize>,
 }
 
 fn make_worker(
@@ -693,6 +839,15 @@ fn make_worker(
         sink: spec.sink,
         graph: None,
         stats_path: stats_tmp_path(spec.input_index),
+        record: spec.record,
+        replay: spec.replay,
+        corrupt_frame: spec.corrupt_frame,
+        check: if spec.record {
+            FrameCheck::Record(Vec::new())
+        } else {
+            FrameCheck::Off
+        },
+        replayed: false,
         in_fmt: None,
         ts: AudioTs::default(),
         samples_in: 0,
@@ -902,6 +1057,45 @@ pub fn analyze(
     common: &CommonOptions,
     progress: Option<(&ProgressFn, u32, u32)>,
 ) -> Result<PassReport> {
+    analyze_impl(input_path, params, common, progress, false)
+}
+
+/// [`analyze`] that also records what the second pass of a two-pass run can
+/// replay ([`PassTrace`]); the trace is empty for the reference backend.
+pub fn analyze_traced(
+    input_path: &Path,
+    params: &LoudnormParams,
+    common: &CommonOptions,
+    progress: Option<(&ProgressFn, u32, u32)>,
+) -> Result<(PassReport, PassTrace)> {
+    let mut r = analyze_impl(
+        input_path,
+        params,
+        common,
+        progress,
+        common.backend != Backend::Reference,
+    )?;
+    let streams = r
+        .streams
+        .iter_mut()
+        .filter_map(|s| s.trace.take())
+        .collect();
+    Ok((
+        r,
+        PassTrace {
+            streams,
+            corrupt_frame: None,
+        },
+    ))
+}
+
+fn analyze_impl(
+    input_path: &Path,
+    params: &LoudnormParams,
+    common: &CommonOptions,
+    progress: Option<(&ProgressFn, u32, u32)>,
+    record: bool,
+) -> Result<PassReport> {
     params.validate()?;
     let t0 = Instant::now();
     let mut input = InputFile::open(input_path)?;
@@ -923,6 +1117,9 @@ pub fn analyze(
                 audio_index,
                 params: params.clone(),
                 sink: Sink::Discard,
+                record,
+                replay: None,
+                corrupt_frame: None,
             },
             common,
             1,
@@ -955,6 +1152,12 @@ pub struct EncodeOptions {
 /// normalized and re-encoded; every other stream is copied unchanged.
 /// `per_stream` gives the loudnorm parameters for each selected audio stream
 /// in selection order.
+///
+/// With `replay`, streams whose loudnorm starts dynamic and fits the trace
+/// take its input measures instead of measuring (D12); if the input turns
+/// out not to be the traced one the pass fails with [`Error::ReplayMismatch`]
+/// (the output file is then incomplete; run again without `replay`).
+#[allow(clippy::too_many_arguments)]
 pub fn normalize_pass(
     input_path: &Path,
     output_path: &Path,
@@ -963,6 +1166,7 @@ pub fn normalize_pass(
     common: &CommonOptions,
     pass: u32,
     progress: Option<(&ProgressFn, u32, u32)>,
+    replay: Option<&PassTrace>,
 ) -> Result<PassReport> {
     let t0 = Instant::now();
     let input = InputFile::open(input_path)?;
@@ -1031,6 +1235,9 @@ pub fn normalize_pass(
                         tb: ff::av_make_q(1, 1),
                         sink_tb: ff::av_make_q(1, 1),
                     },
+                    record: false,
+                    replay: replay.and_then(|t| t.stream(si)).cloned(),
+                    corrupt_frame: replay.and_then(|t| t.corrupt_frame),
                 },
                 common,
                 pass,
@@ -1076,6 +1283,10 @@ pub fn normalize_pass(
 }
 
 /// Full normalization (one or two passes), the `fastloud IN OUT` command.
+///
+/// Two passes replay pass 1's loudness measurements in pass 2 when that is
+/// provably equivalent (D12), unless `FASTLOUD_REPLAY=0`; should pass 2 turn
+/// out to see different input, it is logged and rerun without replay.
 pub fn normalize(
     input: &Path,
     output: &Path,
@@ -1085,6 +1296,35 @@ pub fn normalize(
     common: &CommonOptions,
     progress: Option<&ProgressFn>,
 ) -> Result<Vec<PassReport>> {
+    normalize_with(
+        input,
+        output,
+        params,
+        passes,
+        enc,
+        common,
+        progress,
+        replay_enabled(),
+        |t| t.with_env_hook(),
+    )
+    .map(|(reports, _)| reports)
+}
+
+/// [`normalize`] with explicit control over the replay (tests). `tweak`
+/// may alter the trace between the passes; the flag says whether pass 2 had
+/// to be rerun without replay.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn normalize_with(
+    input: &Path,
+    output: &Path,
+    params: &LoudnormParams,
+    passes: u32,
+    enc: &EncodeOptions,
+    common: &CommonOptions,
+    progress: Option<&ProgressFn>,
+    replay: bool,
+    tweak: impl FnOnce(PassTrace) -> PassTrace,
+) -> Result<(Vec<PassReport>, bool)> {
     params.validate()?;
     if !(1..=2).contains(&passes) {
         return invalid("passes must be 1 or 2");
@@ -1092,17 +1332,20 @@ pub fn normalize(
     check_distinct(input, output)?;
     let mut reports = Vec::new();
     let mut per: Vec<LoudnormParams> = Vec::new();
+    let mut trace = None;
     if passes == 2 {
-        let a = analyze(
-            input,
-            params,
-            &CommonOptions {
-                hash_pcm: false,
-                dump_pcm: None,
-                ..common.clone()
-            },
-            progress.map(|p| (p, 1, 2)),
-        )?;
+        let c = CommonOptions {
+            hash_pcm: false,
+            dump_pcm: None,
+            ..common.clone()
+        };
+        let a = if replay {
+            let (a, t) = analyze_traced(input, params, &c, progress.map(|p| (p, 1, 2)))?;
+            trace = Some(tweak(t));
+            a
+        } else {
+            analyze(input, params, &c, progress.map(|p| (p, 1, 2)))?
+        };
         for s in &a.streams {
             let mut p = params.clone();
             match Measured::from_stats(&s.stats) {
@@ -1118,16 +1361,29 @@ pub fn normalize(
     }
     let per_stream = |w: usize| per.get(w).cloned().unwrap_or_else(|| params.clone());
     let pass = passes;
-    reports.push(normalize_pass(
-        input,
-        output,
-        &per_stream,
-        enc,
-        common,
-        pass,
-        progress.map(|p| (p, pass, passes)),
-    )?);
-    Ok(reports)
+    let run = |replay: Option<&PassTrace>| {
+        normalize_pass(
+            input,
+            output,
+            &per_stream,
+            enc,
+            common,
+            pass,
+            progress.map(|p| (p, pass, passes)),
+            replay,
+        )
+    };
+    let mut fell_back = false;
+    let report = match run(trace.as_ref()) {
+        Err(Error::ReplayMismatch(why)) => {
+            log::warn!("replaying the analysis measures failed ({why}); rerunning pass 2 without");
+            fell_back = true;
+            run(None)?
+        }
+        r => r?,
+    };
+    reports.push(report);
+    Ok((reports, fell_back))
 }
 
 /// Renders the normalized PCM of one audio stream to a raw file, like
@@ -1140,6 +1396,32 @@ pub fn render_pcm(
     sample_rate: Option<i32>,
     out: Box<dyn Write + Send>,
     common: &CommonOptions,
+) -> Result<PassReport> {
+    render_pcm_traced(
+        input_path,
+        audio_index,
+        params,
+        sample_fmt,
+        sample_rate,
+        out,
+        common,
+        None,
+    )
+}
+
+/// [`render_pcm`] replaying the measures of an analysis pass ([`PassTrace`]);
+/// fails with [`Error::ReplayMismatch`] if the input differs (what was
+/// written to `out` is then incomplete).
+#[allow(clippy::too_many_arguments)]
+pub fn render_pcm_traced(
+    input_path: &Path,
+    audio_index: usize,
+    params: &LoudnormParams,
+    sample_fmt: ff::AVSampleFormat,
+    sample_rate: Option<i32>,
+    out: Box<dyn Write + Send>,
+    common: &CommonOptions,
+    replay: Option<&PassTrace>,
 ) -> Result<PassReport> {
     params.validate()?;
     let t0 = Instant::now();
@@ -1159,6 +1441,9 @@ pub fn render_pcm(
                 sample_rate,
                 out,
             },
+            record: false,
+            replay: replay.and_then(|t| t.stream(si)).cloned(),
+            corrupt_frame: replay.and_then(|t| t.corrupt_frame),
         },
         common,
         1,
@@ -1180,4 +1465,267 @@ fn check_distinct(input: &Path, output: &Path) -> Result<()> {
         return invalid("output must not be the input file");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes a 16-bit PCM WAV with a bursty synthetic signal (quiet and loud
+    /// passages, so loudnorm has a loudness range to work with).
+    fn write_wav(path: &Path, channels: usize, rate: u32, secs: f64, seed: u64) {
+        let total = (secs * rate as f64) as usize;
+        let mut state = seed;
+        let mut data = Vec::with_capacity(total * channels * 2);
+        for i in 0..total {
+            let t = i as f64 / rate as f64;
+            let env = match (t / 2.5) as u32 % 3 {
+                0 => 0.05,
+                1 => 0.4,
+                _ => 0.15,
+            };
+            for c in 0..channels {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let noise = ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0;
+                let tone = (t * 2.0 * std::f64::consts::PI * (220.0 + 110.0 * c as f64)).sin();
+                let v = env * (0.7 * tone + 0.3 * noise);
+                data.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+            }
+        }
+        let mut f = Vec::new();
+        f.extend_from_slice(b"RIFF");
+        f.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        f.extend_from_slice(b"WAVEfmt ");
+        f.extend_from_slice(&16u32.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&(channels as u16).to_le_bytes());
+        f.extend_from_slice(&rate.to_le_bytes());
+        f.extend_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+        f.extend_from_slice(&(channels as u16 * 2).to_le_bytes());
+        f.extend_from_slice(&16u16.to_le_bytes());
+        f.extend_from_slice(b"data");
+        f.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        f.extend_from_slice(&data);
+        std::fs::write(path, f).unwrap();
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fastloud-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn params(linear: bool, dual_mono: bool) -> LoudnormParams {
+        LoudnormParams {
+            target_i: -16.0,
+            target_lra: 11.0,
+            target_tp: -1.5,
+            linear,
+            dual_mono,
+            ..Default::default()
+        }
+    }
+
+    fn common() -> CommonOptions {
+        CommonOptions {
+            backend: Backend::Native,
+            hash_pcm: true,
+            ..Default::default()
+        }
+    }
+
+    /// Everything of a run that must not depend on the replay.
+    fn essence(reports: &[PassReport]) -> Vec<String> {
+        let mut v = Vec::new();
+        for r in reports {
+            for s in &r.streams {
+                v.push(format!(
+                    "{:?} {} {} {:?} {}",
+                    s.stats,
+                    s.samples_in,
+                    s.samples_out,
+                    s.pcm_sha256,
+                    s.output_pcm.clone().unwrap_or_default()
+                ));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn replay_equals_no_replay_end_to_end() {
+        let dir = test_dir("e2e");
+        // (name, channels, rate, seconds, linear allowed, dual_mono, replay expected)
+        let cases = [
+            ("stereo", 2, 48000, 12.37, false, false, true),
+            ("mono-dual-mono", 1, 44100, 9.0, false, true, true),
+            ("six-channels", 6, 48000, 7.5, false, false, true),
+            ("short-linear-switch", 1, 48000, 2.0, false, false, true),
+            // pass 2 starts linear: nothing to replay
+            ("linear-pass-2", 2, 48000, 12.0, true, false, false),
+        ];
+        for (name, ch, rate, secs, linear, dm, expect) in cases {
+            let input = dir.join(format!("{name}.wav"));
+            write_wav(&input, ch, rate, secs, 3);
+            let p = params(linear, dm);
+            let enc = EncodeOptions::default();
+            let a = dir.join(format!("{name}-replay.wav"));
+            let b = dir.join(format!("{name}-plain.wav"));
+            let (ra, fell_a) =
+                normalize_with(&input, &a, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
+            let (rb, fell_b) =
+                normalize_with(&input, &b, &p, 2, &enc, &common(), None, false, |t| t).unwrap();
+            assert!(!fell_a && !fell_b, "{name}: no fallback expected");
+            assert_eq!(ra[1].streams[0].replayed, expect, "{name}: replay engaged");
+            assert!(!rb[1].streams[0].replayed);
+            assert!(!ra[0].streams[0].replayed);
+            assert_eq!(essence(&ra), essence(&rb), "{name}: reports differ");
+            assert_eq!(
+                std::fs::read(&a).unwrap(),
+                std::fs::read(&b).unwrap(),
+                "{name}: output files differ"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forced_mismatch_reruns_pass_2_with_identical_result() {
+        let dir = test_dir("fallback");
+        let input = dir.join("in.wav");
+        write_wav(&input, 2, 48000, 10.0, 9);
+        let p = params(false, false);
+        let enc = EncodeOptions::default();
+        let a = dir.join("forced.wav");
+        let b = dir.join("plain.wav");
+        for corrupt in [0, 2, 40] {
+            let (ra, fell) = normalize_with(&input, &a, &p, 2, &enc, &common(), None, true, |t| {
+                t.with_corrupt_frame(corrupt)
+            })
+            .unwrap();
+            assert!(fell, "corrupt frame {corrupt}: fallback expected");
+            assert!(!ra[1].streams[0].replayed);
+            let (rb, _) =
+                normalize_with(&input, &b, &p, 2, &enc, &common(), None, false, |t| t).unwrap();
+            assert_eq!(essence(&ra), essence(&rb));
+            assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_of_another_input_is_refused() {
+        let dir = test_dir("other");
+        let (x, y, shorter) = (dir.join("x.wav"), dir.join("y.wav"), dir.join("s.wav"));
+        write_wav(&x, 2, 48000, 8.0, 1);
+        write_wav(&y, 2, 48000, 8.0, 2); // same shape, other samples
+        write_wav(&shorter, 2, 48000, 6.0, 1); // a prefix of x
+        let p = params(false, false);
+        let (_, trace) = analyze_traced(&x, &p, &common(), None).unwrap();
+        let out = dir.join("out.wav");
+        let pass = |input: &Path| {
+            normalize_pass(
+                input,
+                &out,
+                &|_| p.clone(),
+                &EncodeOptions::default(),
+                &common(),
+                2,
+                None,
+                Some(&trace),
+            )
+        };
+        assert!(matches!(pass(&y), Err(Error::ReplayMismatch(_))));
+        assert!(matches!(pass(&shorter), Err(Error::ReplayMismatch(_))));
+        // the same input is accepted
+        assert!(pass(&x).unwrap().streams[0].replayed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pcm_render_replays_identically() {
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = test_dir("pcm");
+        let input = dir.join("in.wav");
+        write_wav(&input, 2, 48000, 9.0, 4);
+        let mut p = params(false, false);
+        let c = CommonOptions {
+            audio: AudioSelection::Indices(vec![0]),
+            ..common()
+        };
+        let (r, trace) = analyze_traced(&input, &p, &c, None).unwrap();
+        p.measured = Measured::from_stats(&r.streams[0].stats);
+        assert!(p.measured.is_some());
+        let render = |t: Option<&PassTrace>| {
+            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let r = render_pcm_traced(
+                &input,
+                0,
+                &p,
+                ff::AV_SAMPLE_FMT_FLT,
+                None,
+                Box::new(Sink(buf.clone())),
+                &c,
+                t,
+            );
+            let bytes = buf.lock().unwrap().clone();
+            (r, bytes)
+        };
+        let (rp, plain) = render(None);
+        let (rr, replayed) = render(Some(&trace));
+        let (rp, rr) = (rp.unwrap(), rr.unwrap());
+        assert!(rr.streams[0].replayed && !rp.streams[0].replayed);
+        assert_eq!(essence(&[rp]), essence(&[rr]));
+        assert!(plain == replayed, "PCM differs");
+        let bad = trace.clone().with_corrupt_frame(1);
+        assert!(matches!(
+            render(Some(&bad)).0,
+            Err(Error::ReplayMismatch(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_hash_sees_every_byte() {
+        let mut f = Frame::new();
+        unsafe {
+            let p = f.as_mut_ptr();
+            (*p).format = ff::AV_SAMPLE_FMT_FLTP;
+            (*p).sample_rate = 48000;
+            (*p).nb_samples = 37;
+            ff::av_channel_layout_default(&mut (*p).ch_layout, 2);
+            assert!(ff::av_frame_get_buffer(p, 0) >= 0);
+            ff::av_frame_make_writable(p);
+        }
+        let n = 37 * 4;
+        let flip = |f: &mut Frame, plane: usize, byte: usize| unsafe {
+            let p = *(*f.as_mut_ptr()).extended_data.add(plane);
+            *p.add(byte) ^= 1;
+        };
+        for pl in 0..2 {
+            unsafe { std::ptr::write_bytes(*(*f.as_mut_ptr()).extended_data.add(pl), 7, n) };
+        }
+        let base = f.content_hash();
+        assert_eq!(base, f.content_hash());
+        for plane in 0..2 {
+            for byte in 0..n {
+                flip(&mut f, plane, byte);
+                assert_ne!(f.content_hash(), base, "plane {plane} byte {byte}");
+                flip(&mut f, plane, byte);
+            }
+        }
+        assert_eq!(f.content_hash(), base);
+    }
 }

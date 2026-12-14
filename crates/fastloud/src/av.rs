@@ -239,6 +239,62 @@ impl Frame {
     }
 }
 
+impl Frame {
+    /// Non-cryptographic 64-bit fingerprint of the frame's audio: sample
+    /// count, format, channel count, rate and the raw bytes of every plane
+    /// (FNV-1a over little-endian `u64` words, four interleaved lanes). Used
+    /// to prove that two decodes produced the same input; the timestamps are
+    /// not part of it.
+    pub fn content_hash(&self) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut lanes = [OFFSET; 4];
+        let mut mix = |lane: usize, w: u64| {
+            lanes[lane] = (lanes[lane] ^ w).wrapping_mul(PRIME);
+        };
+        unsafe {
+            let f = &*self.0;
+            let fmt = f.format;
+            let bps = ff::av_get_bytes_per_sample(fmt).max(0) as usize;
+            let ch = f.ch_layout.nb_channels.max(0) as usize;
+            let n = f.nb_samples.max(0) as usize;
+            mix(0, n as u64);
+            mix(1, fmt as u32 as u64);
+            mix(2, ch as u64);
+            mix(3, f.sample_rate as u32 as u64);
+            let (planes, len) = if ff::av_sample_fmt_is_planar(fmt) == 0 {
+                (1, n * ch * bps)
+            } else {
+                (ch, n * bps)
+            };
+            let mut k = 0usize;
+            for p in 0..planes {
+                let ptr = *f.extended_data.add(p);
+                if ptr.is_null() {
+                    continue;
+                }
+                let bytes = std::slice::from_raw_parts(ptr, len);
+                let (words, tail) = bytes.as_chunks::<8>();
+                for w in words {
+                    mix(k & 3, u64::from_le_bytes(*w));
+                    k += 1;
+                }
+                if !tail.is_empty() {
+                    let mut b = [0u8; 8];
+                    b[..tail.len()].copy_from_slice(tail);
+                    mix(k & 3, u64::from_le_bytes(b) ^ ((tail.len() as u64) << 56));
+                    k += 1;
+                }
+            }
+        }
+        let mut h = OFFSET;
+        for l in lanes {
+            h = (h ^ l).wrapping_mul(PRIME);
+        }
+        h
+    }
+}
+
 impl Default for Frame {
     fn default() -> Self {
         Self::new()
