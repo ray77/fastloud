@@ -142,3 +142,24 @@ seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheid
   Referenz-Backend, in Einzel-Pass-Läufen und bei `pcm` nach stdout (ein Fallback könnte
   Geschriebenes nicht zurücknehmen). `FASTLOUD_REPLAY=0` schaltet es ab.
   `FASTLOUD_TEST_CORRUPT_REPLAY=1` (nur Test) erzwingt eine Abweichung beim 3. Frame.
+
+## D13 – Mehrere Audiospuren nacheinander als Standard (2026-12-14)
+* Entscheidung des Auftraggebers nach M9: Spur für Spur braucht ~22–27 % weniger CPU-Zeit bei
+  12–22 % mehr Wandzeit. `--tracks sequential` ist Standard, `--tracks parallel` bleibt wählbar
+  (`normalize` und `analyze`; Bibliothek: `CommonOptions::tracks`).
+* Ablauf bei n > 1 gewählten Spuren: Pass 1 läuft je Spur einzeln (der Demuxer verwirft alle anderen
+  Streams). Pass 2 kodiert die Spuren 1 … n−1 je in einen Paket-Spool (`spool.rs`) und lässt den
+  Ausgabe-Container nur planen, nicht schreiben; der letzte Lauf kodiert Spur n und muxt die
+  gespoolten Pakete im Gleichschritt mit dem Demuxer (Zeitstempelvergleich), dazu Video, Untertitel
+  usw. wie bisher. Bei einer Spur ändert sich nichts (kein Spool).
+* Der Spool speichert jedes Paket so, wie der Encoder es geliefert hat: Nutzdaten, pts/dts, Dauer,
+  Flags, Zeitbasis und alle Seitendaten (z. B. FLAC-`NEW_EXTRADATA` mit STREAMINFO/MD5 im letzten
+  Paket). Codec-Parameter und Zeitbasis bleiben im Speicher. Ablage neben der Ausgabedatei
+  (`.<name>.fastloud-<pid>-<n>.spool`, gleiches Dateisystem), Löschen beim Verlassen in jedem Fall.
+  Platzbedarf = kodierte Größe der Spuren 1 … n−1 (AC3 384 kbit/s: ~170 MB je Stunde und Spur).
+* Ergebnis gleich dem parallelen Modus: Pakete, Reihenfolge im Container, Zeitstempel,
+  Stream-Header; die Matroska-Datei unterscheidet sich nur in den zufälligen UIDs (die unterscheiden
+  sich auch zwischen zwei parallelen Läufen).
+* D12 je Spur: eine Abweichung beim Abspielen wiederholt nur den betroffenen Lauf.
+* Nebenbei behoben: bei `--audio` mit absteigender Reihenfolge (z. B. `1,0`) gingen die Pakete im
+  parallelen Pass 2 an den falschen Worker.

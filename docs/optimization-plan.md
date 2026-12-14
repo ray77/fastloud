@@ -129,6 +129,12 @@ Fenstersummen; loudnorm nur noch 53 % belegt. Spur für Spur statt gleichzeitig:
   `relative_threshold`, `range`) werden dann je Chunk in der alten Reihenfolge nachgerechnet. Erwartung:
   weniger CPU-Zeit und kürzerer kritischer Pfad zugleich – hilft auch Spur für Spur.
 * Danach 400-ms-Blöcke diagonal verschränkt (4 Ketten je Block, ohne Verzögerung) und Gain/Limiter (#7).
+* Nach A1b (Entscheidung 2026-12-14): GPU-Machbarkeitstest (Readme Stufe 7), gemessen statt geschätzt.
+  Fragen: (a) Gibt es im strikten Pfad einen GPU-Teil mit messbarem Vorteil? Kandidaten nur
+  reihenfolgeunabhängige oder float32-exakte Operationen (Peak-Maxima, Resampler-Kern in float32 mit
+  fester FMA-Reihenfolge, ohne Fast-Math). (b) Was bringt ein nicht-strikter float32-Pfad auf Metal
+  (K-Filter als Scan, Fenstersummen) für Stapelbetrieb, und wie weit weicht er von FFmpeg ab?
+  Ergebnis: Messung mit Transferkosten gegen die CPU-Stufen, Entscheidung als D-Eintrag.
 
 Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
 `r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
