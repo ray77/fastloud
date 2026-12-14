@@ -91,6 +91,16 @@ Kette 11,8 → 1,6 s (7,3×), e2e 5,5–6,9× schneller als die FFmpeg-CLI; alle
 Noch offen: #1 (Encoder/Decoder-Threads), #2 (`r128_in` vorab – jetzt der kritische Pfad im
 loudnorm-Thread), #6 über Threads, #7, #8 (B).
 
+**Profil 2026-12-14** (ganzer Film testmovie2, Pass 1, Threads, `work/profile/*stage5-tm2-threads`): beide
+loudnorm-Threads sind zu 97–100 % belegt, alle anderen warten überwiegend. Anteile im loudnorm-Thread:
+`r128_in.loudness_shortterm` (3-s-Fenster alle 100 ms) 38 %, `r128_in.add_frames` 18 %, Limiter 15 %,
+Gain-Schleife 14 %, Kopien/`malloc` (große Puffer → `madvise`) ~10 %. Daraus:
+* #2 (A1) als eigene Pipeline-Stufe vor loudnorm (Messwerte je Chunk über einen Seitenkanal,
+  `r128_in` geht am Ende für den Flush-Frame an loudnorm zurück) – in Arbeit.
+* Danach ist die `r128_in`-Stufe der Engpass (~56 % des heutigen Threads); die Fenstersummen sind je
+  Fenster unabhängige Ketten und ließen sich auf mehrere Threads verteilen (A1b).
+* Puffer wiederverwenden statt je Chunk neu anlegen (spart `malloc`/`madvise` und Kopien).
+
 Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
 `r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
 nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).
