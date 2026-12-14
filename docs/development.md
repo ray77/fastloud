@@ -62,6 +62,7 @@ Backends (`--backend`, für `normalize`, `analyze`, `pcm`, `benchmark`): `refere
 über libavfilter, `native` = eigene bitidentische Engine (D11), `auto` (Standard) = `native`.
 `FASTLOUD_THREADS=0` schaltet die Threads der nativen Kette ab (Ausgabe identisch, langsamer).
 `FASTLOUD_REPLAY=0` schaltet das Abspielen der Eingangsmessung von Pass 1 in Pass 2 ab (D12; Ausgabe identisch, langsamer).
+`FASTLOUD_DEFER=0` schaltet die verzögerten 3-s-Fensterabfragen im Eingangsmesser ab (A1b; Ausgabe identisch).
 Mehrere Audiospuren laufen standardmäßig nacheinander (`--tracks sequential`, D13: weniger CPU-Zeit,
 Zwischenspeicher neben der Ausgabedatei); `--tracks parallel` verarbeitet alle gleichzeitig.
 `native-cref` (nur mit `cargo build --features fastloud-cli/cref`) ist ein Diagnose-Backend: eigener

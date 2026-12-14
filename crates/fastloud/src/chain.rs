@@ -316,7 +316,10 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
                 stages.push(Box::new(ConvStage(SendBox(up))));
             }
             if let Some(meter) = meter {
-                stages.push(Box::new(InMeterStage(meter)));
+                stages.push(Box::new(InMeterStage {
+                    meter,
+                    held: std::collections::VecDeque::new(),
+                }));
             }
             stages.push(Box::new(LoudnormStage(SendBox(ln))));
             if !down.is_pass() {
@@ -425,13 +428,27 @@ impl Stage for ConvStage {
 
 /// loudnorm's input-side loudness meter, one stage ahead of the filter. It
 /// forwards every frame unchanged, after the measures of all chunks that
-/// frame completed were sent.
-struct InMeterStage<E: Ebur128Api>(InMeter<E>);
+/// frame completed were sent; with deferred queries that can be up to one
+/// ring cycle (3 s) later, so frames wait in `held` (each with the number of
+/// measures that must be out first).
+struct InMeterStage<E: Ebur128Api> {
+    meter: InMeter<E>,
+    held: std::collections::VecDeque<(Frame, u64)>,
+}
 
 impl<E: Ebur128Api + Send + 'static> Stage for InMeterStage<E> {
     fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()> {
-        self.0.push(input.as_ref())?;
-        out.extend(input);
+        self.meter.push(input.as_ref())?;
+        if let Some(f) = input {
+            self.held.push_back((f, self.meter.issued()));
+        }
+        while self
+            .held
+            .front()
+            .is_some_and(|(_, need)| *need <= self.meter.sent())
+        {
+            out.push(self.held.pop_front().expect("checked").0);
+        }
         Ok(())
     }
 }

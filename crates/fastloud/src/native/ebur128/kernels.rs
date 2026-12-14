@@ -80,6 +80,36 @@ pub fn accumulate_squares(
     accumulate_squares_scalar(ad, ch, plan, lo, hi, acc);
 }
 
+/// [`accumulate_squares`] for several independent chains over the same slots:
+/// `accs` holds one row of `ch` accumulators per chain, and every row gets
+/// exactly the FMA sequence `accumulate_squares` would apply to it alone.
+/// The rows only differ in their start values, so the NEON version runs them
+/// side by side (throughput instead of FMA latency) and loads each slot once.
+pub fn accumulate_squares_multi(
+    simd: bool,
+    ad: &[f64],
+    ch: usize,
+    plan: &SumPlan,
+    lo: usize,
+    hi: usize,
+    accs: &mut [f64],
+) {
+    assert!(ch > 0 && accs.len() % ch == 0);
+    if lo >= hi || accs.is_empty() {
+        return;
+    }
+    assert!(hi * ch <= ad.len());
+    #[cfg(target_arch = "aarch64")]
+    if simd {
+        neon::accumulate_squares_multi(ad, ch, plan, lo, hi, accs);
+        return;
+    }
+    let _ = simd;
+    for row in accs.chunks_mut(ch) {
+        accumulate_squares_scalar(ad, ch, plan, lo, hi, row);
+    }
+}
+
 pub fn accumulate_squares_scalar(
     ad: &[f64],
     ch: usize,
@@ -278,6 +308,109 @@ mod neon {
                     *acc.get_unchecked_mut(gr.c) = vgetq_lane_f64::<0>(a[g]);
                 }
             }
+        }
+    }
+
+    /// Slots per pass of [`accumulate_squares_multi`]: ~48 KiB of 6-channel
+    /// data, so the tiles after the first read it from L1.
+    const SUB: usize = 1024;
+
+    pub fn accumulate_squares_multi(
+        ad: &[f64],
+        ch: usize,
+        plan: &SumPlan,
+        lo: usize,
+        hi: usize,
+        accs: &mut [f64],
+    ) {
+        let rows = accs.len() / ch;
+        let mut s = lo;
+        while s < hi {
+            let e = (s + SUB).min(hi);
+            for chunk in plan.groups.chunks(4) {
+                let mut r = 0;
+                while r < rows {
+                    let tile = &mut accs[r * ch..];
+                    // up to ~24 vector accumulators per tile
+                    let t = unsafe {
+                        match (chunk.len(), rows - r) {
+                            (1, 8..) => multi::<1, 8>(ad, ch, chunk, s, e, tile),
+                            (2, 8..) => multi::<2, 8>(ad, ch, chunk, s, e, tile),
+                            (3, 8..) => multi::<3, 8>(ad, ch, chunk, s, e, tile),
+                            (1, 4..) => multi::<1, 4>(ad, ch, chunk, s, e, tile),
+                            (2, 4..) => multi::<2, 4>(ad, ch, chunk, s, e, tile),
+                            (3, 4..) => multi::<3, 4>(ad, ch, chunk, s, e, tile),
+                            (4, 4..) => multi::<4, 4>(ad, ch, chunk, s, e, tile),
+                            (1, 2..) => multi::<1, 2>(ad, ch, chunk, s, e, tile),
+                            (2, 2..) => multi::<2, 2>(ad, ch, chunk, s, e, tile),
+                            (3, 2..) => multi::<3, 2>(ad, ch, chunk, s, e, tile),
+                            (4, 2..) => multi::<4, 2>(ad, ch, chunk, s, e, tile),
+                            (1, _) => multi::<1, 1>(ad, ch, chunk, s, e, tile),
+                            (2, _) => multi::<2, 1>(ad, ch, chunk, s, e, tile),
+                            (3, _) => multi::<3, 1>(ad, ch, chunk, s, e, tile),
+                            _ => multi::<4, 1>(ad, ch, chunk, s, e, tile),
+                        }
+                    };
+                    r += t;
+                }
+            }
+            s = e;
+        }
+    }
+
+    /// `T` chains (rows of `accs`) times `G` channel groups over the slots
+    /// `lo..hi`; returns `T`. Per lane the same `fma(s, s, acc)` sequence as
+    /// [`acc_sq`]. Safety: `hi * ch <= ad.len()`, `accs.len() >= T * ch`,
+    /// `groups.len() == G`, every group `c (+1) < ch`.
+    #[inline(never)]
+    unsafe fn multi<const G: usize, const T: usize>(
+        ad: &[f64],
+        ch: usize,
+        groups: &[Group],
+        lo: usize,
+        hi: usize,
+        accs: &mut [f64],
+    ) -> usize {
+        unsafe {
+            assert!(groups.len() == G && accs.len() >= T * ch && hi * ch <= ad.len());
+            let mut pair = [false; G];
+            let mut off = [0usize; G];
+            for g in 0..G {
+                let gr = groups[g];
+                assert!(gr.c + usize::from(gr.pair) < ch);
+                pair[g] = gr.pair;
+                off[g] = gr.c;
+            }
+            let mut a = [[vdupq_n_f64(0.0); G]; T];
+            for t in 0..T {
+                for g in 0..G {
+                    a[t][g] = load(accs.as_ptr().add(t * ch + off[g]), pair[g]);
+                }
+            }
+            let mut p = ad.as_ptr().add(lo * ch);
+            for _ in lo..hi {
+                let mut x = [vdupq_n_f64(0.0); G];
+                for g in 0..G {
+                    x[g] = load(p.add(off[g]), pair[g]);
+                }
+                for t in 0..T {
+                    for g in 0..G {
+                        a[t][g] = vfmaq_f64(a[t][g], x[g], x[g]);
+                    }
+                }
+                p = p.add(ch);
+            }
+            for t in 0..T {
+                for g in 0..G {
+                    let q = accs.as_mut_ptr().add(t * ch + off[g]);
+                    if pair[g] {
+                        vst1q_f64(q, a[t][g]);
+                    } else {
+                        *q = vgetq_lane_f64::<0>(a[t][g]);
+                    }
+                }
+            }
+            T
         }
     }
 
