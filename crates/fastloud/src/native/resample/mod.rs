@@ -35,6 +35,8 @@ mod neon;
 pub mod swr;
 pub mod util;
 
+#[cfg(all(test, feature = "gpu-probe", target_os = "macos"))]
+mod gpu_probe;
 #[cfg(test)]
 mod kernel_tests;
 #[cfg(test)]

@@ -19,6 +19,11 @@ fastloud-cref = { path = "../fastloud-cref", optional = true }
 
 [features]
 cref = ["dep:fastloud-cref"]
+# GPU feasibility probe (test only, macOS): `cargo test --features gpu-probe gpu_probe -- --ignored`
+gpu-probe = ["dep:metal"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "0.32", optional = true }
 
 [dev-dependencies]
 fastloud-cref = { path = "../fastloud-cref" }
