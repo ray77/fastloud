@@ -35,6 +35,24 @@ pub trait Sample: Copy + Default + PartialEq + 'static {
         n: usize,
         update_ctx: bool,
     ) -> usize;
+    /// All channels of one `multiple_resample` call: `resample_common` per
+    /// channel with identical `index`/`frac` sequences, only the last channel
+    /// updating the context. Returns the `consumed` value of the last call.
+    /// Implementations may process channels together (bit-identical per channel).
+    fn resample_common_multi(
+        c: &mut ResampleContext<Self>,
+        dsts: &mut [&mut [Self]],
+        srcs: &[&[Self]],
+        n: usize,
+        update_ctx: bool,
+    ) -> usize {
+        let nch = dsts.len();
+        let mut consumed = 0;
+        for (i, (d, s)) in dsts.iter_mut().zip(srcs).enumerate() {
+            consumed = Self::resample_common(c, d, s, n, update_ctx && i + 1 == nch);
+        }
+        consumed
+    }
     /// `c->dsp.resample_linear`.
     fn resample_linear(
         c: &mut ResampleContext<Self>,
@@ -308,7 +326,7 @@ pub fn resample_init<T: Sample>(out_rate: i32, in_rate: i32) -> Option<ResampleC
 /// (resample_template.c:101-147, aarch64/resample_init.c:55-87): walks `index`
 /// / `frac` and calls `body(filter_row_start, sample_index, dst_index)`.
 #[inline(always)]
-fn walk<T: Sample>(
+pub(super) fn walk<T: Sample>(
     c: &mut ResampleContext<T>,
     n: usize,
     update_ctx: bool,
@@ -351,6 +369,7 @@ fn walk<T: Sample>(
 /// `ff_resample_common_apply_filter_x4_float_neon` (aarch64/resample.S:23) [asm verified].
 /// Lane `l` accumulates taps `l, l+4, ...` with fused multiply-adds, then
 /// `faddp; faddp` = `(a0 + a1) + (a2 + a3)`.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn apply_filter_x4_float(src: &[f32], filter: &[f32], length: usize) -> f32 {
     let mut acc = [0.0f32; 4];
     let mut k = 0;
@@ -368,6 +387,7 @@ fn apply_filter_x4_float(src: &[f32], filter: &[f32], length: usize) -> f32 {
 
 /// `ff_resample_common_apply_filter_x8_float_neon` (aarch64/resample.S:36):
 /// two `fmla` per iteration into the same accumulator, taps 0-3 then 4-7.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn apply_filter_x8_float(src: &[f32], filter: &[f32], length: usize) -> f32 {
     let mut acc = [0.0f32; 4];
     let mut k = 0;
@@ -387,7 +407,8 @@ fn apply_filter_x8_float(src: &[f32], filter: &[f32], length: usize) -> f32 {
 }
 
 /// `ff_resample_common_float_neon` (aarch64/resample_init.c:43, `DECLARE_RESAMPLE_COMMON_TEMPLATE(float, ...)`).
-fn resample_common_float(
+#[cfg(any(test, not(target_arch = "aarch64")))]
+pub(super) fn resample_common_float_scalar(
     c: &mut ResampleContext<f32>,
     dst: &mut [f32],
     src: &[f32],
@@ -421,7 +442,8 @@ fn resample_common_float(
 /// `resample_common_double` (resample_template.c:94, `TEMPLATE_RESAMPLE_DBL`)
 /// as clang compiled it: two accumulators (even/odd taps) of fused
 /// multiply-adds, then `val + val2` [asm resample_dsp.o].
-fn resample_common_double(
+#[cfg(any(test, not(target_arch = "aarch64")))]
+pub(super) fn resample_common_double_scalar(
     c: &mut ResampleContext<f64>,
     dst: &mut [f64],
     src: &[f64],
@@ -501,6 +523,44 @@ fn resample_linear_double(
     })
 }
 
+/// Dispatch: NEON kernel on aarch64 (bit-identical to the scalar one), scalar elsewhere.
+#[inline]
+pub(super) fn resample_common_float(
+    c: &mut ResampleContext<f32>,
+    dst: &mut [f32],
+    src: &[f32],
+    n: usize,
+    update_ctx: bool,
+) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        super::neon::resample_common_float_multi(c, &mut [dst], &[src], n, update_ctx)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        resample_common_float_scalar(c, dst, src, n, update_ctx)
+    }
+}
+
+/// Dispatch, see [`resample_common_float`].
+#[inline]
+pub(super) fn resample_common_double(
+    c: &mut ResampleContext<f64>,
+    dst: &mut [f64],
+    src: &[f64],
+    n: usize,
+    update_ctx: bool,
+) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        super::neon::resample_common_double_multi(c, &mut [dst], &[src], n, update_ctx)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        resample_common_double_scalar(c, dst, src, n, update_ctx)
+    }
+}
+
 fn resample_one_impl<T: Copy>(
     dst: &mut [T],
     src: &[T],
@@ -536,6 +596,27 @@ impl Sample for f32 {
     ) -> usize {
         resample_common_float(c, dst, src, n, u)
     }
+    fn resample_common_multi(
+        c: &mut ResampleContext<f32>,
+        dsts: &mut [&mut [f32]],
+        srcs: &[&[f32]],
+        n: usize,
+        u: bool,
+    ) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            super::neon::resample_common_float_multi(c, dsts, srcs, n, u)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let nch = dsts.len();
+            let mut r = 0;
+            for (i, (d, s)) in dsts.iter_mut().zip(srcs).enumerate() {
+                r = resample_common_float(c, d, s, n, u && i + 1 == nch);
+            }
+            r
+        }
+    }
     fn resample_linear(
         c: &mut ResampleContext<f32>,
         dst: &mut [f32],
@@ -568,6 +649,27 @@ impl Sample for f64 {
         u: bool,
     ) -> usize {
         resample_common_double(c, dst, src, n, u)
+    }
+    fn resample_common_multi(
+        c: &mut ResampleContext<f64>,
+        dsts: &mut [&mut [f64]],
+        srcs: &[&[f64]],
+        n: usize,
+        u: bool,
+    ) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            super::neon::resample_common_double_multi(c, dsts, srcs, n, u)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let nch = dsts.len();
+            let mut r = 0;
+            for (i, (d, s)) in dsts.iter_mut().zip(srcs).enumerate() {
+                r = resample_common_double(c, d, s, n, u && i + 1 == nch);
+            }
+            r
+        }
     }
     fn resample_linear(
         c: &mut ResampleContext<f64>,

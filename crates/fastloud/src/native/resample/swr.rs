@@ -374,14 +374,16 @@ fn multiple_resample<T: Sample>(
             let linear = c.linear && (c.frac != 0 || c.dst_incr_mod != 0);
             let nch = dst.len();
             // channels are independent; only the last one updates index/frac
-            for i in 0..nch {
-                let d = &mut dst[i][dst_off..];
-                let update = i + 1 == nch;
-                consumed = if linear {
-                    T::resample_linear(c, d, src[i], dst_size as usize, update)
-                } else {
-                    T::resample_common(c, d, src[i], dst_size as usize, update)
-                } as i32;
+            if linear {
+                for i in 0..nch {
+                    let d = &mut dst[i][dst_off..];
+                    consumed =
+                        T::resample_linear(c, d, src[i], dst_size as usize, i + 1 == nch) as i32;
+                }
+            } else {
+                let mut ds: Vec<&mut [T]> = dst.iter_mut().map(|d| &mut d[dst_off..]).collect();
+                consumed =
+                    T::resample_common_multi(c, &mut ds, src, dst_size as usize, true) as i32;
             }
         }
     }
