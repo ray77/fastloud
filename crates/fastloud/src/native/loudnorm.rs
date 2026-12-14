@@ -252,6 +252,89 @@ macro_rules! cov {
     ($s:ident . $f:ident) => {};
 }
 
+/// The output-side ebur128 state: synchronous while loudnorm still queries
+/// it, then (optionally) owned by a worker thread that is fed owned copies of
+/// the same chunks in the same order.
+enum OutMeter<E> {
+    Sync(E),
+    Worker(OutWorker<E>),
+    Empty,
+}
+
+struct OutWorker<E> {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<f64>>>,
+    handle: Option<std::thread::JoinHandle<E>>,
+}
+
+impl<E> Drop for OutWorker<E> {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl<E: Ebur128Api + Send + 'static> OutMeter<E> {
+    /// `ff_ebur128_add_frames_double` on the (possibly offloaded) state.
+    /// `chu` is the channel count; `offload` allows moving to a worker.
+    fn add_frames_double(&mut self, src: &[f64], frames: usize, chu: usize, offload: bool) {
+        if offload && matches!(self, OutMeter::Sync(_)) {
+            let OutMeter::Sync(mut e) = std::mem::replace(self, OutMeter::Empty) else {
+                unreachable!()
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f64>>(16);
+            let handle = std::thread::Builder::new()
+                .name("fl-r128-out".into())
+                .spawn(move || {
+                    while let Ok(chunk) = rx.recv() {
+                        let n = chunk.len() / chu;
+                        e.add_frames_double(&chunk, n);
+                    }
+                    e
+                })
+                .expect("cannot spawn the r128_out thread");
+            *self = OutMeter::Worker(OutWorker {
+                tx: Some(tx),
+                handle: Some(handle),
+            });
+        }
+        match self {
+            OutMeter::Sync(e) => e.add_frames_double(src, frames),
+            OutMeter::Worker(w) => {
+                let tx = w.tx.as_ref().expect("r128_out worker open");
+                // A send error means the worker died; into_inner() reports it.
+                let _ = tx.send(src[..frames * chu].to_vec());
+            }
+            OutMeter::Empty => unreachable!("r128_out used after into_inner"),
+        }
+    }
+
+    /// The synchronous state; only valid before the offload (callers query
+    /// it only while `above_threshold` is false).
+    fn sync(&mut self) -> &mut E {
+        match self {
+            OutMeter::Sync(e) => e,
+            _ => unreachable!("r128_out queried after offload"),
+        }
+    }
+
+    /// Joins the worker (if any) and returns the state.
+    fn into_inner(self) -> E {
+        match self {
+            OutMeter::Sync(e) => e,
+            OutMeter::Worker(mut w) => {
+                drop(w.tx.take());
+                match w.handle.take().expect("worker handle").join() {
+                    Ok(e) => e,
+                    Err(p) => std::panic::resume_unwind(p),
+                }
+            }
+            OutMeter::Empty => unreachable!(),
+        }
+    }
+}
+
 /// af_loudnorm.c `LoudNormContext` + the state of its input link.
 pub struct Loudnorm<E: Ebur128Api> {
     #[cfg(test)]
@@ -294,7 +377,9 @@ pub struct Loudnorm<E: Ebur128Api> {
     channels: i32,
 
     r128_in: E,
-    r128_out: E,
+    r128_out: OutMeter<E>,
+    /// Offload `r128_out` to a worker once it no longer steers the audio.
+    offload_out: bool,
 
     // --- the link: format and input fifo (FilterLinkInternal)
     sample_rate: i32,
@@ -310,7 +395,7 @@ pub struct Loudnorm<E: Ebur128Api> {
     out: VecDeque<Frame>,
 }
 
-impl<E: Ebur128Api> Loudnorm<E> {
+impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
     /// `init()` + `config_input()` (af_loudnorm.c:757-829) for packed `dbl`
     /// input of the given layout/rate. `time_base` is the link time base
     /// (only used for the output `duration` and for pts adjustments of
@@ -394,7 +479,8 @@ impl<E: Ebur128Api> Loudnorm<E> {
             prev_nb_samples: 0,
             channels: nb_channels,
             r128_in,
-            r128_out,
+            r128_out: OutMeter::Sync(r128_out),
+            offload_out: false,
             sample_rate,
             time_base,
             layout: layout.clone(),
@@ -833,9 +919,12 @@ impl<E: Ebur128Api> Loudnorm<E> {
 
                 let subframe_length = frame_size(self.sample_rate, 100);
                 self.true_peak_limiter(&mut dst, subframe_length, ch);
+                let offload = self.offload_out && self.above_threshold;
                 self.r128_out.add_frames_double(
                     &dst[..subframe_length as usize * chu],
                     subframe_length as usize,
+                    chu,
+                    offload,
                 );
 
                 out_nb = subframe_length;
@@ -891,7 +980,11 @@ impl<E: Ebur128Api> Loudnorm<E> {
                     };
 
                 self.true_peak_limiter(&mut dst, in_nb, ch);
-                self.r128_out.add_frames_double(&dst, input.nb);
+                // Once above the threshold nothing reads r128_out again
+                // before finish() (the shortterm query below is guarded).
+                let offload = self.offload_out && self.above_threshold;
+                self.r128_out
+                    .add_frames_double(&dst, input.nb, chu, offload);
 
                 let mut lra = 0.0;
                 let mut global = 0.0;
@@ -910,7 +1003,7 @@ impl<E: Ebur128Api> Loudnorm<E> {
                         self.prev_delta *= 1.0058;
                     }
 
-                    self.r128_out.loudness_shortterm(&mut shortterm_out);
+                    self.r128_out.sync().loudness_shortterm(&mut shortterm_out);
                     if shortterm_out >= self.target_i {
                         self.above_threshold = true;
                     }
@@ -990,7 +1083,9 @@ impl<E: Ebur128Api> Loudnorm<E> {
                     d_off += subframe_length as usize * chu;
                 }
 
-                self.r128_out.add_frames_double(&dst, input.nb);
+                let offload = self.offload_out && self.above_threshold;
+                self.r128_out
+                    .add_frames_double(&dst, input.nb, chu, offload);
             }
 
             FrameType::Linear => {
@@ -998,7 +1093,9 @@ impl<E: Ebur128Api> Loudnorm<E> {
                     dst[i] = src[i] * self.offset;
                 }
 
-                self.r128_out.add_frames_double(&dst, input.nb);
+                let offload = self.offload_out;
+                self.r128_out
+                    .add_frames_double(&dst, input.nb, chu, offload);
             }
         }
 
@@ -1231,6 +1328,13 @@ impl<E: Ebur128Api> Loudnorm<E> {
         Ok(())
     }
 
+    /// Lets a worker thread take over `r128_out` as soon as it only feeds
+    /// the final statistics (above the threshold, or linear mode). The
+    /// chunks it receives are exactly the ones the synchronous path adds.
+    pub fn enable_offload_out(&mut self) {
+        self.offload_out = true;
+    }
+
     /// Feeds one input frame (packed `dbl`, the layout/rate given to
     /// [`Loudnorm::new`]) or signals EOF with `None`; processes everything
     /// that becomes possible. Output frames are collected for [`Loudnorm::pull`].
@@ -1282,12 +1386,13 @@ impl<E: Ebur128Api> Loudnorm<E> {
             }
         }
 
-        self.r128_out.loudness_range(&mut lra_out);
-        self.r128_out.loudness_global(&mut i_out);
-        self.r128_out.relative_threshold(&mut thresh_out);
+        let mut r128_out = self.r128_out.into_inner();
+        r128_out.loudness_range(&mut lra_out);
+        r128_out.loudness_global(&mut i_out);
+        r128_out.relative_threshold(&mut thresh_out);
         for c in 0..ch {
             let mut tmp = 0.0;
-            self.r128_out.sample_peak(c as u32, &mut tmp);
+            r128_out.sample_peak(c as u32, &mut tmp);
             if (c == 0) || (tmp > tp_out) {
                 tp_out = tmp;
             }
@@ -1633,6 +1738,9 @@ mod tests {
         )
         .unwrap();
         let mut ln = Loudnorm::<CRef>::new(params, true, &layout, rate, tb).unwrap();
+        // The output-side meter runs on a worker once it only feeds the
+        // statistics; every test using this helper then checks that path.
+        ln.enable_offload_out();
 
         let mut rep = Report::default();
         let mut gq: VecDeque<Frame> = VecDeque::new();
