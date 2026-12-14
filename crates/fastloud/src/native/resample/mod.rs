@@ -16,6 +16,8 @@
 //! Layout:
 //! * [`util`]   – `av_reduce`, `av_rescale_rnd` (libavutil)
 //! * [`filter`] – `resample.c`, `resample_template.c`, aarch64 NEON kernel
+//! * `neon`    – aarch64 NEON `resample_common` kernels (bit-identical to the scalar ports in `filter`;
+//!   several outputs x channels interleaved, filter row loaded once per channel chunk)
 //! * [`swr`]    – `swresample.c` (`swr_convert`, `resample()`, buffers, `swr_next_pts`)
 //! * this file  – `af_aresample.c` (frame sizes, pts, flush) and the sample
 //!   format conversions of `audioconvert.c`
@@ -28,9 +30,13 @@
 //! falls back to libswresample.
 
 pub mod filter;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 pub mod swr;
 pub mod util;
 
+#[cfg(test)]
+mod kernel_tests;
 #[cfg(test)]
 mod tests;
 
