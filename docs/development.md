@@ -95,7 +95,9 @@ pcmdiff a.raw b.raw --format f64le --channels 6 --rate 48000 --show 10
 Mit `--backend native` (bzw. `--fastloud BIN`) prüfen beide Skripte die eigene Engine.
 
 Differenztests der Ports gegen den kompilierten C-Code (brauchen den Referenz-Build aus
-`scripts/build-ffmpeg.sh`; ohne ihn werden sie übersprungen):
+`scripts/build-ffmpeg.sh`). Fehlt er, bricht der Build von `fastloud-cref` ab, damit kein Test
+unbemerkt ohne Vergleich „besteht“; `FASTLOUD_NO_ORACLE=1` baut bewusst ohne Orakel (die
+Differenztests überspringen sich dann). In Git-Worktrees beide Pfade setzen:
 
 ```bash
 export FASTLOUD_FFMPEG_BUILD=$PWD/work/ffmpeg/build-n9.0.2 FASTLOUD_FFMPEG_PREFIX=$PWD/work/ffmpeg/n9.0.2

@@ -7,8 +7,10 @@
 //!
 //! Build dir: `$FASTLOUD_FFMPEG_BUILD` or `<workspace>/work/ffmpeg/build-n9.0.2`;
 //! libraries:  `$FASTLOUD_FFMPEG_PREFIX` or `<workspace>/work/ffmpeg/n9.0.2`.
-//! If they are missing the crate builds without the oracle (`AVAILABLE == false`)
-//! and the differential tests skip themselves.
+//! If they are missing the build fails, so that differential tests can never
+//! pass silently without comparing anything. Set `FASTLOUD_NO_ORACLE=1` to
+//! build without the oracle (`AVAILABLE == false`; the differential tests
+//! then skip themselves).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -23,6 +25,7 @@ fn main() {
         .unwrap_or_else(|| ws.join("work/ffmpeg/n9.0.2"));
     println!("cargo:rerun-if-env-changed=FASTLOUD_FFMPEG_BUILD");
     println!("cargo:rerun-if-env-changed=FASTLOUD_FFMPEG_PREFIX");
+    println!("cargo:rerun-if-env-changed=FASTLOUD_NO_ORACLE");
     println!("cargo::rustc-check-cfg=cfg(cref)");
 
     let objs = ["libavfilter/ebur128.o"];
@@ -34,11 +37,18 @@ fn main() {
     if !paths.iter().all(|p| p.exists())
         || !libdir.join("libavutil.dylib").exists() && !libdir.join("libavutil.so").exists()
     {
-        println!(
-            "cargo:warning=fastloud-cref: FFmpeg reference build not found ({}); oracle disabled. Run scripts/build-ffmpeg.sh",
-            build.display()
+        let msg = format!(
+            "fastloud-cref: FFmpeg reference build not found (objects in {}, libraries in {}). \
+             Run scripts/build-ffmpeg.sh, or set FASTLOUD_FFMPEG_BUILD/FASTLOUD_FFMPEG_PREFIX \
+             (needed in git worktrees), or FASTLOUD_NO_ORACLE=1 to build without the oracle",
+            build.display(),
+            libdir.display()
         );
-        return;
+        if std::env::var_os("FASTLOUD_NO_ORACLE").is_some_and(|v| v != "0") {
+            println!("cargo:warning={msg}; oracle disabled, differential tests skip");
+            return;
+        }
+        panic!("{msg}");
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let lib = out.join("libfastloud_cref_objs.a");
