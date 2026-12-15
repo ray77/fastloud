@@ -2715,6 +2715,33 @@ mod tests {
     }
 
     #[test]
+    fn first_stream_of_a_type_becomes_default() {
+        // like the ffmpeg CLI: several streams of a type, none default
+        let dir = test_dir("default");
+        let wavs: Vec<PathBuf> = (0..2)
+            .map(|k| {
+                let w = dir.join(format!("t{k}.wav"));
+                write_wav(&w, 2, 48000, 1.0, 30 + k as u64);
+                w
+            })
+            .collect();
+        let out = dir.join("two.mkv");
+        mux_tracks(&wavs, &out);
+        let inp = InputFile::open(&out).unwrap();
+        let default =
+            |k: usize| unsafe { (*inp.stream(k)).disposition } & ff::AV_DISPOSITION_DEFAULT as i32 != 0;
+        assert!(default(0) && !default(1));
+        // a single stream of a type keeps its flags
+        let one = dir.join("one.mkv");
+        mux_tracks(&wavs[..1], &one);
+        let inp1 = InputFile::open(&one).unwrap();
+        assert_eq!(
+            unsafe { (*inp1.stream(0)).disposition } & ff::AV_DISPOSITION_DEFAULT as i32,
+            0
+        );
+    }
+
+    #[test]
     fn never_writes_into_the_input() {
         let dir = test_dir("samefile");
         let w = dir.join("t.wav");

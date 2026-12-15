@@ -288,3 +288,9 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   buffers at most 1 GiB and then fails, like the ffmpeg CLI's "Too many packets buffered".
 * Checked with a file whose audio ends after 30 s of 120 s video: stream data identical to the
   previous build, file decodes cleanly.
+* Default stream (found by the whole-film acceptance of testmovie5): the ffmpeg CLI marks the
+  first stream of a media type as default when the output has several streams of that type and
+  none is marked (fftools `set_dispositions`, attached pictures skipped). FastLoud copied the flags
+  only, so a film whose two subtitle streams were both non-default differed in that flag (audio
+  PCM, packet data and timestamps were identical). The muxer now applies the same rule before
+  writing the header; a clip with the flags cleared reproduces the old difference and passes now.

@@ -211,7 +211,37 @@ impl OutputFile {
         Ok(())
     }
 
+    /// The ffmpeg CLI's default-stream rule (fftools `set_dispositions`):
+    /// for each media type with more than one stream, none of them marked
+    /// default, the first stream of that type that is not an attached
+    /// picture becomes the default one.
+    fn mark_default_streams(&mut self) {
+        unsafe {
+            let n = (*self.ctx).nb_streams as usize;
+            let streams: Vec<*mut ff::AVStream> =
+                (0..n).map(|i| *(*self.ctx).streams.add(i)).collect();
+            let ty = |st: *mut ff::AVStream| (*(*st).codecpar).codec_type;
+            let default = ff::AV_DISPOSITION_DEFAULT as i32;
+            let attached = ff::AV_DISPOSITION_ATTACHED_PIC as i32;
+            let mut done: Vec<ff::AVMediaType> = Vec::new();
+            for &st in &streams {
+                let t = ty(st);
+                if done.contains(&t) || (*st).disposition & attached != 0 {
+                    continue;
+                }
+                let same: Vec<_> = streams.iter().filter(|&&o| ty(o) == t).collect();
+                if same.len() < 2 || same.iter().any(|&&o| (*o).disposition & default != 0) {
+                    done.push(t);
+                    continue;
+                }
+                (*st).disposition |= default;
+                done.push(t);
+            }
+        }
+    }
+
     pub fn write_header(&mut self) -> Result<()> {
+        self.mark_default_streams();
         unsafe {
             if (*(*self.ctx).oformat).flags & ff::AVFMT_NOFILE as i32 == 0 {
                 let p = path_cstring(&self.path)?;
