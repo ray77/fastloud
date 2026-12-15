@@ -10,6 +10,8 @@ use fastloud::{LoudnormParams, Measured};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
+mod batch;
+
 #[derive(Parser)]
 #[command(
     name = "fastloud",
@@ -31,6 +33,8 @@ struct Cli {
 enum Cmd {
     /// Normalize audio streams and write a new file (default command).
     Normalize(NormalizeArgs),
+    /// Normalize many files (files and folders) into an output folder.
+    Batch(batch::BatchArgs),
     /// Measure loudness (one loudnorm analysis pass) without writing output.
     Analyze(AnalyzeArgs),
     /// Show container and stream information.
@@ -124,6 +128,28 @@ struct NormalizeArgs {
     input: PathBuf,
     output: PathBuf,
     #[command(flatten)]
+    run: RunArgs,
+    /// Output container format (default: from file extension).
+    #[arg(long)]
+    format: Option<String>,
+    /// Overwrite the output file if it exists.
+    #[arg(short = 'y', long)]
+    overwrite: bool,
+    /// Print a machine-readable JSON report on stdout.
+    #[arg(long)]
+    json: bool,
+    /// Compute SHA-256 of the normalized PCM (encoder input).
+    #[arg(long)]
+    hash_pcm: bool,
+    /// Also write the normalized PCM (packed, little-endian) to this directory.
+    #[arg(long)]
+    dump_pcm: Option<PathBuf>,
+}
+
+/// Processing options shared by `normalize` and `batch`.
+#[derive(Args, Clone)]
+struct RunArgs {
+    #[command(flatten)]
     ln: LoudnormArgs,
     /// Audio streams to normalize: `all` or audio indices like `0,1` (a:N).
     #[arg(long, default_value = "all")]
@@ -153,21 +179,33 @@ struct NormalizeArgs {
     /// Strict FFmpeg compatibility (bit-identical PCM). Always on in this version.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     strict: bool,
-    /// Output container format (default: from file extension).
-    #[arg(long)]
-    format: Option<String>,
-    /// Overwrite the output file if it exists.
-    #[arg(short = 'y', long)]
-    overwrite: bool,
-    /// Print a machine-readable JSON report on stdout.
-    #[arg(long)]
-    json: bool,
-    /// Compute SHA-256 of the normalized PCM (encoder input).
-    #[arg(long)]
-    hash_pcm: bool,
-    /// Also write the normalized PCM (packed, little-endian) to this directory.
-    #[arg(long)]
-    dump_pcm: Option<PathBuf>,
+}
+
+impl RunArgs {
+    fn check_strict(&self) -> Result<()> {
+        if !self.strict {
+            bail!(
+                "non-strict mode is not available yet (stage 1 provides only the bit-exact reference backend)"
+            );
+        }
+        Ok(())
+    }
+    fn encode(&self, format: Option<String>) -> Result<EncodeOptions> {
+        Ok(EncodeOptions {
+            codec: self.codec.clone(),
+            bit_rate: self.bitrate.as_deref().map(parse_bitrate).transpose()?,
+            sample_rate: self.sample_rate,
+            format,
+        })
+    }
+    fn common(&self) -> Result<CommonOptions> {
+        Ok(CommonOptions {
+            audio: AudioSelection::parse(&self.audio)?,
+            tracks: TrackMode::parse(&self.tracks)?,
+            backend: parse_backend(&self.backend),
+            ..Default::default()
+        })
+    }
 }
 
 #[derive(Args)]
@@ -300,6 +338,15 @@ fn init_logging(verbose: u8) {
     log::set_max_level(level);
 }
 
+thread_local! {
+    /// File the current thread works on, named in log lines (batch runs).
+    static LOG_CONTEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn set_log_context(name: Option<String>) {
+    LOG_CONTEXT.with(|c| *c.borrow_mut() = name);
+}
+
 struct StderrLogger;
 impl log::Log for StderrLogger {
     fn enabled(&self, m: &log::Metadata) -> bool {
@@ -307,8 +354,17 @@ impl log::Log for StderrLogger {
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
+            // Clear a progress line first, but write no escape codes into logs.
+            let erase = if std::io::stderr().is_terminal() {
+                "\r\x1b[2K"
+            } else {
+                ""
+            };
+            let ctx = LOG_CONTEXT
+                .with(|c| c.borrow().as_ref().map(|n| format!("{n}: ")))
+                .unwrap_or_default();
             eprintln!(
-                "\r\x1b[2K[{}] {}",
+                "{erase}[{}] {ctx}{}",
                 r.level().as_str().to_lowercase(),
                 r.args()
             );
@@ -321,6 +377,7 @@ fn run(cli: Cli) -> Result<()> {
     let quiet = cli.quiet || !std::io::stderr().is_terminal();
     match cli.cmd {
         Cmd::Normalize(a) => cmd_normalize(a, quiet),
+        Cmd::Batch(a) => batch::cmd_batch(a, quiet),
         Cmd::Analyze(a) => cmd_analyze(a, quiet),
         Cmd::Probe { input, json } => cmd_probe(input, json),
         Cmd::Pcm(a) => cmd_pcm(a),
@@ -349,11 +406,11 @@ fn fmt_time(s: f64) -> String {
 
 type ProgressFn = Box<dyn Fn(&Progress) + Sync>;
 
-fn progress_printer(quiet: bool) -> Option<ProgressFn> {
+fn progress_printer(quiet: bool, prefix: String) -> Option<ProgressFn> {
     if quiet {
         return None;
     }
-    Some(Box::new(|p: &Progress| {
+    Some(Box::new(move |p: &Progress| {
         let speed = if p.elapsed > 0.0 {
             p.position / p.elapsed
         } else {
@@ -378,7 +435,7 @@ fn progress_printer(quiet: bool) -> Option<ProgressFn> {
             String::new()
         };
         eprint!(
-            "\r\x1b[2K[pass {}/{} {label}{track}] {}{total}{pct}  {:.1}x realtime",
+            "\r\x1b[2K{prefix}[pass {}/{} {label}{track}] {}{total}{pct}  {:.1}x realtime",
             p.pass,
             p.passes,
             fmt_time(p.position),
@@ -458,37 +515,26 @@ fn parse_backend(s: &str) -> fastloud::Backend {
 }
 
 fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
-    if !a.strict {
-        bail!(
-            "non-strict mode is not available yet (stage 1 provides only the bit-exact reference backend)"
-        );
-    }
+    a.run.check_strict()?;
     if a.output.exists() && !a.overwrite {
         bail!("{} exists (use -y to overwrite)", a.output.display());
     }
-    let params = a.ln.params();
-    let enc = EncodeOptions {
-        codec: a.codec.clone(),
-        bit_rate: a.bitrate.as_deref().map(parse_bitrate).transpose()?,
-        sample_rate: a.sample_rate,
-        format: a.format.clone(),
-    };
+    let params = a.run.ln.params();
+    let enc = a.run.encode(a.format.clone())?;
     let common = CommonOptions {
-        audio: AudioSelection::parse(&a.audio)?,
-        tracks: TrackMode::parse(&a.tracks)?,
-        backend: parse_backend(&a.backend),
         hash_pcm: a.hash_pcm,
         dump_pcm: a.dump_pcm.clone(),
+        ..a.run.common()?
     };
     let duration = fastloud::probe::probe(&a.input)
         .ok()
         .and_then(|m| m.duration);
-    let progress = progress_printer(quiet);
+    let progress = progress_printer(quiet, String::new());
     let reports = pipeline::normalize(
         &a.input,
         &a.output,
         &params,
-        a.passes,
+        a.run.passes,
         &enc,
         &common,
         progress.as_deref(),
@@ -498,7 +544,7 @@ fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
     if a.json {
         let j = serde_json::json!({
             "input": a.input, "output": a.output, "backend": common.backend, "strict": true,
-            "params": params, "passes": a.passes, "tracks": common.tracks, "duration": duration,
+            "params": params, "passes": a.run.passes, "tracks": common.tracks, "duration": duration,
             "reports": reports,
         });
         println!("{}", serde_json::to_string_pretty(&j)?);
@@ -521,7 +567,7 @@ fn cmd_analyze(a: AnalyzeArgs, quiet: bool) -> Result<()> {
     let duration = fastloud::probe::probe(&a.input)
         .ok()
         .and_then(|m| m.duration);
-    let progress = progress_printer(quiet);
+    let progress = progress_printer(quiet, String::new());
     let r = pipeline::analyze(
         &a.input,
         &params,

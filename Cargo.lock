@@ -285,6 +285,7 @@ dependencies = [
  "fastloud",
  "fastloud-ffi",
  "log",
+ "serde",
  "serde_json",
 ]
 
