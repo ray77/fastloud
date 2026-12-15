@@ -313,7 +313,13 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
             };
             let mut stages: Vec<Box<dyn Stage>> = Vec::new();
             let mut up = up;
-            up.split_channels()?;
+            // Only where nothing slower follows: a down-conversion back to
+            // the output rate (and, behind it, the encoder) takes longer than
+            // the unsplit up-conversion, so splitting would only add CPU
+            // time. In practice: the analysis pass.
+            if down.is_pass() {
+                up.split_channels()?;
+            }
             if !up.is_pass() {
                 stages.push(Box::new(ConvStage(SendBox(up))));
             }
