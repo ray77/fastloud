@@ -833,6 +833,11 @@ impl<E: Ebur128Api> InMeter<E> {
         Ok(())
     }
 
+    /// Whether the 3 s window queries are deferred (A1b).
+    pub fn is_deferred(&self) -> bool {
+        self.deferred
+    }
+
     /// Chunks measured so far.
     pub fn issued(&self) -> u64 {
         self.issued

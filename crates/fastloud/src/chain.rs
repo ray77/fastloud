@@ -436,7 +436,15 @@ struct InMeterStage<E: Ebur128Api> {
     held: std::collections::VecDeque<(Frame, u64)>,
 }
 
+/// Output queue of the deferred input meter in samples: one 3 s ring cycle at
+/// 192 kHz (what it releases at once) plus a quarter.
+const DEFERRED_QUEUE_SAMPLES: usize = 720_000;
+
 impl<E: Ebur128Api + Send + 'static> Stage for InMeterStage<E> {
+    fn out_budget(&self) -> Option<usize> {
+        self.meter.is_deferred().then_some(DEFERRED_QUEUE_SAMPLES)
+    }
+
     fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()> {
         self.meter.push(input.as_ref())?;
         if let Some(f) = input {
