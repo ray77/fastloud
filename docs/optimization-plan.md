@@ -161,6 +161,15 @@ Pfad ist der Aufwärts-Resampler (99 %). Nächste Schritte:
 * Danach Eingangsmesser (82 %) und Decoder (73 %); im loudnorm-Thread bleibt vor allem `memmove`
   (18 %, Chunk-Zusammenbau und Ring).
 
+**Stand 2026-12-15 (M13):** #6 umgesetzt: zweite Hälfte der Kanäle mit eigenem Resampler in einem
+Hilfsthread, bis zu 8 Frames versetzt, Zusammenführen direkt in den gepackten Frame; bitidentisch.
+Stufe 1,6–1,7× schneller, in beiden Pässen aber nur −6 % e2e-Wandzeit bei +8–11 % CPU-Zeit. Darum nur
+in der Analyse (D16): −4–5 % Wandzeit, +5 % CPU-Zeit. In Pass 2 begrenzt der AC3-Encoder (99 %),
+dahinter der Abwärts-Resampler (88 %). Nächste Schritte:
+* Pass 1 der nächsten Spur neben dem Encoder-gebundenen Pass 2 der vorigen (nur bei mehreren Spuren).
+* Eingangsmesser und Decoder in Pass 1; `memmove` im loudnorm-Thread; Abwärts-Resampler aufteilen erst,
+  wenn der Encoder nicht mehr begrenzt.
+
 Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
 `r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
 nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).
