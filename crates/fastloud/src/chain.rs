@@ -560,13 +560,22 @@ enum HalfJob {
 /// The channels `lo..` of a split conversion: their own [`Resampler`] on a
 /// helper thread, one job per input frame.
 struct Half {
-    lo: usize,
     jobs: Option<std::sync::mpsc::Sender<HalfJob>>,
     done: std::sync::mpsc::Receiver<Vec<OutFrame>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Samples of merged output frames, returned with the next job.
     spare: Vec<OutSamples>,
+    /// Jobs sent whose result has not come back yet.
+    in_flight: usize,
+    /// Output frames of this thread's half not merged yet.
+    own: VecDeque<OutFrame>,
+    /// Output frames of the helper's half not merged yet.
+    other: VecDeque<OutFrame>,
 }
+
+/// Jobs the helper of a split conversion may be behind before the caller
+/// waits for it: the two halves run side by side instead of in lock step.
+const SPLIT_DEPTH: usize = 8;
 
 impl Drop for Half {
     fn drop(&mut self) {
@@ -646,25 +655,50 @@ impl Half {
             })
             .map_err(|e| crate::error::Error::Invalid(format!("conversion thread: {e}")))?;
         Ok(Half {
-            lo,
             jobs: Some(jtx),
             done: drx,
             thread: Some(thread),
             spare: Vec::new(),
+            in_flight: 0,
+            own: VecDeque::new(),
+            other: VecDeque::new(),
         })
     }
 
     fn send(&mut self, job: HalfJob) -> Result<()> {
         match &self.jobs {
-            Some(tx) if tx.send(job).is_ok() => Ok(()),
+            Some(tx) if tx.send(job).is_ok() => {
+                self.in_flight += 1;
+                Ok(())
+            }
             _ => invalid("conversion thread stopped"),
         }
     }
 
-    fn recv(&mut self) -> Result<Vec<OutFrame>> {
-        self.done
-            .recv()
-            .or_else(|_| invalid("conversion thread stopped"))
+    /// Takes the helper's results: those already there, then waiting while
+    /// more than `keep` jobs are outstanding.
+    fn receive(&mut self, keep: usize) -> Result<()> {
+        use std::sync::mpsc::TryRecvError;
+        loop {
+            let got = if self.in_flight > keep {
+                self.done.recv().ok()
+            } else {
+                match self.done.try_recv() {
+                    Ok(v) => Some(v),
+                    Err(TryRecvError::Empty) => return Ok(()),
+                    Err(TryRecvError::Disconnected) => None,
+                }
+            };
+            match got {
+                Some(v) if self.in_flight > 0 => {
+                    self.in_flight -= 1;
+                    self.other.extend(v);
+                }
+                Some(_) => return invalid("split conversion out of step"),
+                None if self.in_flight == 0 => return Ok(()),
+                None => return invalid("conversion thread stopped"),
+            }
+        }
     }
 }
 
@@ -878,13 +912,13 @@ impl NativeConv {
             self.ready.extend(self.buf.drain(..));
             return Ok(());
         };
-        let other = h.recv()?;
-        if other.len() != self.buf.len() {
+        h.own.extend(self.buf.drain(..));
+        h.receive(if self.eof { 0 } else { SPLIT_DEPTH })?;
+        if self.eof && h.own.len() != h.other.len() {
             return invalid("split conversion out of step");
         }
-        let ch = self.channels;
-        let lo = h.lo;
-        for (a, b) in self.buf.drain(..).zip(other) {
+        while !h.own.is_empty() && !h.other.is_empty() {
+            let (a, b) = (h.own.pop_front().unwrap(), h.other.pop_front().unwrap());
             if (a.nb_samples, a.pts, a.duration) != (b.nb_samples, b.pts, b.duration) {
                 return invalid("split conversion out of step");
             }
@@ -898,8 +932,7 @@ impl NativeConv {
             {
                 // SAFETY: a fresh pooled frame, no other reference.
                 let dst: &mut [f64] = unsafe { f.dbl_samples_mut() };
-                interleave(dst, &a.samples, 0, ch, n);
-                interleave(dst, &b.samples, lo, ch, n);
+                interleave(dst, &a.samples, &b.samples, n);
             }
             f.set_pts(a.pts);
             f.set_duration(a.duration);
@@ -1044,28 +1077,23 @@ fn out_frame(o: &OutFrame, fmt: &SinkFormat, pool: &mut FramePool) -> Result<Fra
     Ok(f)
 }
 
-/// Writes the planes of `s` (`f32` or `f64`) as channels `c0, c0 + 1, …` of
-/// the packed `dbl` buffer `dst` with `ch` channels and `n` samples; the
-/// `f32 -> f64` cast is the one of `out_convert`.
-fn interleave(dst: &mut [f64], s: &OutSamples, c0: usize, ch: usize, n: usize) {
-    fn go<T: Copy>(
-        dst: &mut [f64],
-        planes: &[Vec<T>],
-        c0: usize,
-        ch: usize,
-        n: usize,
-        f: impl Fn(T) -> f64,
-    ) {
-        for (k, p) in planes.iter().enumerate() {
-            for (d, &x) in dst[c0 + k..].iter_mut().step_by(ch).zip(&p[..n]) {
-                *d = f(x);
+/// Writes the planes of `a` and then of `b` (`f32` or `f64`, both the same)
+/// as the channels of the packed `dbl` buffer `dst`, `n` samples, row by row;
+/// the `f32 -> f64` cast is the one of `out_convert`.
+fn interleave(dst: &mut [f64], a: &OutSamples, b: &OutSamples, n: usize) {
+    fn rows<T: Copy>(dst: &mut [f64], a: &[Vec<T>], b: &[Vec<T>], n: usize, f: impl Fn(T) -> f64) {
+        let planes: Vec<&[T]> = a.iter().chain(b).map(|p| &p[..n]).collect();
+        let ch = planes.len();
+        for (i, row) in dst[..n * ch].chunks_exact_mut(ch).enumerate() {
+            for (d, p) in row.iter_mut().zip(&planes) {
+                *d = f(p[i]);
             }
         }
     }
-    match s {
-        OutSamples::Fltp(p) => go(dst, p, c0, ch, n, |x| x as f64),
-        OutSamples::Dblp(p) => go(dst, p, c0, ch, n, |x| x),
-        _ => unreachable!("split halves deliver planar samples"),
+    match (a, b) {
+        (OutSamples::Fltp(a), OutSamples::Fltp(b)) => rows(dst, a, b, n, |x| x as f64),
+        (OutSamples::Dblp(a), OutSamples::Dblp(b)) => rows(dst, a, b, n, |x| x),
+        _ => unreachable!("split halves deliver planar samples of one type"),
     }
 }
 
