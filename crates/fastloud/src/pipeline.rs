@@ -971,6 +971,11 @@ enum Route {
     Drop,
     Audio(usize),
     Copy(usize),
+    /// To an audio worker and, unchanged, to an output stream (added track).
+    Both {
+        worker: usize,
+        copy: usize,
+    },
 }
 
 /// Where the encoded packets of a pass go.
@@ -1184,6 +1189,24 @@ fn run_demux(
                         time_base: input.stream_time_base(si),
                     })
                     .is_ok(),
+                Route::Both { worker, copy } => match pkt.new_ref() {
+                    Ok(dup) => {
+                        mux_tx
+                            .as_ref()
+                            .expect("copy route without muxer")
+                            .send(MuxMsg::Packet {
+                                out_index: copy,
+                                pkt: dup,
+                                time_base: input.stream_time_base(si),
+                            })
+                            .is_ok()
+                            && worker_tx[worker].send(pkt.take()).is_ok()
+                    }
+                    Err(e) => {
+                        demux_err = Some(e);
+                        break 'demux;
+                    }
+                },
             };
             if !ok {
                 break; // a downstream stage failed; its error is collected below
@@ -1727,6 +1750,11 @@ pub struct EncodeOptions {
     pub sample_rate: Option<i32>,
     /// Container format name (`None` = from output file extension).
     pub format: Option<String>,
+    /// Keep the source audio streams (copied unchanged) and add the
+    /// normalized streams after all other streams, with this title and
+    /// without the default flag. `None` = the normalized streams replace
+    /// the source streams.
+    pub add_track: Option<String>,
 }
 
 /// Normalization pass: writes `output` with the selected audio streams
@@ -1817,11 +1845,22 @@ fn normalize_pass_ex(
     let mut workers = Vec::new();
     let mut feeds = Vec::new();
     let to_file = matches!(target, PassTarget::Output { .. });
-    #[allow(clippy::needless_range_loop)] // `si` is a libav stream index, used beyond `routes`
-    for si in 0..input.nb_streams() {
+    // Output streams in order: (input stream, audio selection slot if it is
+    // encoded). An added track keeps the source stream in place as a copy and
+    // appends the normalized stream after all others.
+    let title = enc.add_track.as_deref();
+    let mut order: Vec<(usize, Option<usize>)> = (0..input.nb_streams())
+        .map(|si| (si, selected.iter().position(|&x| x == si)))
+        .collect();
+    if title.is_some() {
+        let added: Vec<_> = order.iter().filter(|o| o.1.is_some()).copied().collect();
+        order.iter_mut().for_each(|o| o.1 = None);
+        order.extend(added);
+    }
+    for (si, slot) in order {
         let st = input.stream(si);
         let ty = input.stream_type(si);
-        if let Some(w) = selected.iter().position(|&x| x == si) {
+        if let Some(w) = slot {
             let par = unsafe { CodecParams::copy_from((*st).codecpar)? };
             let plan = plan_output(&par, enc)?;
             let codec = plan.codec;
@@ -1839,7 +1878,7 @@ fn normalize_pass_ex(
                 env!("CARGO_PKG_VERSION"),
                 encoder_name(codec)
             );
-            let out_index = out.add_encoded_stream(st, &tag)?;
+            let out_index = out.add_encoded_stream(st, &tag, title)?;
             let live = match target {
                 PassTarget::Output { spooled } => match spooled.iter().find(|s| s.w == w) {
                     Some(sp) => {
@@ -1853,7 +1892,13 @@ fn normalize_pass_ex(
             if !live {
                 continue;
             }
-            routes[si] = Route::Audio(workers.len());
+            routes[si] = match routes[si] {
+                Route::Copy(copy) => Route::Both {
+                    worker: workers.len(),
+                    copy,
+                },
+                _ => Route::Audio(workers.len()),
+            };
             let audio_index = audio_all.iter().position(|&x| x == si).unwrap();
             for note in &plan.notes {
                 log::warn!("a:{audio_index}: {note}");
@@ -2504,6 +2549,69 @@ mod tests {
             .map(|e| e.unwrap().path())
             .filter(|p| p.to_string_lossy().ends_with(".spool"))
             .collect()
+    }
+
+    #[test]
+    fn added_tracks_keep_the_sources() {
+        let dir = test_dir("addtrack");
+        let wavs: Vec<PathBuf> = [(2, 48000, 6.2, 21), (6, 48000, 5.5, 22)]
+            .iter()
+            .enumerate()
+            .map(|(k, &(ch, rate, secs, seed))| {
+                let w = dir.join(format!("t{k}.wav"));
+                write_wav(&w, ch, rate, secs, seed);
+                w
+            })
+            .collect();
+        let input = dir.join("in.mkv");
+        mux_tracks(&wavs, &input);
+        let p = params(false, false);
+        let stream = |path: &Path, si: usize| -> Vec<_> {
+            packets(path)
+                .into_iter()
+                .filter(|x| x.0 == si)
+                .map(|mut x| {
+                    x.0 = 0;
+                    x
+                })
+                .collect()
+        };
+        let replace = dir.join("replace.mkv");
+        let enc = EncodeOptions::default();
+        normalize_with(&input, &replace, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
+        let enc = EncodeOptions {
+            add_track: Some("Night".into()),
+            ..Default::default()
+        };
+        for (tracks, name) in [(TrackMode::Sequential, "seq"), (TrackMode::Parallel, "par")] {
+            let out = dir.join(format!("add-{name}.mkv"));
+            let c = CommonOptions { tracks, ..common() };
+            normalize_with(&input, &out, &p, 2, &enc, &c, None, true, |t| t).unwrap();
+            assert_eq!(headers(&out).len(), 4, "{name}");
+            for k in 0..2 {
+                assert!(stream(&out, k) == stream(&input, k), "{name}: source a:{k}");
+                assert!(
+                    stream(&out, 2 + k) == stream(&replace, k),
+                    "{name}: added a:{k}"
+                );
+            }
+            let inp = InputFile::open(&out).unwrap();
+            for k in 0..4 {
+                let st = inp.stream(k);
+                let title = unsafe { av::dict_entries((*st).metadata) }
+                    .into_iter()
+                    .find(|(key, _)| key == "title")
+                    .map(|(_, v)| v);
+                let default = unsafe { (*st).disposition } & ff::AV_DISPOSITION_DEFAULT as i32 != 0;
+                if k < 2 {
+                    assert_ne!(title.as_deref(), Some("Night"), "{name}: a:{k} title");
+                } else {
+                    assert_eq!(title.as_deref(), Some("Night"), "{name}: a:{k} title");
+                    assert!(!default, "{name}: a:{k} must not be the default track");
+                }
+            }
+            assert!(spools_in(&dir).is_empty(), "{name}: spool left behind");
+        }
     }
 
     #[test]

@@ -252,3 +252,20 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   up-conversion like the `aresample` of the reference (anyway the route for s16/s32 sources such as
   DTS-HD MA and TrueHD). No own rematrix port.
 * Decision of the project owner: AC3 at 640 kbit/s as the fallback, 7.1 mixed down to 5.1 before loudnorm.
+
+## D18 – Batch mode and an optional added night track (2026-12-15)
+* `fastloud batch` normalizes files and folders with one set of options into an output folder.
+  Several files run at the same time (`--jobs`, default one per four cores, to be confirmed by
+  measurement). Outputs are written under a hidden temporary name and renamed when complete; an
+  existing output is skipped, so an interrupted run resumes. No output may replace an input file
+  (checked after resolving links), in line with the rule that source files are never modified.
+* `--add-track` keeps every source audio track unchanged (stream copy) and adds the normalized
+  track after all other streams, titled "Night mode" (or the given text), without the default and
+  forced flags, with the language of its source. Without the option the normalized track replaces
+  the source track as before.
+* The added track is the same track the replace mode writes: no separate night preset. With film
+  material (measured loudness range 11–22 LU on testmovie1–5) loudnorm cannot work linearly at
+  LRA 7 and falls back to its dynamic mode, which narrows the loudness range like a night mode.
+  Verified packet-identical to the replace output (and so to the FFmpeg reference), with the source
+  tracks packet-identical to the input, in sequential and parallel track mode.
+* Decision of the project owner: the night track is optional and carries the normal loudnorm result.

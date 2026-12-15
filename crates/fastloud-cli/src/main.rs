@@ -176,6 +176,11 @@ struct RunArgs {
     /// `native` = FastLoud's bit-identical engine, `auto` = fastest bit-identical (`native`).
     #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native", "native-cref"])]
     backend: String,
+    /// Keep the original audio tracks and add each normalized track after all
+    /// other streams instead of replacing it. The added track is not the
+    /// default one and gets the title given here (`--add-track="Night"`).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "Night mode")]
+    add_track: Option<String>,
     /// Strict FFmpeg compatibility (bit-identical PCM). Always on in this version.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     strict: bool,
@@ -196,6 +201,7 @@ impl RunArgs {
             bit_rate: self.bitrate.as_deref().map(parse_bitrate).transpose()?,
             sample_rate: self.sample_rate,
             format,
+            add_track: self.add_track.clone(),
         })
     }
     fn common(&self) -> Result<CommonOptions> {

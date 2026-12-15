@@ -112,6 +112,14 @@ impl Packet {
     pub fn duration(&self) -> i64 {
         unsafe { (*self.0).duration }
     }
+    /// A new reference to the same packet data (`av_packet_ref`).
+    pub fn new_ref(&self) -> Result<Packet> {
+        let new = Packet::new();
+        check(unsafe { ff::av_packet_ref(new.0, self.0) }, || {
+            "av_packet_ref".into()
+        })?;
+        Ok(new)
+    }
     /// Moves the packet content into a fresh packet, leaving `self` blank.
     pub fn take(&mut self) -> Packet {
         let new = Packet::new();

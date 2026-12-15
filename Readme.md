@@ -204,6 +204,12 @@ and limited ones; a sample rate it does not take (96 kHz into AC3) becomes the c
 `--codec` and `--bitrate` override this (e.g. `--codec flac` keeps 7.1). The bit-identical reference
 for such a track is `ffmpeg ... -af aresample=ochl=5.1(side),loudnorm=... -c:a ac3 -b:a 640k`.
 
+`--add-track` keeps the original audio tracks unchanged and adds each normalized track after all
+other streams instead of replacing it. The added track is titled "Night mode" (`--add-track="Night"`
+sets another title), keeps the language of its source and is not the default track. For film
+sound loudnorm narrows the loudness range (dynamic mode), so the added track works as a night
+mode next to the full-range original.
+
 Batch mode normalizes many files with the same options. Folders contribute their media files
 (`-r` also searches sub-folders, which are mirrored below the output folder):
 

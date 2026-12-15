@@ -114,15 +114,22 @@ impl OutputFile {
 
     /// Adds a stream for re-encoded audio replacing `ist`. Codec parameters
     /// are filled in later by [`OutputFile::set_encoded_params`] once the
-    /// encoder has been opened.
+    /// encoder has been opened. With `title`, the stream is an added track
+    /// next to a copy of `ist`: it gets that title and loses the default
+    /// and forced flags.
     pub(crate) fn add_encoded_stream(
         &mut self,
         ist: *const ff::AVStream,
         encoder_tag: &str,
+        title: Option<&str>,
     ) -> Result<usize> {
         unsafe {
             let st = self.new_stream()?;
             (*st).disposition = (*ist).disposition;
+            if title.is_some() {
+                (*st).disposition &=
+                    !((ff::AV_DISPOSITION_DEFAULT | ff::AV_DISPOSITION_FORCED) as i32);
+            }
             for (k, v) in crate::av::dict_entries((*ist).metadata) {
                 if STALE_STAT_TAGS.iter().any(|t| k.starts_with(t)) {
                     continue;
@@ -132,6 +139,10 @@ impl OutputFile {
             }
             let (kc, vc) = (cstring("encoder")?, cstring(encoder_tag)?);
             ff::av_dict_set(&mut (*st).metadata, kc.as_ptr(), vc.as_ptr(), 0);
+            if let Some(t) = title {
+                let (kc, vc) = (cstring("title")?, cstring(t)?);
+                ff::av_dict_set(&mut (*st).metadata, kc.as_ptr(), vc.as_ptr(), 0);
+            }
             Ok((*st).index as usize)
         }
     }
