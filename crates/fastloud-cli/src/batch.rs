@@ -2,15 +2,17 @@
 //! `fastloud batch`: normalize many files in one run.
 //!
 //! Every output is written under a hidden temporary name next to its final
-//! path and renamed when it is complete, so an interrupted run leaves no
-//! half-written file behind and a rerun skips the files already done.
+//! path and renamed when it is complete (as every `normalize` run does), so
+//! an interrupted run leaves no half-written file behind and a rerun skips
+//! the files already done.
 
 use crate::{RunArgs, fmt_time, progress_printer};
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use fastloud::pipeline::FileIdentity;
 use fastloud::pipeline::{self, CommonOptions, EncodeOptions, PassReport, Progress};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -205,24 +207,23 @@ fn process(
     let duration = fastloud::probe::probe(&job.input)
         .ok()
         .and_then(|m| m.duration);
-    let part = part_path(&job.output);
     let r = std::fs::create_dir_all(job.output.parent().unwrap_or(Path::new(".")))
         .context("cannot create the output folder")
         .and_then(|()| {
-            pipeline::normalize(&job.input, &part, params, passes, enc, common, progress)
-                .map_err(anyhow::Error::from)
-        })
-        .and_then(|reports| {
-            std::fs::rename(&part, &job.output)
-                .with_context(|| format!("cannot rename {}", part.display()))?;
-            Ok(reports)
+            pipeline::normalize(
+                &job.input,
+                &job.output,
+                params,
+                passes,
+                enc,
+                common,
+                progress,
+            )
+            .map_err(anyhow::Error::from)
         });
     let (status, error, reports) = match r {
         Ok(reports) => ("ok", None, reports),
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            ("failed", Some(format!("{e:#}")), Vec::new())
-        }
+        Err(e) => ("failed", Some(format!("{e:#}")), Vec::new()),
     };
     Outcome {
         input: job.input.clone(),
@@ -233,20 +234,6 @@ fn process(
         seconds: t0.elapsed().as_secs_f64(),
         reports,
     }
-}
-
-/// Hidden name the output is written under until it is complete; it keeps
-/// the extension so the container format is still chosen from it.
-fn part_path(output: &Path) -> PathBuf {
-    let stem = output
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let name = match output.extension() {
-        Some(e) => format!(".{stem}.fastloud-part.{}", e.to_string_lossy()),
-        None => format!(".{stem}.fastloud-part"),
-    };
-    output.with_file_name(name)
 }
 
 fn is_media(p: &Path) -> bool {
@@ -292,12 +279,7 @@ fn scan(
     Ok(())
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
+use fastloud::pipeline::{file_identity, same_file};
 
 fn output_name(rel: &Path, suffix: &str, ext: Option<&str>) -> PathBuf {
     let stem = rel
@@ -339,15 +321,23 @@ fn plan_jobs(a: &BatchArgs) -> Result<Vec<Job>> {
         }
     }
     // Two inputs must not end up in the same output, and no output may
-    // replace an input (FastLoud never overwrites its source files).
+    // replace an input (FastLoud never overwrites its source files): an
+    // existing output is compared by identity (links and hard links too), a
+    // new one by its path.
     let mut seen: HashMap<PathBuf, &Path> = HashMap::new();
-    let inputs: Vec<PathBuf> = jobs
+    let inputs: HashSet<FileIdentity> = jobs
+        .iter()
+        .filter_map(|j| file_identity(&j.input))
+        .collect();
+    let input_paths: HashSet<PathBuf> = jobs
         .iter()
         .filter_map(|j| j.input.canonicalize().ok())
         .collect();
     for j in &jobs {
         let out = absolute(&j.output);
-        if inputs.contains(&out) || j.output.canonicalize().is_ok_and(|o| inputs.contains(&o)) {
+        if input_paths.contains(&out)
+            || file_identity(&j.output).is_some_and(|o| inputs.contains(&o))
+        {
             bail!(
                 "{} would overwrite an input file (choose another --out-dir or a --suffix)",
                 j.output.display()
@@ -491,10 +481,6 @@ mod tests {
         assert_eq!(
             output_name(p, "-night", Some(".mka")),
             Path::new("Season 1/ep01-night.mka")
-        );
-        assert_eq!(
-            part_path(Path::new("out/ep01.mkv")),
-            Path::new("out/.ep01.fastloud-part.mkv")
         );
         assert!(is_media(Path::new("a.MKV")));
         assert!(!is_media(Path::new("a.srt")));

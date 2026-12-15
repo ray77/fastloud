@@ -258,7 +258,7 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   Several files run at the same time (`--jobs`, default one per four cores, to be confirmed by
   measurement). Outputs are written under a hidden temporary name and renamed when complete; an
   existing output is skipped, so an interrupted run resumes. No output may replace an input file
-  (checked after resolving links), in line with the rule that source files are never modified.
+  (compared by device and inode, see D19), in line with the rule that source files are never modified.
 * `--add-track` keeps every source audio track unchanged (stream copy) and adds the normalized
   track after all other streams, titled "Night mode" (or the given text), without the default and
   forced flags, with the language of its source. Without the option the normalized track replaces
@@ -269,3 +269,22 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   Verified packet-identical to the replace output (and so to the FFmpeg reference), with the source
   tracks packet-identical to the input, in sequential and parallel track mode.
 * Decision of the project owner: the night track is optional and carries the normal loudnorm result.
+
+## D19 – Outputs never touch the input; bounded muxer buffers (2026-12-15)
+* A review pointed out two risks; both were confirmed and fixed.
+* Same file: the check compared resolved paths only. An output that was a hard link to the input
+  passed it, and with `-y` the muxer truncated the shared file while it was still being read (a
+  20 s test copy ended up 6 s long). The check now compares device and inode on Unix (the
+  resolved path elsewhere), and every `normalize` run, batch or not, writes to a hidden
+  `.<name>.fastloud-part.<ext>` next to the output and renames it when complete. The output path
+  is never opened for writing, so even an undetected link cannot destroy the input, and an
+  interrupted run leaves no partial file.
+* Muxer: copied streams wait in the muxer until every encoded stream has caught up, so the file
+  gets plain dts order (see `Holdback`). An encoded stream that ended early or has a long gap made
+  this queue grow to the end of the file. Now the oldest held packet goes out anyway once the held
+  packets span more than 30 s or take more than 512 MiB (the ffmpeg CLI's muxer stops waiting
+  after 10 s); the encoded audio normally lags by a few seconds, so regular files keep their
+  order. Before the header is written (an encoded stream has produced no frame yet) the muxer
+  buffers at most 1 GiB and then fails, like the ffmpeg CLI's "Too many packets buffered".
+* Checked with a file whose audio ends after 30 s of 120 s video: stream data identical to the
+  previous build, file decodes cleanly.
