@@ -617,36 +617,115 @@ fn measure_chunk<E: Ebur128Api>(
     channels: usize,
     rate: i32,
 ) -> InMeasure {
-    let mut m = InMeasure {
-        nb,
-        ..InMeasure::default()
+    measure_chunk_q(e, ft, src, nb, channels, rate, false).m
+}
+
+/// [`measure_chunk`]; with `defer` the short-term and range queries are
+/// queued on `e` (deferred mode, A1b) and their fields filled in later by
+/// [`PendingMeasure::fill`], in the order they were queued.
+fn measure_chunk_q<E: Ebur128Api>(
+    e: &mut E,
+    ft: FrameType,
+    src: &[f64],
+    nb: usize,
+    channels: usize,
+    rate: i32,
+    defer: bool,
+) -> PendingMeasure {
+    let mut p = PendingMeasure {
+        m: InMeasure {
+            nb,
+            ..InMeasure::default()
+        },
+        need: [Later::Range; 2],
+        queued: 0,
+        filled: 0,
     };
     e.add_frames_double(src, nb);
 
     if ft == FrameType::First && (nb as i32) < frame_size(rate, 3000) {
-        e.loudness_global(&mut m.global);
+        e.loudness_global(&mut p.m.global);
         for c in 0..channels {
             let mut tmp = 0.0;
             e.sample_peak(c as u32, &mut tmp);
-            if c == 0 || tmp > m.true_peak {
-                m.true_peak = tmp;
+            if c == 0 || tmp > p.m.true_peak {
+                p.m.true_peak = tmp;
             }
         }
-        return m;
+        return p;
     }
     match ft {
         FrameType::First => {
-            e.loudness_shortterm(&mut m.shortterm);
+            if defer {
+                e.queue_shortterm();
+                p.later(Later::Short);
+            } else {
+                e.loudness_shortterm(&mut p.m.shortterm);
+            }
         }
         FrameType::Inner => {
-            e.loudness_range(&mut m.lra);
-            e.loudness_global(&mut m.global);
-            e.loudness_shortterm(&mut m.shortterm);
-            e.relative_threshold(&mut m.rel_thresh);
+            if defer {
+                e.queue_range();
+                p.later(Later::Range);
+            } else {
+                e.loudness_range(&mut p.m.lra);
+            }
+            e.loudness_global(&mut p.m.global);
+            if defer {
+                e.queue_shortterm();
+                p.later(Later::Short);
+            } else {
+                e.loudness_shortterm(&mut p.m.shortterm);
+            }
+            e.relative_threshold(&mut p.m.rel_thresh);
         }
         FrameType::Final | FrameType::Linear => {}
     }
-    m
+    p
+}
+
+/// A field of [`InMeasure`] whose query was queued.
+#[derive(Clone, Copy, Debug)]
+enum Later {
+    Range,
+    Short,
+}
+
+/// A chunk's measure while some of its answers are still queued.
+#[derive(Debug)]
+struct PendingMeasure {
+    m: InMeasure,
+    need: [Later; 2],
+    queued: usize,
+    filled: usize,
+}
+
+impl PendingMeasure {
+    fn later(&mut self, f: Later) {
+        self.need[self.queued] = f;
+        self.queued += 1;
+    }
+
+    fn complete(&self) -> bool {
+        self.filled == self.queued
+    }
+
+    /// The next queued answer (`None`: the query failed, field untouched).
+    fn fill(&mut self, answer: Option<f64>) {
+        if let Some(v) = answer {
+            match self.need[self.filled] {
+                Later::Range => self.m.lra = v,
+                Later::Short => self.m.shortterm = v,
+            }
+        }
+        self.filled += 1;
+    }
+}
+
+/// Deferred window queries in the input meter (A1b); `FASTLOUD_DEFER=0`
+/// switches them off (for measurements).
+fn defer_enabled() -> bool {
+    std::env::var("FASTLOUD_DEFER").map_or(true, |v| v != "0")
 }
 
 /// Where loudnorm's input-side ebur128 state lives.
@@ -688,6 +767,11 @@ impl<E> InSource<E> {
 /// ebur128 state over (the flush frame adds to it and the final statistics
 /// read it). Created by [`Loudnorm::split_in_meter`]; the sequence of
 /// operations on the ebur128 state is exactly the serial one.
+///
+/// With deferred queries (A1b) the answers of a chunk can be known only up
+/// to one ring cycle (3 s) later; they are sent in chunk order as soon as
+/// they are complete. [`InMeter::issued`] and [`InMeter::sent`] let the
+/// caller hold frames back until the measures they complete are out.
 pub struct InMeter<E: Ebur128Api> {
     framer: Framer,
     r128: Option<E>,
@@ -697,6 +781,10 @@ pub struct InMeter<E: Ebur128Api> {
     tx: std::sync::mpsc::Sender<InMeasure>,
     end: std::sync::mpsc::Sender<E>,
     done: bool,
+    deferred: bool,
+    pending: std::collections::VecDeque<PendingMeasure>,
+    issued: u64,
+    sent: u64,
 }
 
 impl<E: Ebur128Api> InMeter<E> {
@@ -724,6 +812,14 @@ impl<E: Ebur128Api> InMeter<E> {
             if self.framer.fifo.is_empty() && self.framer.status_in {
                 self.done = true;
                 progress = true;
+                // complete the queued queries; the filter itself queries eagerly
+                if let Some(e) = self.r128.as_mut() {
+                    e.flush_deferred();
+                }
+                self.drain()?;
+                if let Some(e) = self.r128.as_mut() {
+                    e.set_deferred(false);
+                }
                 if let Some(e) = self.r128.take() {
                     // A closed channel means loudnorm is gone; its own
                     // error (or the shutdown) is what gets reported.
@@ -737,10 +833,33 @@ impl<E: Ebur128Api> InMeter<E> {
         Ok(())
     }
 
+    /// Whether the 3 s window queries are deferred (A1b).
+    pub fn is_deferred(&self) -> bool {
+        self.deferred
+    }
+
+    /// Chunks measured so far.
+    pub fn issued(&self) -> u64 {
+        self.issued
+    }
+
+    /// Measures sent so far (complete, in chunk order).
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
     fn measure(&mut self, chunk: Chunk) -> Result<()> {
         let e = self.r128.as_mut().expect("state present until EOF");
         let ft = self.frame_type;
-        let m = measure_chunk(e, ft, chunk.samples(), chunk.nb, self.channels, self.rate);
+        let p = measure_chunk_q(
+            e,
+            ft,
+            chunk.samples(),
+            chunk.nb,
+            self.channels,
+            self.rate,
+            self.deferred,
+        );
         if ft == FrameType::First {
             self.frame_type = if (chunk.nb as i32) < frame_size(self.rate, 3000) {
                 FrameType::Linear
@@ -749,8 +868,30 @@ impl<E: Ebur128Api> InMeter<E> {
             };
         }
         self.framer.recycle(chunk);
-        if self.tx.send(m).is_err() {
-            return invalid("loudnorm input meter: the loudnorm stage is gone");
+        self.issued += 1;
+        self.pending.push_back(p);
+        self.drain()
+    }
+
+    /// Hands the available answers to the pending measures and sends every
+    /// complete measure at the front.
+    fn drain(&mut self) -> Result<()> {
+        if let Some(e) = self.r128.as_mut() {
+            while let Some(a) = e.pop_answer() {
+                let p = self
+                    .pending
+                    .iter_mut()
+                    .find(|p| !p.complete())
+                    .expect("an answer belongs to a queued query");
+                p.fill(a);
+            }
+        }
+        while self.pending.front().is_some_and(PendingMeasure::complete) {
+            let p = self.pending.pop_front().expect("checked");
+            if self.tx.send(p.m).is_err() {
+                return invalid("loudnorm input meter: the loudnorm stage is gone");
+            }
+            self.sent += 1;
         }
         Ok(())
     }
@@ -1267,6 +1408,8 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
         ) else {
             unreachable!("checked above")
         };
+        let mut e = e;
+        let deferred = defer_enabled() && e.set_deferred(true);
         Ok(InMeter {
             framer: Framer::new(self.channels as usize, self.sample_rate, self.time_base),
             r128: Some(e),
@@ -1276,6 +1419,10 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             tx: mtx,
             end: etx,
             done: false,
+            deferred,
+            pending: std::collections::VecDeque::new(),
+            issued: 0,
+            sent: 0,
         })
     }
 

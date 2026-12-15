@@ -14,28 +14,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "img"
 
-AS_OF = "2026-12-14"
+AS_OF = "2026-12-15"
 
 # End-to-end speed-up against the FFmpeg CLI (2 passes, source codec, 120 s
-# excerpts), median wall time ratio per milestone.
+# excerpts), median wall time ratio per milestone. From M10 on, several audio
+# tracks run one after the other (D13: less CPU time, more wall time).
 MILESTONES = [
-    ("M5", "baseline"),            # FFmpeg's loudnorm via libavfilter in FastLoud
-    ("M7", "optimized engine"),    # NEON, prefix cache, thread pipeline
-    ("M8", "meter stage + replay"),
-    ("M9", "fewer copies"),
+    ("M5", "baseline"),               # FFmpeg's loudnorm via libavfilter in FastLoud
+    ("M7", "optimized\nengine"),      # NEON, prefix cache, thread pipeline
+    ("M8", "meter stage\n+ replay"),
+    ("M9", "fewer\ncopies"),
+    ("M11", "deferred\nwindows"),     # A1b, running 400 ms chains, D15
 ]
 SERIES = [
     # name, detail, factors per milestone
-    ("testmovie1", "1 track 5.1", [25.2 / 25.6, 24.57 / 3.57, 24.48 / 2.31, 25.90 / 2.255]),
-    ("testmovie2", "2 tracks 5.1", [26.7 / 26.6, 26.02 / 4.70, 26.16 / 3.78, 28.34 / 3.259]),
-    ("testmovie3", "2 tracks 5.1", [27.7 / 27.3, 26.50 / 4.74, 26.01 / 3.78, 26.05 / 3.485]),
+    ("testmovie1", "1 track 5.1", [25.2 / 25.6, 24.57 / 3.57, 24.48 / 2.31, 25.90 / 2.255, 25.165 / 1.855]),
+    ("testmovie2", "2 tracks 5.1", [26.7 / 26.6, 26.02 / 4.70, 26.16 / 3.78, 28.34 / 3.259, 27.168 / 3.231]),
+    ("testmovie3", "2 tracks 5.1", [27.7 / 27.3, 26.50 / 4.74, 26.01 / 3.78, 26.05 / 3.485, 26.898 / 3.389]),
 ]
-# M9 wall time (s) and CPU time (s), FFmpeg CLI vs FastLoud
+# M11 wall time (s), FFmpeg CLI vs FastLoud
 WALL = [
-    ("testmovie1", "1 track 5.1", 25.90, 2.255),
-    ("testmovie2", "2 tracks 5.1", 28.34, 3.259),
-    ("testmovie3", "2 tracks 5.1", 26.05, 3.485),
+    ("testmovie1", "1 track 5.1", 25.165, 1.855),
+    ("testmovie2", "2 tracks 5.1", 27.168, 3.231),
+    ("testmovie3", "2 tracks 5.1", 26.898, 3.389),
 ]
+# M11 CPU time, FFmpeg CLI / FastLoud: 26.4/6.47, 57.1/13.20, 56.5/13.30
+CPU_LESS = "4.1–4.3×"
 # Readme §10 development order: status done / active / next / open
 STAGES = [
     ("Base program", "done"),
@@ -44,8 +48,8 @@ STAGES = [
     ("Bit-identical engine", "done"),
     ("Memory & CPU", "active"),
     ("SIMD & threads", "active"),
-    ("GPU", "next"),
-    ("Backend selection", "open"),
+    ("GPU (evaluated)", "done"),   # D14: measured, not in the default path
+    ("Backend selection", "next"),
     ("End to end", "open"),
     ("Builds & docs", "open"),
 ]
@@ -88,7 +92,7 @@ def render(t):
     lo = min(s[2][-1] for s in SERIES)
     a('<title id="t">FastLoud vs. FFmpeg loudnorm: progress</title>')
     a(f'<desc id="d">End to end {fmt(lo)} to {fmt(best)} times faster than the FFmpeg CLI with '
-      f'bit-identical output; speed-up per milestone M5 to M9 and development stages.</desc>')
+      f'bit-identical output; speed-up per milestone M5 to M11 and development stages.</desc>')
     a(f'<rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="16" fill="{t["bg"]}" stroke="{t["border"]}"/>')
 
     # header
@@ -99,7 +103,7 @@ def render(t):
     # KPI tiles
     tiles = [
         (f"{fmt(lo)}–{fmt(best)}×", "faster end to end than the FFmpeg CLI"),
-        ("2.7–3.7×", "less CPU time than the FFmpeg CLI"),
+        (CPU_LESS, "less CPU time than the FFmpeg CLI"),
         (None, "3 full films · 8 clip checks · 119 edge cases"),
     ]
     tw = (W - 64 - 32) / 3
@@ -119,12 +123,12 @@ def render(t):
     # --- left: speed-up per milestone
     px0, px1, py0, py1 = 78, 396, 238, 446
     a(f'<text x="32" y="216" font-size="15" font-weight="600" fill="{t["ink"]}">Speed-up vs. FFmpeg CLI by milestone</text>')
-    ymax = 12.0
+    ymax = 15.0
     def Y(v):
         return py1 - (v / ymax) * (py1 - py0)
     def X(i):
         return px0 + i * (px1 - px0) / (len(MILESTONES) - 1)
-    for g in (0, 3, 6, 9, 12):
+    for g in (0, 3, 6, 9, 12, 15):
         y = Y(g)
         a(f'<line x1="{px0-8}" x2="{px1+8}" y1="{y:.1f}" y2="{y:.1f}" stroke="{t["grid"] if g else t["axis"]}" stroke-width="1"/>')
         a(f'<text x="{px0-16}" y="{y+4:.1f}" font-size="12" text-anchor="end" fill="{t["muted"]}">{g}×</text>')
@@ -135,7 +139,8 @@ def render(t):
     for i, (m, sub) in enumerate(MILESTONES):
         x = X(i)
         a(f'<text x="{x:.1f}" y="{py1+22}" font-size="12" font-weight="600" text-anchor="middle" fill="{t["ink2"]}">{m}</text>')
-        a(f'<text x="{x:.1f}" y="{py1+38}" font-size="11" text-anchor="middle" fill="{t["muted"]}">{esc(sub)}</text>')
+        for j, ln in enumerate(sub.split("\n")):
+            a(f'<text x="{x:.1f}" y="{py1+38+j*13}" font-size="11" text-anchor="middle" fill="{t["muted"]}">{esc(ln)}</text>')
     dashes = ["", ' stroke-dasharray="2 4"', ' stroke-dasharray="10 5"']
     markers = ["circle", "triangle", "square"]
     for k, (name, detail, vals) in enumerate(SERIES):
@@ -165,7 +170,7 @@ def render(t):
 
     # --- right: wall time per excerpt
     rx0 = 528
-    a(f'<text x="{rx0}" y="216" font-size="15" font-weight="600" fill="{t["ink"]}">Wall time per 120 s excerpt (M9)</text>')
+    a(f'<text x="{rx0}" y="216" font-size="15" font-weight="600" fill="{t["ink"]}">Wall time per 120 s excerpt (M11)</text>')
     bx0, bw = rx0 + 4, 300.0
     smax = 30.0
     for i, (name, detail, ff, fl) in enumerate(WALL):
@@ -224,8 +229,8 @@ def render(t):
         for j, ln in enumerate(lines[:2]):
             a(f'<text x="{x+9:.1f}" y="{y+38+j*13}" font-size="11" fill="{ink}">{esc(ln)}</text>')
 
-    a(f'<text x="32" y="{H-14}" font-size="11" fill="{t["muted"]}">Medians of 3 runs after 1 warm-up; Apple M1 (4P+4E), FFmpeg 9.0.2. '
-      f'Raw data and method: docs/measurements.md (M5–M9).</text>')
+    a(f'<text x="32" y="{H-14}" font-size="11" fill="{t["muted"]}">Medians of 3 runs after 1 warm-up; Apple M1 (4P+4E), FFmpeg 9.0.2; '
+      f'tracks one after the other from M10. Raw data and method: docs/measurements.md (M5–M11).</text>')
     a("</svg>")
     return "\n".join(o) + "\n"
 

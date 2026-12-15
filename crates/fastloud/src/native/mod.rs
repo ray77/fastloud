@@ -35,6 +35,28 @@ pub trait Ebur128Api: Sized {
     fn loudness_range(&mut self, out: &mut f64) -> i32;
     fn relative_threshold(&mut self, out: &mut f64) -> i32;
     fn sample_peak(&mut self, channel_number: u32, out: &mut f64) -> i32;
+
+    /// Deferred queries (docs/optimization-plan.md, A1b): with `on`, answers
+    /// to [`Ebur128Api::queue_shortterm`] / [`Ebur128Api::queue_range`] arrive
+    /// later through [`Ebur128Api::pop_answer`], in issue order, with the
+    /// values the eager calls would have returned at issue time (`None`:
+    /// error, output untouched). Returns whether the mode is active; an
+    /// implementation without it returns `false` and is queried eagerly.
+    fn set_deferred(&mut self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
+    fn queue_shortterm(&mut self) {
+        unimplemented!("deferred queries are not supported")
+    }
+    fn queue_range(&mut self) {
+        unimplemented!("deferred queries are not supported")
+    }
+    fn pop_answer(&mut self) -> Option<Option<f64>> {
+        None
+    }
+    /// Completes all queued queries now.
+    fn flush_deferred(&mut self) {}
 }
 
 /// `FF_EBUR128_MODE_*` (libavfilter/ebur128.h).

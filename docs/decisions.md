@@ -74,6 +74,14 @@ Bekannte Abweichungen vom CLI (bewusst, ohne Einfluss auf die Vergleichsfälle):
 * Formatwechsel mitten im Stream ⇒ Fehler (CLI baut den Graphen neu auf und verliert dabei den loudnorm-Zustand).
 * Downmix-Side-Data wird nicht an `abuffer` übergeben; relevant nur bei Kanal-Remix, den FastLoud nicht macht.
 
+Bekannte, noch offene Abweichung (gefunden 2026-12-15, nicht untersucht):
+* Endet eine Audiospur deutlich vor den übrigen Streams (Testdatei `work/clips/testmovie2-ashort.mkv`:
+  Spur a:0 nach 60 s abgeschnitten, Video 126 s), schlägt in ffref (2 Pässe) die Prüfung
+  `audio packet timestamps` fehl (pts/dts/Dauer der Audiopakete in Dateireihenfolge), und die
+  FFmpeg-CLI schreibt für die gekürzte Spur kein Kanal-Layout (`channel_layout` leer statt
+  `5.1(side)`). PCM, Statistik und Paketdaten aller Streams sind identisch. Tritt schon mit dem
+  Stand vor A1b auf (`fd3e212`, `3c32a05`), ist also keine Folge von D15.
+
 Fälle, in denen schon das CLI scheitert und FastLoud identisch scheitert (gewollt, 1:1):
 * Eingang < 3 s mit FLAC: loudnorm gibt alles als ein Frame aus, FLAC lehnt die Blockgröße ab.
 * Two-Pass mit gemessener Lautheit > 0 LUFS: `measured_I` liegt außerhalb [-99, 0].
@@ -163,3 +171,50 @@ seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheid
 * D12 je Spur: eine Abweichung beim Abspielen wiederholt nur den betroffenen Lauf.
 * Nebenbei behoben: bei `--audio` mit absteigender Reihenfolge (z. B. `1,0`) gingen die Pakete im
   parallelen Pass 2 an den falschen Worker.
+
+## D14 – Kein GPU-Teil im Standardpfad (Stufe 7) (2026-12-15)
+* Machbarkeitstest nach A1b (Entscheidung 2026-12-14), gemessen in M11 (Feature `gpu-probe`,
+  `native/resample/gpu_probe.rs`, Metal). Im strikten Pfad kommt nur der Aufwärts-Resampler
+  48 → 192 kHz in Frage: FFmpeg rechnet ihn in float32, alles andere (K-Filter, Summen, loudnorm,
+  Limiter, Abwärts-Resampler) in double, und Apple-GPUs haben kein FP64.
+* Ergebnis Resampler: auf echtem Audio bitgleich; Metal setzt fp32-Subnormale auf 0, also nur mit
+  Eingangsprüfung und Rückfall auf die CPU einsetzbar. Der Kern ist 12× schneller als ein NEON-Thread,
+  aber ein Dispatch je Frame kostet 215–224 µs und ist damit langsamer als die CPU; schneller erst ab
+  ~8 Frames (0,26 s Audio) je Dispatch, gut ab 64 (2 s). Das verlängert Pufferung und Latenz der
+  Pipeline wie A1b.
+* Gewicht: Der Resampler-Thread ist zu 82 % belegt, der kritische Pfad ist der loudnorm-Thread
+  (99,6 %, M11). Eine GPU würde die Wandzeit darum nicht verkürzen; sie spart höchstens die CPU-Zeit
+  des Aufwärts-Resamplers (je Spur in beiden Pässen, 0,50 s je 120 s; ~15 % der e2e-CPU-Zeit), abzüglich
+  Kopien und Prüfung, und bindet Metal-Code nur für macOS.
+* Peak-Suche (`detect_peak`, 31 % des loudnorm-Threads) ist ordnungsunabhängig, aber mit dem
+  Limiter-Zustand verzahnt und je 100-ms-Frame aufgerufen; nicht auf der GPU gemessen. Zuerst der
+  SIMD-Vorfilter auf der CPU (Plan #7, Klasse A ohne Rückfallpfad).
+* Frage (b), nicht-strikter float32-Pfad: nicht gebaut. Er wiche von FFmpeg ab und gehört zu Klasse C
+  (Plan §5); erst bei einem nicht-strikten Modus wieder.
+* Entscheidung: kein GPU-Teil im Standard- und strikten Pfad. Die Probe bleibt als Feature `gpu-probe`
+  (macOS, nicht im Standard-Build, ignorierter Test) zum Wiederholen. Wiedervorlage, wenn der
+  Aufwärts-Resampler zum kritischen Pfad wird: dann zuerst die CPU-Variante (Plan #6, Kanäle auf zwei
+  Threads, bitgleich ohne Prüfung) messen, danach GPU mit Stapeln ≥ 64 Frames und Subnormal-Prüfung.
+  Stufe 7 ist damit abgeschlossen.
+
+## D15 – Schubweise Stufen: Warteschlange nach Samples, Rückhalt im Muxer (2026-12-15)
+* Mit A1b gibt der Eingangsmesser seine Frames schubweise frei (je Ringumlauf, ~3 s Audio). Hinter
+  der Warteschlange von 4 Frames wartete er nach jedem Schub auf loudnorm, die Stufen liefen
+  abwechselnd statt nebeneinander: A1b sparte 10–12 % CPU-Zeit, kostete aber 6–9 % Wandzeit (M11).
+* Eine Stufe kann statt einer Frame- eine Sample-Grenze für ihre Ausgangswarteschlange verlangen
+  (`Stage::out_budget`, `chain/pipe.rs`). Ein Frame passt immer in eine leere Warteschlange; ein
+  wartender Sender wird frei, sobald der Empfänger weg ist. Der verzögerte Eingangsmesser nutzt
+  720 000 Samples (ein Ringumlauf bei 192 kHz plus ein Viertel). Nur Ablaufsteuerung, keine Rechnung
+  geändert.
+* Folge: Das Live-Audio hinkte dem Demuxer nun bis ~13 s hinterher (vorher ~9 s). libavformat
+  (`av_interleaved_write_frame`) wartet auf ein Paket jedes Streams nur, bis die gepufferten Pakete
+  `max_interleave_delta` (10 s) überspannen, und schreibt dann das älteste trotzdem. Die Reihenfolge
+  der Pakete im Container hing damit vom Timing ab (2 Ausschnitt-Prüfungen MISMATCH, Reihenfolge von
+  Lauf zu Lauf verschieden; PCM und Paketdaten gleich).
+* Darum hält der Mux-Thread kopierte und gespoolte Pakete zurück (`Holdback`, `pipeline.rs`), bis
+  jede in diesem Lauf kodierte Spur ihren Zeitpunkt erreicht hat (dts, sonst pts, `av_compare_ts`)
+  oder fertig ist. libavformat bekommt so jedes Mal die reine dts-Reihenfolge wie bei der FFmpeg-CLI,
+  deren Audio deutlich weniger als 10 s hinterherhinkt. Geprüft: 4 Läufe mit gleicher
+  Paketreihenfolge, gleich dem Stand vor A1b und der FFmpeg-CLI (Abnahme `b8c481d`).
+* Kosten: Speicher für bis zu einen Ringumlauf 192-kHz-Frames je Spur und für die zurückgehaltenen
+  Video-/Untertitelpakete der Verzögerung (M11).

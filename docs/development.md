@@ -11,8 +11,9 @@ Messwerte: [`measurements.md`](measurements.md). CLI-Referenzanalyse: [`ffmpeg-c
 | 2. Referenztests und Benchmark-Tools | **fertig** – `scripts/ffref.py`, `scripts/synth.py`, `pcmdiff`, `fastloud benchmark`, `scripts/bench.py`, `scripts/profile.py`, `scripts/build-ffmpeg.sh` |
 | 3. Flaschenhalsanalyse | **fertig** – Profil mit Symbolen (M5), Rechenmodell `docs/loudnorm-algorithm.md`, Recherche `docs/prior-art.md`, Plan `docs/optimization-plan.md` |
 | 4. Eigene bitidentische Engine | **fertig** – `--backend native` (D11): Rust-Ports von ebur128, loudnorm (+ libavfilter-Framing) und aresample/swresample; 78 Differenztests gegen den C-Code; ffref identisch auf 3 Ausschnitten (dynamisch, linear, 1 Pass), allen 39 synthetischen Fällen und allen drei ganzen Filmen (M6) |
-| 5. Optimierungen | **erster Durchgang fertig** – NEON-Resampler, ebur128 mit Kanal-Lanes und 3-s-Präfix-Cache, Thread-Pipeline mit `r128_out`-Worker; bitidentisch auf Ausschnitten, Suite und ganzen Filmen; Kette 7,3× schneller als `reference`, e2e 5,5–6,9× schneller als die FFmpeg-CLI (M7). `auto` = `native` (D11). Danach `r128_in` als eigene Stufe (A1) und Pass-2-Abspielen der Eingangsmessung (D12): Kette 9,8× schneller als `reference`, e2e 6,9–10,6× schneller als die FFmpeg-CLI (M8). Kopien und Pufferwechsel abgebaut (B1): Kette 10,7–11,5× schneller als `reference`, e2e 7,5–11,5× schneller als die FFmpeg-CLI (M9). Offen: verschränkte Fenstersummen (A1b), Limiter |
-| 6.–10. | offen – SIMD-Restarbeiten, GPU (zurückgestellt), Backend-Auswahl, Builds, Doku |
+| 5. Optimierungen | **erster Durchgang fertig** – NEON-Resampler, ebur128 mit Kanal-Lanes und 3-s-Präfix-Cache, Thread-Pipeline mit `r128_out`-Worker; bitidentisch auf Ausschnitten, Suite und ganzen Filmen; Kette 7,3× schneller als `reference`, e2e 5,5–6,9× schneller als die FFmpeg-CLI (M7). `auto` = `native` (D11). Danach `r128_in` als eigene Stufe (A1) und Pass-2-Abspielen der Eingangsmessung (D12): Kette 9,8× schneller als `reference`, e2e 6,9–10,6× schneller als die FFmpeg-CLI (M8). Kopien und Pufferwechsel abgebaut (B1): Kette 10,7–11,5× schneller als `reference`, e2e 7,5–11,5× schneller als die FFmpeg-CLI (M9). Spur für Spur als Standard (D13, M10). Verzögerte, verschränkte Fensterabfragen (A1b), laufende 400-ms-Ketten, Warteschlange nach Samples und Rückhalt im Muxer (D15): Kette 15,8–16,0× schneller als `reference`, e2e 7,9–13,6× schneller als die FFmpeg-CLI bei 4,1–4,3× weniger CPU-Zeit (M11). Offen: Gain-Schleife, Peak-Suche, Limiter (#7) |
+| 7. GPU | **geprüft** – Machbarkeitstest gemessen (M11): kein GPU-Teil im Standardpfad (D14); Probe als Feature `gpu-probe` (macOS) |
+| 6., 8.–10. | offen – SIMD-Restarbeiten, Backend-Auswahl, Builds, Doku |
 
 ## Voraussetzungen
 
@@ -62,10 +63,13 @@ Backends (`--backend`, für `normalize`, `analyze`, `pcm`, `benchmark`): `refere
 über libavfilter, `native` = eigene bitidentische Engine (D11), `auto` (Standard) = `native`.
 `FASTLOUD_THREADS=0` schaltet die Threads der nativen Kette ab (Ausgabe identisch, langsamer).
 `FASTLOUD_REPLAY=0` schaltet das Abspielen der Eingangsmessung von Pass 1 in Pass 2 ab (D12; Ausgabe identisch, langsamer).
+`FASTLOUD_DEFER=0` schaltet die verzögerten 3-s-Fensterabfragen im Eingangsmesser ab (A1b; Ausgabe identisch, langsamer).
 Mehrere Audiospuren laufen standardmäßig nacheinander (`--tracks sequential`, D13: weniger CPU-Zeit,
 Zwischenspeicher neben der Ausgabedatei); `--tracks parallel` verarbeitet alle gleichzeitig.
 `native-cref` (nur mit `cargo build --features fastloud-cli/cref`) ist ein Diagnose-Backend: eigener
 loudnorm über FFmpegs kompiliertem ebur128, Konvertierung durch libavfilter.
+GPU-Machbarkeitstest (D14, nur macOS, nicht im Standard-Build):
+`cargo test --release -p fastloud --features gpu-probe gpu_probe -- --ignored --nocapture`.
 
 Standardwerte der Zielparameter = loudnorm-Standardwerte (`I=-24`, `LRA=7`, `TP=-2`).
 `--json` liefert einen maschinenlesbaren Bericht (Statistiken je Pass und Spur, Laufzeiten, PCM-Hash).

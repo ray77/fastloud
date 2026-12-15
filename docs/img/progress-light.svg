@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
 <title id="t">FastLoud vs. FFmpeg loudnorm: progress</title>
-<desc id="d">End to end 7.5 to 11.5 times faster than the FFmpeg CLI with bit-identical output; speed-up per milestone M5 to M9 and development stages.</desc>
+<desc id="d">End to end 7.9 to 13.6 times faster than the FFmpeg CLI with bit-identical output; speed-up per milestone M5 to M11 and development stages.</desc>
 <rect x="0.5" y="0.5" width="959" height="639" rx="16" fill="#ffffff" stroke="#d0d7de"/>
 <text x="32" y="50" font-size="24" font-weight="600" fill="#1f2328">FastLoud vs. FFmpeg loudnorm</text>
-<text x="32" y="74" font-size="13" fill="#59636e">Progress as of 2026-12-14 · Apple M1 · 120 s excerpts of three films · 2 passes incl. re-encode · same output, bit for bit</text>
+<text x="32" y="74" font-size="13" fill="#59636e">Progress as of 2026-12-15 · Apple M1 · 120 s excerpts of three films · 2 passes incl. re-encode · same output, bit for bit</text>
 <rect x="32.0" y="96" width="288.0" height="84" rx="10" fill="#f6f8fa"/>
-<text x="54.0" y="143" font-size="30" font-weight="600" fill="#1f2328">7.5–11.5×</text>
+<text x="54.0" y="143" font-size="30" font-weight="600" fill="#1f2328">7.9–13.6×</text>
 <text x="54.0" y="166" font-size="13" fill="#59636e">faster end to end than the FFmpeg CLI</text>
 <rect x="336.0" y="96" width="288.0" height="84" rx="10" fill="#f6f8fa"/>
-<text x="358.0" y="143" font-size="30" font-weight="600" fill="#1f2328">2.7–3.7×</text>
+<text x="358.0" y="143" font-size="30" font-weight="600" fill="#1f2328">4.1–4.3×</text>
 <text x="358.0" y="166" font-size="13" fill="#59636e">less CPU time than the FFmpeg CLI</text>
 <rect x="640.0" y="96" width="288.0" height="84" rx="10" fill="#f6f8fa"/>
 <circle cx="674.0" cy="133" r="13" fill="#1a7f37"/>
@@ -18,61 +18,72 @@
 <text x="32" y="216" font-size="15" font-weight="600" fill="#1f2328">Speed-up vs. FFmpeg CLI by milestone</text>
 <line x1="70" x2="404" y1="446.0" y2="446.0" stroke="#c2c8cf" stroke-width="1"/>
 <text x="62" y="450.0" font-size="12" text-anchor="end" fill="#818b98">0×</text>
-<line x1="70" x2="404" y1="394.0" y2="394.0" stroke="#e6e8eb" stroke-width="1"/>
-<text x="62" y="398.0" font-size="12" text-anchor="end" fill="#818b98">3×</text>
-<line x1="70" x2="404" y1="342.0" y2="342.0" stroke="#e6e8eb" stroke-width="1"/>
-<text x="62" y="346.0" font-size="12" text-anchor="end" fill="#818b98">6×</text>
-<line x1="70" x2="404" y1="290.0" y2="290.0" stroke="#e6e8eb" stroke-width="1"/>
-<text x="62" y="294.0" font-size="12" text-anchor="end" fill="#818b98">9×</text>
+<line x1="70" x2="404" y1="404.4" y2="404.4" stroke="#e6e8eb" stroke-width="1"/>
+<text x="62" y="408.4" font-size="12" text-anchor="end" fill="#818b98">3×</text>
+<line x1="70" x2="404" y1="362.8" y2="362.8" stroke="#e6e8eb" stroke-width="1"/>
+<text x="62" y="366.8" font-size="12" text-anchor="end" fill="#818b98">6×</text>
+<line x1="70" x2="404" y1="321.2" y2="321.2" stroke="#e6e8eb" stroke-width="1"/>
+<text x="62" y="325.2" font-size="12" text-anchor="end" fill="#818b98">9×</text>
+<line x1="70" x2="404" y1="279.6" y2="279.6" stroke="#e6e8eb" stroke-width="1"/>
+<text x="62" y="283.6" font-size="12" text-anchor="end" fill="#818b98">12×</text>
 <line x1="70" x2="404" y1="238.0" y2="238.0" stroke="#e6e8eb" stroke-width="1"/>
-<text x="62" y="242.0" font-size="12" text-anchor="end" fill="#818b98">12×</text>
-<line x1="70" x2="404" y1="428.7" y2="428.7" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="6 4"/>
-<text x="108" y="421.7" font-size="11" fill="#59636e">FFmpeg CLI = 1×</text>
+<text x="62" y="242.0" font-size="12" text-anchor="end" fill="#818b98">15×</text>
+<line x1="70" x2="404" y1="432.1" y2="432.1" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="108" y="425.1" font-size="11" fill="#59636e">FFmpeg CLI = 1×</text>
 <text x="78.0" y="468" font-size="12" font-weight="600" text-anchor="middle" fill="#59636e">M5</text>
 <text x="78.0" y="484" font-size="11" text-anchor="middle" fill="#818b98">baseline</text>
-<text x="184.0" y="468" font-size="12" font-weight="600" text-anchor="middle" fill="#59636e">M7</text>
-<text x="184.0" y="484" font-size="11" text-anchor="middle" fill="#818b98">optimized engine</text>
-<text x="290.0" y="468" font-size="12" font-weight="600" text-anchor="middle" fill="#59636e">M8</text>
-<text x="290.0" y="484" font-size="11" text-anchor="middle" fill="#818b98">meter stage + replay</text>
-<text x="396.0" y="468" font-size="12" font-weight="600" text-anchor="middle" fill="#59636e">M9</text>
-<text x="396.0" y="484" font-size="11" text-anchor="middle" fill="#818b98">fewer copies</text>
-<polyline points="78.0,428.9 184.0,326.7 290.0,262.3 396.0,246.9" fill="none" stroke="#257de0" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="78.0" cy="428.9" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="184.0" cy="326.7" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="290.0" cy="262.3" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="396.0" cy="246.9" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<polyline points="78.0,428.6 184.0,350.0 290.0,326.0 396.0,295.3" fill="none" stroke="#f47230" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2 4"/>
-<path d="M78.0 422.6 L84.0 433.1 L72.0 433.1 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
-<path d="M184.0 344.0 L190.0 354.5 L178.0 354.5 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
-<path d="M290.0 320.0 L296.0 330.5 L284.0 330.5 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
-<path d="M396.0 289.3 L402.0 299.8 L390.0 299.8 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
-<polyline points="78.0,428.4 184.0,349.1 290.0,326.7 396.0,316.4" fill="none" stroke="#00a37f" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 5"/>
-<rect x="73.0" y="423.4" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
-<rect x="179.0" y="344.1" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
-<rect x="285.0" y="321.7" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
-<rect x="391.0" y="311.4" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
-<text x="414" y="247.9" font-size="16" font-weight="600" fill="#1f2328">11.5×</text>
-<text x="414" y="262.9" font-size="11" fill="#59636e">testmovie1 · 1 track 5.1</text>
-<text x="414" y="296.3" font-size="16" font-weight="600" fill="#1f2328">8.7×</text>
-<text x="414" y="311.3" font-size="11" fill="#59636e">testmovie2 · 2 tracks 5.1</text>
-<text x="414" y="336.3" font-size="16" font-weight="600" fill="#1f2328">7.5×</text>
-<text x="414" y="351.3" font-size="11" fill="#59636e">testmovie3 · 2 tracks 5.1</text>
-<text x="528" y="216" font-size="15" font-weight="600" fill="#1f2328">Wall time per 120 s excerpt (M9)</text>
+<text x="157.5" y="468" font-size="12" font-weight="600" text-anchor="middle" fill="#59636e">M7</text>
+<text x="157.5" y="484" font-size="11" text-anchor="middle" fill="#818b98">optimized</text>
+<text x="157.5" y="497" font-size="11" text-anchor="middle" fill="#818b98">engine</text>
+<text x="237.0" y="468" font-size="12" font-weight="600" text-anchor="middle" fill="#59636e">M8</text>
+<text x="237.0" y="484" font-size="11" text-anchor="middle" fill="#818b98">meter stage</text>
+<text x="237.0" y="497" font-size="11" text-anchor="middle" fill="#818b98">+ replay</text>
+<text x="316.5" y="468" font-size="12" font-weight="600" text-anchor="middle" fill="#59636e">M9</text>
+<text x="316.5" y="484" font-size="11" text-anchor="middle" fill="#818b98">fewer</text>
+<text x="316.5" y="497" font-size="11" text-anchor="middle" fill="#818b98">copies</text>
+<text x="396.0" y="468" font-size="12" font-weight="600" text-anchor="middle" fill="#59636e">M11</text>
+<text x="396.0" y="484" font-size="11" text-anchor="middle" fill="#818b98">deferred</text>
+<text x="396.0" y="497" font-size="11" text-anchor="middle" fill="#818b98">windows</text>
+<polyline points="78.0,432.4 157.5,350.6 237.0,299.0 316.5,286.7 396.0,257.9" fill="none" stroke="#257de0" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="78.0" cy="432.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="157.5" cy="350.6" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="237.0" cy="299.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="316.5" cy="286.7" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="396.0" cy="257.9" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<polyline points="78.0,432.1 157.5,369.2 237.0,350.0 316.5,325.4 396.0,329.4" fill="none" stroke="#f47230" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2 4"/>
+<path d="M78.0 426.1 L84.0 436.6 L72.0 436.6 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+<path d="M157.5 363.2 L163.5 373.7 L151.5 373.7 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+<path d="M237.0 344.0 L243.0 354.5 L231.0 354.5 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+<path d="M316.5 319.4 L322.5 329.9 L310.5 329.9 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+<path d="M396.0 323.4 L402.0 333.9 L390.0 333.9 Z" fill="#f47230" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+<polyline points="78.0,431.9 157.5,368.5 237.0,350.6 316.5,342.3 396.0,335.9" fill="none" stroke="#00a37f" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 5"/>
+<rect x="73.0" y="426.9" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
+<rect x="152.5" y="363.5" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
+<rect x="232.0" y="345.6" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
+<rect x="311.5" y="337.3" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
+<rect x="391.0" y="330.9" width="10" height="10" rx="1.5" fill="#00a37f" stroke="#ffffff" stroke-width="2"/>
+<text x="414" y="258.9" font-size="16" font-weight="600" fill="#1f2328">13.6×</text>
+<text x="414" y="273.9" font-size="11" fill="#59636e">testmovie1 · 1 track 5.1</text>
+<text x="414" y="330.4" font-size="16" font-weight="600" fill="#1f2328">8.4×</text>
+<text x="414" y="345.4" font-size="11" fill="#59636e">testmovie2 · 2 tracks 5.1</text>
+<text x="414" y="370.4" font-size="16" font-weight="600" fill="#1f2328">7.9×</text>
+<text x="414" y="385.4" font-size="11" fill="#59636e">testmovie3 · 2 tracks 5.1</text>
+<text x="528" y="216" font-size="15" font-weight="600" fill="#1f2328">Wall time per 120 s excerpt (M11)</text>
 <text x="532" y="246" font-size="12" fill="#59636e"><tspan font-weight="600" fill="#1f2328">testmovie1</tspan> · 1 track 5.1</text>
-<rect x="532" y="254" width="259.0" height="16" rx="4" fill="#8c959f"/>
-<text x="799.0" y="267" font-size="12" fill="#59636e">25.9 s</text>
-<rect x="532" y="274" width="22.5" height="16" rx="4" fill="#257de0"/>
-<text x="562.5" y="287" font-size="12" fill="#1f2328"><tspan font-weight="600">2.26 s</tspan><tspan dx="9" fill="#59636e">·</tspan><tspan dx="9" fill="#59636e">11.5× faster</tspan></text>
+<rect x="532" y="254" width="251.7" height="16" rx="4" fill="#8c959f"/>
+<text x="791.6" y="267" font-size="12" fill="#59636e">25.2 s</text>
+<rect x="532" y="274" width="18.6" height="16" rx="4" fill="#257de0"/>
+<text x="558.5" y="287" font-size="12" fill="#1f2328"><tspan font-weight="600">1.86 s</tspan><tspan dx="9" fill="#59636e">·</tspan><tspan dx="9" fill="#59636e">13.6× faster</tspan></text>
 <text x="532" y="312" font-size="12" fill="#59636e"><tspan font-weight="600" fill="#1f2328">testmovie2</tspan> · 2 tracks 5.1</text>
-<rect x="532" y="320" width="283.4" height="16" rx="4" fill="#8c959f"/>
-<text x="823.4" y="333" font-size="12" fill="#59636e">28.3 s</text>
-<rect x="532" y="340" width="32.6" height="16" rx="4" fill="#257de0"/>
-<text x="572.6" y="353" font-size="12" fill="#1f2328"><tspan font-weight="600">3.26 s</tspan><tspan dx="9" fill="#59636e">·</tspan><tspan dx="9" fill="#59636e">8.7× faster</tspan></text>
+<rect x="532" y="320" width="271.7" height="16" rx="4" fill="#8c959f"/>
+<text x="811.7" y="333" font-size="12" fill="#59636e">27.2 s</text>
+<rect x="532" y="340" width="32.3" height="16" rx="4" fill="#257de0"/>
+<text x="572.3" y="353" font-size="12" fill="#1f2328"><tspan font-weight="600">3.23 s</tspan><tspan dx="9" fill="#59636e">·</tspan><tspan dx="9" fill="#59636e">8.4× faster</tspan></text>
 <text x="532" y="378" font-size="12" fill="#59636e"><tspan font-weight="600" fill="#1f2328">testmovie3</tspan> · 2 tracks 5.1</text>
-<rect x="532" y="386" width="260.5" height="16" rx="4" fill="#8c959f"/>
-<text x="800.5" y="399" font-size="12" fill="#59636e">26.1 s</text>
-<rect x="532" y="406" width="34.9" height="16" rx="4" fill="#257de0"/>
-<text x="574.9" y="419" font-size="12" fill="#1f2328"><tspan font-weight="600">3.49 s</tspan><tspan dx="9" fill="#59636e">·</tspan><tspan dx="9" fill="#59636e">7.5× faster</tspan></text>
+<rect x="532" y="386" width="269.0" height="16" rx="4" fill="#8c959f"/>
+<text x="809.0" y="399" font-size="12" fill="#59636e">26.9 s</text>
+<rect x="532" y="406" width="33.9" height="16" rx="4" fill="#257de0"/>
+<text x="573.9" y="419" font-size="12" fill="#1f2328"><tspan font-weight="600">3.39 s</tspan><tspan dx="9" fill="#59636e">·</tspan><tspan dx="9" fill="#59636e">7.9× faster</tspan></text>
 <rect x="532" y="443" width="10" height="10" rx="2" fill="#8c959f"/>
 <text x="548" y="452" font-size="12" fill="#59636e">FFmpeg CLI (loudnorm)</text>
 <rect x="702" y="443" width="10" height="10" rx="2" fill="#257de0"/>
@@ -124,16 +135,18 @@
 <text x="510.0" y="557" font-size="13" font-weight="600" fill="#1f2328">6</text>
 <text x="493.0" y="574" font-size="11" fill="#1f2328">SIMD &amp;</text>
 <text x="493.0" y="587" font-size="11" fill="#1f2328">threads</text>
-<rect x="574.4" y="536" width="82.4" height="58" rx="8" fill="#fff8c5" stroke="#9a6700" stroke-width="1"/>
-<circle cx="588.4" cy="552.0" r="6" fill="none" stroke="#9a6700" stroke-width="1.6"/>
-<circle cx="588.4" cy="552.0" r="2.4" fill="#9a6700"/>
+<rect x="574.4" y="536" width="82.4" height="58" rx="8" fill="#dafbe1" stroke="#1a7f37" stroke-width="1"/>
+<circle cx="588.4" cy="552.0" r="6" fill="#1a7f37"/>
+<path d="M585.4 552.0 l2.1 2.1 l3.9 -4.2" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="600.4" y="557" font-size="13" font-weight="600" fill="#1f2328">7</text>
 <text x="583.4" y="574" font-size="11" fill="#1f2328">GPU</text>
-<rect x="664.8" y="536" width="82.4" height="58" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1" stroke-dasharray="4 3"/>
-<circle cx="678.8" cy="552.0" r="6" fill="none" stroke="#818b98" stroke-width="1.4" stroke-dasharray="2 2"/>
-<text x="690.8" y="557" font-size="13" font-weight="600" fill="#59636e">8</text>
-<text x="673.8" y="574" font-size="11" fill="#59636e">Backend</text>
-<text x="673.8" y="587" font-size="11" fill="#59636e">selection</text>
+<text x="583.4" y="587" font-size="11" fill="#1f2328">(evaluated)</text>
+<rect x="664.8" y="536" width="82.4" height="58" rx="8" fill="#fff8c5" stroke="#9a6700" stroke-width="1"/>
+<circle cx="678.8" cy="552.0" r="6" fill="none" stroke="#9a6700" stroke-width="1.6"/>
+<circle cx="678.8" cy="552.0" r="2.4" fill="#9a6700"/>
+<text x="690.8" y="557" font-size="13" font-weight="600" fill="#1f2328">8</text>
+<text x="673.8" y="574" font-size="11" fill="#1f2328">Backend</text>
+<text x="673.8" y="587" font-size="11" fill="#1f2328">selection</text>
 <rect x="755.2" y="536" width="82.4" height="58" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1" stroke-dasharray="4 3"/>
 <circle cx="769.2" cy="552.0" r="6" fill="none" stroke="#818b98" stroke-width="1.4" stroke-dasharray="2 2"/>
 <text x="781.2" y="557" font-size="13" font-weight="600" fill="#59636e">9</text>
@@ -143,5 +156,5 @@
 <text x="871.6" y="557" font-size="13" font-weight="600" fill="#59636e">10</text>
 <text x="854.6" y="574" font-size="11" fill="#59636e">Builds &amp;</text>
 <text x="854.6" y="587" font-size="11" fill="#59636e">docs</text>
-<text x="32" y="626" font-size="11" fill="#818b98">Medians of 3 runs after 1 warm-up; Apple M1 (4P+4E), FFmpeg 9.0.2. Raw data and method: docs/measurements.md (M5–M9).</text>
+<text x="32" y="626" font-size="11" fill="#818b98">Medians of 3 runs after 1 warm-up; Apple M1 (4P+4E), FFmpeg 9.0.2; tracks one after the other from M10. Raw data and method: docs/measurements.md (M5–M11).</text>
 </svg>

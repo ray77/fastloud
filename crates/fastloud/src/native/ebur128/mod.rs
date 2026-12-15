@@ -34,6 +34,8 @@ use std::sync::OnceLock;
 
 use super::{Ebur128Api, libm};
 
+mod deferred;
+mod gating;
 mod kernels;
 use kernels::{FGroup, SumPlan};
 
@@ -229,6 +231,18 @@ pub struct Ebur128 {
     version: u64,
     /// Last short-term window: `(version, audio_data_index, frames_per_block, sum)`.
     memo: Option<(u64, usize, usize, f64)>,
+    /// Deferred short-term windows (A1b), off unless [`Ebur128::set_deferred`].
+    dq: deferred::Queue,
+    /// Running 400 ms gating-block chains (`gating.rs`).
+    rows: gating::Rows,
+    /// Gating-block energies in computation order (tests only).
+    #[cfg(test)]
+    gate_log: Vec<u64>,
+    /// Gating blocks taken from the running chains (tests only).
+    #[cfg(test)]
+    gate_hits: usize,
+    /// Use the running gating chains (tests switch them off to compare).
+    gate_rows: bool,
 }
 
 impl Ebur128 {
@@ -291,6 +305,13 @@ impl Ebur128 {
             tmp_acc: vec![0.0; channels as usize],
             version: 0,
             memo: None,
+            dq: deferred::Queue::default(),
+            rows: gating::Rows::default(),
+            #[cfg(test)]
+            gate_log: Vec::new(),
+            #[cfg(test)]
+            gate_hits: 0,
+            gate_rows: true,
         };
         this.update_plans();
         Some(this)
@@ -306,6 +327,8 @@ impl Ebur128 {
         self.pfx_acc.iter_mut().for_each(|x| *x = 0.0);
         self.version += 1;
         self.memo = None;
+        // a channel that becomes used is missing in the running gating chains
+        self.rows.clear();
     }
 
     /// `ff_ebur128_set_channel` (ebur128.c:445-457).
@@ -316,6 +339,8 @@ impl Ebur128 {
         if value == FF_EBUR128_DUAL_MONO && (self.channels != 1 || channel_number != 0) {
             return 1;
         }
+        // pending windows are weighted with the map they were queried under
+        self.flush_deferred();
         self.channel_map[channel_number as usize] = value;
         self.update_plans();
         0
@@ -327,10 +352,25 @@ impl Ebur128 {
     /// exactly like the C code (`srcs[c][src_index + i*stride]` with
     /// `srcs[c] = src + c`).
     fn filter(&mut self, src: &[f64], src_index: usize, frames: usize, stride: usize) {
+        self.filter_ring(src, src_index, frames, stride);
+        let ch = self.channels as usize;
+        let base = self.audio_data_index;
+        if frames > 0 && self.gate_rows && (self.mode & MODE_I) == MODE_I {
+            self.advance_gating(base / ch, base / ch + frames);
+        }
+    }
+
+    /// The body of `filter`: sample peaks and the K-filter into the ring.
+    fn filter_ring(&mut self, src: &[f64], src_index: usize, frames: usize, stride: usize) {
         let ch = self.channels as usize;
         let base = self.audio_data_index; // `audio_data = st->d->audio_data + audio_data_index`
 
         if frames > 0 {
+            // Deferred windows still need the old values of the slots about
+            // to be overwritten.
+            if self.dq.has_chains() {
+                self.advance_chains(base / ch, base / ch + frames);
+            }
             // The ring slots [base/ch, base/ch + frames) are rewritten: any
             // cached prefix reaching into them is stale.
             if base / ch < self.pfx_q {
@@ -454,6 +494,17 @@ impl Ebur128 {
     fn calc_gating_block(&mut self, frames_per_block: usize, optional_output: Option<&mut f64>) {
         let ch = self.channels as usize;
         let idx = self.audio_data_index;
+        if optional_output.is_none()
+            && let Some(sum) = self.take_gating(idx / ch, frames_per_block)
+        {
+            #[cfg(test)]
+            self.gate_log.push(sum.to_bits());
+            if sum >= self.tables.boundaries[0] {
+                let i = find_histogram_index(self.tables, sum);
+                self.block_energy_histogram[i] = self.block_energy_histogram[i].wrapping_add(1);
+            }
+            return;
+        }
         let sum = match (optional_output.is_some(), self.memo) {
             (true, Some((v, i, f, s)))
                 if v == self.version && i == idx && f == frames_per_block =>
@@ -468,6 +519,10 @@ impl Ebur128 {
                 s
             }
         };
+        #[cfg(test)]
+        if optional_output.is_none() {
+            self.gate_log.push(sum.to_bits());
+        }
         if let Some(out) = optional_output {
             *out = sum;
         } else if sum >= self.tables.boundaries[0] {
@@ -507,7 +562,14 @@ impl Ebur128 {
     fn window_sum(&mut self, frames_per_block: usize, ch: usize) -> f64 {
         let p = self.audio_data_index / ch;
         let mut tmp = std::mem::take(&mut self.tmp_acc);
-        if self.audio_data_index < frames_per_block * ch {
+        if p == 0
+            && frames_per_block == self.audio_data_frames
+            && self.pfx_q == self.audio_data_frames
+        {
+            // [0, 0) then [0, N): the whole ring from slot 0, which the prefix
+            // cache already holds (still valid: no slot was written since)
+            tmp.copy_from_slice(&self.pfx_acc);
+        } else if self.audio_data_index < frames_per_block * ch {
             // window wraps around the ring end
             self.extend_prefix(p);
             tmp.copy_from_slice(&self.pfx_acc);
@@ -539,6 +601,15 @@ impl Ebur128 {
                 &mut tmp,
             );
         }
+        let sum = self.weighted_sum(&tmp, frames_per_block);
+        self.tmp_acc = tmp;
+        sum
+    }
+
+    /// The tail of `ebur128_calc_gating_block` (ebur128.c:425-442): channel
+    /// weights, sum in channel order, division by the block length.
+    fn weighted_sum(&self, tmp: &[f64], frames_per_block: usize) -> f64 {
+        let ch = self.channels as usize;
         let mut sum = 0.0_f64;
         for c in 0..ch {
             if self.channel_map[c] == FF_EBUR128_UNUSED {
@@ -559,7 +630,6 @@ impl Ebur128 {
             }
             sum += channel_sum;
         }
-        self.tmp_acc = tmp;
         sum /= frames_per_block as f64;
         sum
     }
@@ -604,7 +674,9 @@ impl Ebur128 {
                         // If the interval does not fit the ring (impossible for
                         // window >= 3000) the C code skips the histogram update.
                         let mut st_energy = 0.0_f64;
-                        if self.energy_shortterm(&mut st_energy) == 0
+                        if self.dq.is_on() {
+                            self.defer_hist_add();
+                        } else if self.energy_shortterm(&mut st_energy) == 0
                             && st_energy >= self.tables.boundaries[0]
                         {
                             let idx = find_histogram_index(self.tables, st_energy);
@@ -667,6 +739,8 @@ impl Ebur128 {
 
     /// `ff_ebur128_loudness_range` (ebur128.c:708-711).
     pub fn loudness_range(&mut self, out: &mut f64) -> i32 {
+        // reads the short-term histogram: pending updates first
+        self.flush_deferred();
         loudness_range_multiple(&[Some(&*self)], out)
     }
 
@@ -895,6 +969,22 @@ impl Ebur128Api for Ebur128 {
     }
     fn sample_peak(&mut self, channel_number: u32, out: &mut f64) -> i32 {
         Ebur128::sample_peak(self, channel_number, out)
+    }
+    fn set_deferred(&mut self, on: bool) -> bool {
+        Ebur128::set_deferred(self, on);
+        on
+    }
+    fn queue_shortterm(&mut self) {
+        Ebur128::queue_shortterm(self)
+    }
+    fn queue_range(&mut self) {
+        Ebur128::queue_range(self)
+    }
+    fn pop_answer(&mut self) -> Option<Option<f64>> {
+        Ebur128::pop_answer(self)
+    }
+    fn flush_deferred(&mut self) {
+        Ebur128::flush_deferred(self)
     }
 }
 
