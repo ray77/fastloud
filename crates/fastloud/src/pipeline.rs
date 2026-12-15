@@ -35,6 +35,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use fastloud_ffi as ff;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -307,12 +308,17 @@ enum MuxMsg {
         out_index: usize,
         par: CodecParams,
         time_base: ff::AVRational,
+        /// Encoded in this pass (its packets come from an encoder thread,
+        /// behind the demuxer), not replayed from a spool.
+        live: bool,
     },
     Packet {
         out_index: usize,
         pkt: Packet,
         time_base: ff::AVRational,
     },
+    /// A live stream sent its last packet.
+    Done { out_index: usize },
 }
 
 enum Sink {
@@ -801,6 +807,12 @@ impl EncodeStage {
             self.frame(f, dec_bprs)?;
         }
         self.flush()?;
+        if self.encoder.is_some() {
+            // the muxer stops waiting for this stream; it may be gone already
+            let _ = self.tx.send(MuxMsg::Done {
+                out_index: self.out_index,
+            });
+        }
         Ok(match &self.encoder {
             Some(e) => unsafe {
                 (
@@ -830,6 +842,7 @@ impl EncodeStage {
                     out_index: self.out_index,
                     par: enc.params()?,
                     time_base: enc.time_base(),
+                    live: true,
                 })
                 .map_err(|_| Error::Cancelled)?;
             self.encoder = Some(enc);
@@ -1075,6 +1088,7 @@ fn run_demux(
                 out_index: f.out_index,
                 par,
                 time_base: f.time_base,
+                live: false,
             };
             let tx = mux_tx.as_ref().expect("spool feed without muxer");
             if tx.send(msg).is_err() {
@@ -1231,6 +1245,7 @@ fn run_spool(mut writer: SpoolWriter, rx: Receiver<MuxMsg>) -> Result<SpoolOut> 
                 }
                 writer.write(&pkt)?;
             }
+            MuxMsg::Done { .. } => {}
         }
     }
     writer.finish()?;
@@ -1239,42 +1254,212 @@ fn run_spool(mut writer: SpoolWriter, rx: Receiver<MuxMsg>) -> Result<SpoolOut> 
     out.ok_or(Error::Cancelled)
 }
 
+/// Packets the muxer has but does not pass on yet: those of the copied and
+/// spooled streams, until every live stream has caught up with them.
+///
+/// The demuxer runs ahead of the live (encoded) audio by everything buffered
+/// in the decoder, the loudnorm chain and the encoder. libavformat's
+/// interleaving waits for a packet of every stream, but only until the
+/// buffered packets span `max_interleave_delta` (10 s); then it writes the
+/// oldest anyway, and a later audio packet lands behind newer ones. Whether
+/// that happens would depend on buffer sizes and timing. Holding the other
+/// streams back here keeps the live audio level with them at the muxer
+/// input, so the container gets the plain dts order every time, like the
+/// ffmpeg CLI (whose audio lags by much less than 10 s).
+struct Holdback {
+    live: Vec<Live>,
+    held: VecDeque<(usize, Packet, ff::AVRational)>,
+}
+
+/// A stream encoded in this pass, as far as the muxer has seen it.
+struct Live {
+    out_index: usize,
+    /// Last time stamp (`None`: no packet yet).
+    last: Option<(i64, ff::AVRational)>,
+    done: bool,
+}
+
+impl Live {
+    fn new(out_index: usize) -> Self {
+        Live {
+            out_index,
+            last: None,
+            done: false,
+        }
+    }
+}
+
+fn packet_ts(p: &Packet) -> i64 {
+    if p.dts() != ff::AV_NOPTS_VALUE {
+        p.dts()
+    } else {
+        p.pts()
+    }
+}
+
+impl Holdback {
+    fn is_live(&self, out_index: usize) -> bool {
+        self.live.iter().any(|l| l.out_index == out_index)
+    }
+
+    /// Takes a packet; returns it when it can go to the muxer right away.
+    fn packet(
+        &mut self,
+        out_index: usize,
+        pkt: Packet,
+        tb: ff::AVRational,
+    ) -> Option<(usize, Packet, ff::AVRational)> {
+        if let Some(l) = self.live.iter_mut().find(|l| l.out_index == out_index) {
+            let ts = packet_ts(&pkt);
+            if ts != ff::AV_NOPTS_VALUE {
+                l.last = Some((ts, tb));
+            }
+            return Some((out_index, pkt, tb));
+        }
+        self.held.push_back((out_index, pkt, tb));
+        None
+    }
+
+    fn done(&mut self, out_index: usize) {
+        if let Some(l) = self.live.iter_mut().find(|l| l.out_index == out_index) {
+            l.done = true;
+        }
+    }
+
+    /// The next held packet every live stream has caught up with.
+    fn release(&mut self) -> Option<(usize, Packet, ff::AVRational)> {
+        let (_, p, tb) = self.held.front()?;
+        let ts = packet_ts(p);
+        let ready = ts == ff::AV_NOPTS_VALUE
+            || self.live.iter().all(|l| {
+                l.done
+                    || l.last.is_some_and(|(lts, ltb)| unsafe {
+                        ff::av_compare_ts(lts, ltb, ts, *tb) >= 0
+                    })
+            });
+        if ready { self.held.pop_front() } else { None }
+    }
+}
+
+#[cfg(test)]
+mod holdback_tests {
+    use super::*;
+
+    const MS: ff::AVRational = ff::AVRational { num: 1, den: 1000 };
+    const AUDIO: ff::AVRational = ff::AVRational { num: 1, den: 48000 };
+
+    fn pkt(dts: i64) -> Packet {
+        let mut p = Packet::new();
+        unsafe {
+            (*p.as_mut_ptr()).dts = dts;
+            (*p.as_mut_ptr()).pts = dts;
+        }
+        p
+    }
+
+    fn drain(hb: &mut Holdback) -> Vec<(usize, i64)> {
+        std::iter::from_fn(|| hb.release())
+            .map(|(i, p, _)| (i, p.dts()))
+            .collect()
+    }
+
+    #[test]
+    fn held_until_every_live_stream_caught_up() {
+        let mut hb = Holdback {
+            live: vec![Live::new(1), Live::new(2)],
+            held: VecDeque::new(),
+        };
+        // video (0) runs ahead; no time stamp goes out at once
+        assert!(hb.packet(0, pkt(ff::AV_NOPTS_VALUE), MS).is_none());
+        assert_eq!(drain(&mut hb), vec![(0, ff::AV_NOPTS_VALUE)]);
+        for t in [0, 40, 80, 120] {
+            assert!(hb.packet(0, pkt(t), MS).is_none());
+        }
+        assert!(drain(&mut hb).is_empty(), "no live stream has a packet yet");
+        // live packets pass straight through
+        assert!(hb.packet(1, pkt(48 * 90), AUDIO).is_some());
+        assert!(drain(&mut hb).is_empty(), "stream 2 still behind");
+        assert!(hb.packet(2, pkt(48 * 40), AUDIO).is_some());
+        assert_eq!(drain(&mut hb), vec![(0, 0), (0, 40)]);
+        assert!(hb.packet(2, pkt(48 * 200), AUDIO).is_some());
+        assert_eq!(drain(&mut hb), vec![(0, 80)]);
+        // a finished stream no longer holds anything back
+        hb.done(1);
+        assert_eq!(drain(&mut hb), vec![(0, 120)]);
+        // arrival order is kept, also for a spooled stream (3)
+        assert!(hb.packet(3, pkt(150), MS).is_none());
+        assert!(hb.packet(0, pkt(140), MS).is_none());
+        assert_eq!(drain(&mut hb), vec![(3, 150), (0, 140)]);
+        assert!(hb.packet(0, pkt(260), MS).is_none());
+        assert!(drain(&mut hb).is_empty());
+        hb.done(2);
+        assert_eq!(drain(&mut hb), vec![(0, 260)]);
+    }
+}
+
 fn run_mux(mut out: OutputFile, mut pending: usize, rx: Receiver<MuxMsg>) -> Result<()> {
-    let mut buffered: Vec<(usize, Packet, ff::AVRational)> = Vec::new();
+    let mut buffered: Vec<MuxMsg> = Vec::new();
+    let mut hb = Holdback {
+        live: Vec::new(),
+        held: VecDeque::new(),
+    };
     if pending == 0 {
         out.write_header()?;
     }
-    for msg in rx.iter() {
+    // Packets wait in `buffered` until every encoded stream has its
+    // parameters and the header is written.
+    let step = |out: &mut OutputFile, hb: &mut Holdback, msg: MuxMsg| -> Result<()> {
         match msg {
-            MuxMsg::Ready {
-                out_index,
-                par,
-                time_base,
-            } => {
-                out.set_encoded_params(out_index, &par, time_base)?;
-                pending -= 1;
-                if pending == 0 {
-                    out.write_header()?;
-                    for (i, p, tb) in buffered.drain(..) {
-                        out.write(i, p, tb)?;
-                    }
-                }
-            }
+            MuxMsg::Ready { .. } => {}
             MuxMsg::Packet {
                 out_index,
                 pkt,
                 time_base,
             } => {
-                if pending == 0 {
-                    out.write(out_index, pkt, time_base)?;
-                } else {
-                    buffered.push((out_index, pkt, time_base));
+                if let Some((i, p, tb)) = hb.packet(out_index, pkt, time_base) {
+                    out.write(i, p, tb)?;
                 }
             }
+            MuxMsg::Done { out_index } => hb.done(out_index),
+        }
+        while let Some((i, p, tb)) = hb.release() {
+            out.write(i, p, tb)?;
+        }
+        Ok(())
+    };
+    for msg in rx.iter() {
+        if let MuxMsg::Ready {
+            out_index,
+            par,
+            time_base,
+            live,
+        } = &msg
+        {
+            out.set_encoded_params(*out_index, par, *time_base)?;
+            if *live && !hb.is_live(*out_index) {
+                hb.live.push(Live::new(*out_index));
+            }
+            pending -= 1;
+            if pending == 0 {
+                out.write_header()?;
+                for m in std::mem::take(&mut buffered) {
+                    step(&mut out, &mut hb, m)?;
+                }
+            }
+            continue;
+        }
+        if pending > 0 {
+            buffered.push(msg);
+        } else {
+            step(&mut out, &mut hb, msg)?;
         }
     }
     if pending > 0 {
         return Err(Error::Cancelled);
+    }
+    // the input ended: what is still held goes out in arrival order
+    for (i, p, tb) in std::mem::take(&mut hb.held) {
+        out.write(i, p, tb)?;
     }
     out.finish()
 }
