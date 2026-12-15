@@ -132,13 +132,15 @@ struct NormalizeArgs {
     /// time, spools encoded tracks next to the output), `parallel` = all at once.
     #[arg(long, default_value = "sequential", value_parser = ["sequential", "parallel"])]
     tracks: String,
-    /// Audio encoder (`ac3`, `eac3`, `aac`, `flac`, ...). Default: same codec as the source.
+    /// Audio encoder (`ac3`, `eac3`, `aac`, `flac`, ...). Default: same codec as the source;
+    /// AC3 where FFmpeg has no stable encoder for it (TrueHD, DTS). Layouts the encoder cannot
+    /// store (7.1 into AC3) are mixed down to 5.1(side) before loudnorm.
     #[arg(long)]
     codec: Option<String>,
-    /// Audio bit rate, e.g. `384k`. Default: source bit rate.
+    /// Audio bit rate, e.g. `384k`. Default: source bit rate (640k for the AC3 fallback).
     #[arg(long)]
     bitrate: Option<String>,
-    /// Output sample rate. Default: source sample rate.
+    /// Output sample rate. Default: source sample rate, or the closest one the encoder takes.
     #[arg(long)]
     sample_rate: Option<i32>,
     /// 2 = analysis pass + linear normalization where possible; 1 = single pass.

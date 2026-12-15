@@ -112,14 +112,28 @@ def ln_args(a):
 
 # ------------------------------------------------------------------ ffmpeg ---
 
+def audio_plans(inp, sel):
+    """Audio streams of `inp` and FastLoud's output rule (D17) for the selected ones, as in ffref.py."""
+    probe = ffref.ffprobe_json(inp, "-show_streams")
+    audio = [s for s in probe["streams"] if s["codec_type"] == "audio"]
+    for idx, lay in ffref.guessed_layouts(inp).items():
+        for s in audio:
+            if s["index"] == idx and not s.get("channel_layout"):
+                s["channel_layout"] = lay
+    plans = {n: ffref.output_plan(audio[n], None, None) for n in sel}
+    pre = {n: f"aresample=ochl={plans[n][2]}," if plans[n][2] else "" for n in sel}
+    return audio, plans, pre
+
+
 def ffmpeg_engine(a, inp, audio_n, rate, seconds):
     res = []
+    _, _, pre = audio_plans(inp, [audio_n])
     base = [a.ffmpeg_bin, "-nostdin", "-hide_banner", "-v", "error"]
     lim = ["-t", ffref.fmt(seconds)] if seconds else []
     cmd = base + lim + ["-i", inp, "-map", f"0:a:{audio_n}", "-f", "null", "-"]
     res.append(summarize("decode", "ffmpeg " + " ".join(map(str, cmd[4:])), seconds,
                          repeat(cmd, a.warmup, a.repeat)))
-    cmd = base + lim + ["-i", inp, "-map", f"0:a:{audio_n}", "-af", ffref.loudnorm(a.lufs, a.lra, a.tp),
+    cmd = base + lim + ["-i", inp, "-map", f"0:a:{audio_n}", "-af", pre[audio_n] + ffref.loudnorm(a.lufs, a.lra, a.tp),
                         "-ar", str(rate), "-f", "null", "-"]
     res.append(summarize("decode+chain", "ffmpeg " + " ".join(map(str, cmd[4:])), seconds,
                          repeat(cmd, a.warmup, a.repeat)))
@@ -129,8 +143,9 @@ def ffmpeg_engine(a, inp, audio_n, rate, seconds):
 def ffmpeg_e2e(a, inp, duration):
     """Two-pass (or one-pass) ffmpeg recipe of scripts/ffref.py, output deleted."""
     probe = ffref.ffprobe_json(inp, "-show_streams")
-    audio = [s for s in probe["streams"] if s["codec_type"] == "audio"]
-    sel = list(range(len(audio))) if a.audio == "all" else [int(x) for x in a.audio.split(",")]
+    n_audio = sum(1 for s in probe["streams"] if s["codec_type"] == "audio")
+    sel = list(range(n_audio)) if a.audio == "all" else [int(x) for x in a.audio.split(",")]
+    audio, plans, pre = audio_plans(inp, sel)
     runs = []
     with tempfile.TemporaryDirectory(dir=BENCH) as td:
         td = Path(td)
@@ -140,7 +155,8 @@ def ffmpeg_e2e(a, inp, duration):
                 cmd = [a.ffmpeg_bin, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", inp]
                 for n in sel:
                     cmd += ["-map", f"0:a:{n}", "-af",
-                            ffref.loudnorm(a.lufs, a.lra, a.tp, extra=f":print_format=json:stats_file={td}/p1-a{n}.json"),
+                            pre[n] + ffref.loudnorm(a.lufs, a.lra, a.tp,
+                                                    extra=f":print_format=json:stats_file={td}/p1-a{n}.json"),
                             "-f", "null", "-"]
                 parts.append(must(timed(cmd), cmd))
                 for n in sel:
@@ -150,11 +166,11 @@ def ffmpeg_e2e(a, inp, duration):
             for n in sel:
                 s = audio[n]
                 m = measured.get(n)
-                filt = ffref.loudnorm(a.lufs, a.lra, a.tp, m if m and ffref.finite(m) else None)
-                cmd += [f"-c:a:{n}", ffref.ENC_NAME.get(s["codec_name"], s["codec_name"]),
-                        f"-ar:a:{n}", s["sample_rate"], f"-filter:a:{n}", filt]
-                if s.get("bit_rate"):
-                    cmd += [f"-b:a:{n}", s["bit_rate"]]
+                filt = pre[n] + ffref.loudnorm(a.lufs, a.lra, a.tp, m if m and ffref.finite(m) else None)
+                enc, br, _, rate = plans[n]
+                cmd += [f"-c:a:{n}", enc, f"-ar:a:{n}", rate, f"-filter:a:{n}", filt]
+                if br:
+                    cmd += [f"-b:a:{n}", br]
             cmd += [str(out)]
             parts.append(must(timed(cmd), cmd))
             out.unlink(missing_ok=True)

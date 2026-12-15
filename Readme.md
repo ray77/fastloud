@@ -11,7 +11,7 @@ FastLoud's own engine reproduces FFmpeg loudnorm bit for bit – loudness statis
 PCM SHA-256 of every normalized track, packet data of all output streams – and runs 7.9–13.6× faster
 end to end than the FFmpeg CLI on the test films with 4.1–4.3× less CPU time (Apple M1, two passes
 including re-encoding).
-Measurements and method: [`docs/measurements.md`](docs/measurements.md) (German); the graphic is
+Measurements and method: [`docs/measurements.md`](docs/measurements.md); the graphic is
 generated from those numbers by `scripts/progress-graphic.py`.
 
 ## 1. Project Goal
@@ -195,6 +195,14 @@ fastloud input.mkv output.mkv \
     --passes 2 \
     --strict
 ```
+
+Without `--codec`, each normalized track keeps its source codec, bit rate and sample rate. Where
+FFmpeg has no stable encoder for the source codec (TrueHD, DTS including DTS-HD MA), the track is
+written as AC3 at 640 kbit/s. A channel layout the encoder cannot store (7.1 into AC3 or E-AC3) is
+mixed down to 5.1(side) before loudnorm, in both passes, so the delivered channels are the measured
+and limited ones; a sample rate it does not take (96 kHz into AC3) becomes the closest one it takes.
+`--codec` and `--bitrate` override this (e.g. `--codec flac` keeps 7.1). The bit-identical reference
+for such a track is `ffmpeg ... -af aresample=ochl=5.1(side),loudnorm=... -c:a ac3 -b:a 640k`.
 
 Further functions:
 

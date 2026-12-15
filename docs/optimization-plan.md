@@ -1,192 +1,192 @@
-# Optimierungsplan (Stand 2026-12-13, nach Stufe 2/3)
+# Optimization plan (as of 2026-12-13, after stage 2/3)
 
-Grundlage: Messungen M5 (docs/measurements.md), Rechenmodell docs/loudnorm-algorithm.md,
-Recherche docs/prior-art.md. Alle Prozentangaben sind gemessene Profilanteile; Beschleunigungen
-unten sind **Erwartungen**, keine Messergebnisse – sie werden erst nach der Umsetzung gemessen.
+Basis: measurements M5 (docs/measurements.md), computation model docs/loudnorm-algorithm.md,
+research docs/prior-art.md. All percentages are measured profile shares; the speed-ups
+below are **expectations**, not measurement results – they are measured only after implementation.
 
-## 1. Ausgangslage (gemessen)
+## 1. Starting point (measured)
 
-* Kette pro Audiostream (dynamisch): ≈ 10× Echtzeit auf einem M1-Kern, FastLoud = ffmpeg-CLI (±3 %).
-* Ende zu Ende 2 Pässe: FastLoud = ffmpeg-CLI (±2 %); 2:08-h-Film 26,6 min (M3).
-* Zeitverteilung dynamischer Pass 2 (M5):
+* Chain per audio stream (dynamic): ≈ 10× real time on one M1 core, FastLoud = ffmpeg CLI (±3%).
+* End to end 2 passes: FastLoud = ffmpeg CLI (±2%); 2:08 h film 26.6 min (M3).
+* Time distribution of dynamic pass 2 (M5):
 
-| Block | Anteil | seriell gebunden? |
+| Block | Share | serially bound? |
 |---|---|---|
-| 3-s-Fenstersummen (Ein- und Ausgang) | 44 % | je Fenster eine FMA-Kette; Fenster untereinander unabhängig |
-| 400-ms-Blöcke + 3-s-LRA-Fenster | ~16 % | dto. |
-| K-Filter (IIR 4. Ordnung, Ein- und Ausgang) | 14 % | rekursiv je Kanal; Kanäle unabhängig |
-| 192 → 48 kHz (swresample, double) | 14 % | nein (jede Ausgabe unabhängig) |
-| 48 → 192 kHz (swresample, float, NEON) | 4 % | nein |
-| Limiter | 3 % | ja, Zustandsautomat |
-| Rest (Konvertierung, Gain, Decode, Encode) | ~5 % | Encode läuft heute im selben Thread |
+| 3-s window sums (input and output) | 44% | one FMA chain per window; windows independent of each other |
+| 400-ms blocks + 3-s LRA windows | ~16% | ditto |
+| K filter (IIR 4th order, input and output) | 14% | recursive per channel; channels independent |
+| 192 → 48 kHz (swresample, double) | 14% | no (every output independent) |
+| 48 → 192 kHz (swresample, float, NEON) | 4% | no |
+| Limiter | 3% | yes, state machine |
+| Rest (conversion, gain, decode, encode) | ~5% | encode today runs in the same thread |
 
-* Linearer Modus: die Audioausgabe ist `Eingang × Konstante`; die gesamte loudnorm-Arbeit
-  (K-Filter + Blöcke) ist Statistik. Engpass im Ende-zu-Ende-Lauf ist dort der nicht überlappte Encoder.
+* Linear mode: the audio output is `input × constant`; the entire loudnorm work
+  (K filter + blocks) is statistics. The bottleneck in the end-to-end run there is the non-overlapped encoder.
 
-## 2. Was „bitidentisch“ konkret verlangt (D9)
+## 2. What "bit-identical" concretely demands (D9)
 
-Referenz ist FFmpeg 9.0.2 **wie gebaut** (arm64, clang, `-Os`, FMA-Kontraktion innerhalb von
-Ausdrücken). Die eigene Engine muss reproduzieren:
-* jede Summationsreihenfolge (Fenstersummen nach Ringpuffer-Slot, nicht nach Zeit),
-* jedes fusionierte und jedes nicht fusionierte Multiply-Add genau an derselben Stelle
-  (`f64::mul_add` in Rust explizit, sonst getrennt; Rust kontrahiert nie selbst),
-* dieselben libm-Funktionen (`pow`, `log10`, `exp`, `tan`, `sin` aus der System-libm),
-* die Aufrufgrößen von `add_frames` (Denormal-Flush am Aufrufende), Ringpuffer-Reset, Spezialfälle
-  (kurze Eingänge, FINAL-Replay in `r128_in`), die Limiter-Eigenheiten (docs/loudnorm-algorithm.md §1.4),
-* die swresample-Kernel: 48 → 192 kHz in float mit NEON-Lane-Reihenfolge, 192 → 48 kHz in double mit
-  zwei 66-Glied-Ketten; Koeffizienten als aus dem Referenz-Build gedumpte Konstanten.
+The reference is FFmpeg 9.0.2 **as built** (arm64, clang, `-Os`, FMA contraction within
+expressions). The own engine must reproduce:
+* every summation order (window sums by ring-buffer slot, not by time),
+* every fused and every non-fused multiply-add at exactly the same place
+  (`f64::mul_add` explicitly in Rust, otherwise separate; Rust never contracts by itself),
+* the same libm functions (`pow`, `log10`, `exp`, `tan`, `sin` from the system libm),
+* the call sizes of `add_frames` (denormal flush at the end of the call), ring-buffer reset, special cases
+  (short inputs, FINAL replay in `r128_in`), the limiter peculiarities (docs/loudnorm-algorithm.md §1.4),
+* the swresample kernels: 48 → 192 kHz in float with NEON lane order, 192 → 48 kHz in double with
+  two 66-term chains; coefficients as constants dumped from the reference build.
 
-Auf x86/Linux ist die Referenz selbst anders (andere Kontraktion, AVX-Kernel, glibc-libm) und braucht
-einen eigenen Referenzsatz (später).
+On x86/Linux the reference itself is different (different contraction, AVX kernel, glibc libm) and needs
+its own reference set (later).
 
-## 3. Stufe 4 – eigene bitidentische Engine (`--backend native`)
+## 3. Stage 4 – own bit-identical engine (`--backend native`)
 
-Vorgehen: **erst treu portieren, dann optimieren.** Jede Teilstufe wird vor der nächsten bitgenau
-verifiziert.
+Approach: **first port faithfully, then optimize.** Every sub-stage is verified bit-exactly before the
+next.
 
-1. **Orakel für Teilstufen:** Testcrate, das die Objektdateien des eigenen FFmpeg-Builds
-   (`work/ffmpeg/build-n9.0.2/libavfilter/ebur128.o` usw., `-Os` wie Homebrew) linkt und
-   `ff_ebur128_*` direkt aufruft (die Funktionen sind in den dylibs nicht exportiert).
-   Differenztests auf zufälligen, stillen, denormalen, 5.1/7.1/Mono-Signalen mit variierter
-   Aufrufzerlegung; Dumps je Stufe (gefilterte Samples, Blockenergien, Histogramme, Gainverlauf).
-2. **ebur128-Port** (K-Filter, Blöcke, Kurzzeit, Histogramme, LRA) skalar, mit den FMA-Mustern aus
-   der Disassembly; Tabellen (Histogramm, K-Filter-Koeffizienten je Rate) gegen Referenz-Dumps.
-3. **loudnorm-Port** (Zustandsautomat, Gauß-Glättung, Limiter) – zunächst mit swresample aus
-   libswresample; Vergleich auf Filterebene (PCM-SHA-256) für dynamisch/linear/kurz/alle
-   synthetischen Fälle.
-4. **swresample-Kernel-Port** für die beiden verwendeten Konfigurationen (andere Raten/Formate
-   bleiben bei libswresample).
-5. Umschalten: `--backend native` wird Standard erst, wenn ffref, synth.py (39 Fälle) und alle drei
-   Filme identisch sind; `reference` bleibt als Prüfpfad.
+1. **Oracle for sub-stages:** test crate that links the object files of the own FFmpeg build
+   (`work/ffmpeg/build-n9.0.2/libavfilter/ebur128.o` etc., `-Os` like Homebrew) and
+   calls `ff_ebur128_*` directly (the functions are not exported in the dylibs).
+   Differential tests on random, silent, denormal, 5.1/7.1/mono signals with varied
+   call decomposition; dumps per stage (filtered samples, block energies, histograms, gain curve).
+2. **ebur128 port** (K filter, blocks, short-term, histograms, LRA) scalar, with the FMA patterns from
+   the disassembly; tables (histogram, K-filter coefficients per rate) against reference dumps.
+3. **loudnorm port** (state machine, Gaussian smoothing, limiter) – at first with swresample from
+   libswresample; comparison at filter level (PCM SHA-256) for dynamic/linear/short/all
+   synthetic cases.
+4. **swresample kernel port** for the two configurations in use (other rates/formats
+   stay with libswresample).
+5. Switch: `--backend native` becomes the default only when ffref, synth.py (39 cases) and all three
+   films are identical; `reference` remains as a check path.
 
-**Stand 2026-12-13:** Schritte 1–4 umgesetzt (`crates/fastloud-cref`, `native::ebur128`,
-`native::loudnorm` mit libavfilter-Framing, `native::resample` für alle Float/Double-Konfigurationen
-und Raten 8–192 kHz, nicht nur die zwei Konfigurationen). Differenztests gegen den C-Code: 78 Tests,
-bitidentisch, einschließlich Mutationstests der FMA-Stellen. `--backend native` ist integriert (D11)
-und auf allen drei Filmen identisch (M6). Schritt 5 (Standard) ist zurückgestellt: `native` ist noch
-≈ 4–9 % langsamer (skalarer Upsampler ≈ 2,8× langsamer als die NEON-Assembly von libswresample);
-`auto` wird `native`, sobald es messbar schneller ist.
-Encoder-Thread (#1 unten) ist ebenfalls umgesetzt.
+**State 2026-12-13:** steps 1–4 implemented (`crates/fastloud-cref`, `native::ebur128`,
+`native::loudnorm` with libavfilter framing, `native::resample` for all float/double configurations
+and rates 8–192 kHz, not just the two configurations). Differential tests against the C code: 78 tests,
+bit-identical, including mutation tests of the FMA places. `--backend native` is integrated (D11)
+and identical on all three films (M6). Step 5 (default) is postponed: `native` is still
+≈ 4–9% slower (scalar up-sampler ≈ 2.8× slower than the NEON assembly of libswresample);
+`auto` becomes `native` as soon as it is measurably faster.
+Encoder thread (#1 below) is implemented as well.
 
-## 4. Stufe 5 – Optimierungen in gemessener Reihenfolge
+## 4. Stage 5 – optimizations in measured order
 
-Klasse A = bitidentisch durch Konstruktion (Details: docs/loudnorm-algorithm.md §6).
+Class A = bit-identical by construction (details: docs/loudnorm-algorithm.md §6).
 
-| # | Maßnahme | adressiert | Klasse |
+| # | Measure | addresses | Class |
 |---|---|---|---|
-| 1 | Encoder (und Decoder) je Stream in eigenen Thread; Pipeline-Überlappung | Encode ≈ 0,6 s/120 s im Pass 2; linearer Pass 2 1,94 → ~1,3 s (Erwartung) | A, unabhängig vom Backend, sofort machbar |
-| 1b | Nativer Upsampler mit NEON-Intrinsics (`vfmaq_f64`) in exakt der Spur- und Summenreihenfolge des libswresample-Kernels; Downsampler-Kette prüfen | `up` 2,1 s → ≤ 0,75 s, `down` 2,1 → ≤ 1,86 s je 120 s (M6); Voraussetzung, damit `native` nicht langsamer ist | A |
-| 2 | `r128_in` komplett vorab parallel berechnen (K-Filter, Blöcke, 3-s-Fenster hängen nur vom Eingang ab) | ~30 % aus dem kritischen Pfad | A |
-| 3 | Gemeinsamer Präfix der 3-s-Fenster im selben Ringumlauf (identische Kette `[0,p)`) | halbiert Fensterarbeit (~15–20 %) | A |
-| 4 | Kanäle als SIMD-Lanes (NEON f64×2) für K-Filter und Ketten, je Lane unveränderte Reihenfolge | Latenz → Durchsatz bei den seriellen Ketten | A |
-| 5 | `r128_out` vom kritischen Pfad: asynchron, sobald `above_threshold == 1`; davor bis 10 Frames Verzögerung zulässig | bis ~30 % | A |
-| 6 | Resampler blockweise/kanalweise parallel mit Überlappung | ~18 % | A |
-| 7 | Limiter-Scan mit SIMD-Vorfilter | ~3 % | A |
-| 8 | `r128_out` ganz weglassen, wenn keine Statistik gebraucht wird und `above_threshold == 1` bzw. linear | bis ~40 % im Pass 2 | B (Bedingung) |
+| 1 | Encoder (and decoder) per stream in its own thread; pipeline overlap | encode ≈ 0.6 s/120 s in pass 2; linear pass 2 1.94 → ~1.3 s (expectation) | A, independent of the backend, doable immediately |
+| 1b | Native up-sampler with NEON intrinsics (`vfmaq_f64`) in exactly the track and sum order of the libswresample kernel; check down-sampler chain | `up` 2.1 s → ≤ 0.75 s, `down` 2.1 → ≤ 1.86 s per 120 s (M6); precondition for `native` not being slower | A |
+| 2 | Compute `r128_in` completely in advance, in parallel (K filter, blocks, 3-s windows depend only on the input) | ~30% off the critical path | A |
+| 3 | Shared prefix of the 3-s windows within the same ring revolution (identical chain `[0,p)`) | halves window work (~15–20%) | A |
+| 4 | Channels as SIMD lanes (NEON f64×2) for K filter and chains, order unchanged per lane | latency → throughput for the serial chains | A |
+| 5 | `r128_out` off the critical path: asynchronous, as soon as `above_threshold == 1`; before that up to 10 frames of delay allowed | up to ~30% | A |
+| 6 | Resampler in parallel by block/by channel with overlap | ~18% | A |
+| 7 | Limiter scan with SIMD prefilter | ~3% | A |
+| 8 | Omit `r128_out` entirely if no statistics are needed and `above_threshold == 1` or linear | up to ~40% in pass 2 | B (condition) |
 
-**Stand 2026-12-14 (M7):** umgesetzt #1b (NEON-Resampler: `up` 0,58 s, `down` 0,54 s), #3 (Präfix-Cache),
-#4 (Kanal-Lanes für K-Filter, Quadratsummen, Sample-Peak), #5 (`r128_out` auf eigenem Worker ab
-`above_threshold == 1`) und eine Thread-Pipeline up → loudnorm → down. Ergebnis: loudnorm 9,2 → 1,5 s,
-Kette 11,8 → 1,6 s (7,3×), e2e 5,5–6,9× schneller als die FFmpeg-CLI; alles bitidentisch.
-Noch offen: #1 (Encoder/Decoder-Threads), #2 (`r128_in` vorab – jetzt der kritische Pfad im
-loudnorm-Thread), #6 über Threads, #7, #8 (B).
+**State 2026-12-14 (M7):** implemented #1b (NEON resampler: `up` 0.58 s, `down` 0.54 s), #3 (prefix cache),
+#4 (channel lanes for K filter, sums of squares, sample peak), #5 (`r128_out` on its own worker from
+`above_threshold == 1`) and a thread pipeline up → loudnorm → down. Result: loudnorm 9.2 → 1.5 s,
+chain 11.8 → 1.6 s (7.3×), e2e 5.5–6.9× faster than the FFmpeg CLI; everything bit-identical.
+Still open: #1 (encoder/decoder threads), #2 (`r128_in` in advance – now the critical path in the
+loudnorm thread), #6 across threads, #7, #8 (B).
 
-**Profil 2026-12-14** (ganzer Film testmovie2, Pass 1, Threads, `work/profile/*stage5-tm2-threads`): beide
-loudnorm-Threads sind zu 97–100 % belegt, alle anderen warten überwiegend. Anteile im loudnorm-Thread:
-`r128_in.loudness_shortterm` (3-s-Fenster alle 100 ms) 38 %, `r128_in.add_frames` 18 %, Limiter 15 %,
-Gain-Schleife 14 %, Kopien/`malloc` (große Puffer → `madvise`) ~10 %. Daraus:
-* #2 (A1) als eigene Pipeline-Stufe vor loudnorm (Messwerte je Chunk über einen Seitenkanal,
-  `r128_in` geht am Ende für den Flush-Frame an loudnorm zurück) – erledigt (M8).
-* Danach ist die `r128_in`-Stufe der Engpass (~56 % des heutigen Threads); die Fenstersummen sind je
-  Fenster unabhängige Ketten und ließen sich auf mehrere Threads verteilen (A1b).
-* Puffer wiederverwenden statt je Chunk neu anlegen (spart `malloc`/`madvise` und Kopien).
+**Profile 2026-12-14** (whole film testmovie2, pass 1, threads, `work/profile/*stage5-tm2-threads`): both
+loudnorm threads are 97–100% busy, all others mostly wait. Shares in the loudnorm thread:
+`r128_in.loudness_shortterm` (3-s window every 100 ms) 38%, `r128_in.add_frames` 18%, limiter 15%,
+gain loop 14%, copies/`malloc` (large buffers → `madvise`) ~10%. From this:
+* #2 (A1) as its own pipeline stage before loudnorm (measured values per chunk via a side channel,
+  `r128_in` goes back to loudnorm at the end for the flush frame) – done (M8).
+* After that the `r128_in` stage is the bottleneck (~56% of today's thread); the window sums are
+  independent chains per window and could be distributed across several threads (A1b).
+* Reuse buffers instead of allocating anew per chunk (saves `malloc`/`madvise` and copies).
 
-**Stand 2026-12-14 (M8):** umgesetzt #2 (A1: `r128_in` als eigene Stufe, Kette 1,60 → 1,20 s) und D12
-(Pass 2 spielt die Eingangsmessung von Pass 1 ab, `r128_in` entfällt dort). e2e 6,9–10,6× schneller als
-die FFmpeg-CLI, alles bitidentisch. Profil M8: Engpass ist der InMeter-Thread (Fenstersummen ~74 %);
-zwei Spuren sind CPU-begrenzt (~6 belegte Kerne). Nächste Schritte nach Hebel:
-* B1 Kopien und Pufferwechsel abbauen (`memmove`/`madvise` ~17 % der CPU-Zeit, im loudnorm-Thread 38 %):
-  Framer-FIFO mit Leseposition statt Verschieben, Puffer-Pool für die 192-kHz-Frames. Klasse A, senkt
-  die CPU-Zeit und hilft damit vor allem bei mehreren Spuren.
-* A1b Fensterabfragen auf mehrere Threads verteilen (je Abfrage unveränderte Kette über eine zeitlineare
-  Kopie des Rings). Verkürzt den kritischen Pfad bei einer Spur; kostet etwas CPU.
-* Danach Gain-Schleife/`detect_peak` und Limiter (#7).
+**State 2026-12-14 (M8):** implemented #2 (A1: `r128_in` as its own stage, chain 1.60 → 1.20 s) and D12
+(pass 2 replays the input measurement of pass 1, `r128_in` is dropped there). e2e 6.9–10.6× faster than
+the FFmpeg CLI, everything bit-identical. Profile M8: the bottleneck is the InMeter thread (window sums ~74%);
+two tracks are CPU-bound (~6 busy cores). Next steps by leverage:
+* B1 reduce copies and buffer switches (`memmove`/`madvise` ~17% of CPU time, 38% in the loudnorm thread):
+  framer FIFO with read position instead of shifting, buffer pool for the 192-kHz frames. Class A, lowers
+  the CPU time and thereby helps mainly with several tracks.
+* A1b distribute window queries across several threads (per query unchanged chain over a time-linear
+  copy of the ring). Shortens the critical path for one track; costs some CPU.
+* Then gain loop/`detect_peak` and limiter (#7).
 
-**Stand 2026-12-14 (M9):** umgesetzt B1 (Frame-Referenzen im Framer, Puffer-Pool für die 192-kHz-Frames,
-wiederverwendete Resampler-Puffer). Kette −13–20 %, e2e 7,5–11,5× schneller als die FFmpeg-CLI bei
-2,7–3,7× weniger CPU-Zeit, alles bitidentisch. Profil M9: InMeter-Thread 96 % belegt, davon 79 %
-Fenstersummen; loudnorm nur noch 53 % belegt. Spur für Spur statt gleichzeitig: −22–27 % CPU-Zeit,
-+12–22 % Wandzeit (M9). Nächster Schritt:
-* A1b, geänderter Ansatz: verzögerte, verschränkte 3-s-Abfragen statt weiterer Threads. Jede Abfrage
-  ist die Kette `[0, p)` (Präfix-Cache) und danach `[p, N)` über die noch alten Ring-Slots. Diese Slots
-  werden erst in den folgenden Schritten überschrieben; alle offenen Abfragen eines Ringumlaufs lesen
-  sie in derselben Reihenfolge. Statt jede Kette sofort allein zu rechnen (latenzgebunden, eine FMA-Kette
-  je Kanalpaar), rückt vor jedem Überschreiben eines 100-ms-Blocks jede offene Kette über genau diesen
-  Block vor – bis zu 30 unabhängige Ketten in einer Schleife, Daten nur einmal geladen. Jede einzelne
-  Kette bleibt in Reihenfolge und Startwert unverändert (bitidentisch, Klasse A). Preis: Die Messwerte
-  eines Chunks stehen erst am Ende des Ringumlaufs fest (bis 3 s später); der InMeter hält die Frames
-  so lange zurück, damit die Warteschlangen begrenzt bleiben. Die Histogramm-Abfragen (`global`,
-  `relative_threshold`, `range`) werden dann je Chunk in der alten Reihenfolge nachgerechnet. Erwartung:
-  weniger CPU-Zeit und kürzerer kritischer Pfad zugleich – hilft auch Spur für Spur.
-* Danach 400-ms-Blöcke diagonal verschränkt (4 Ketten je Block, ohne Verzögerung) und Gain/Limiter (#7).
-* Nach A1b (Entscheidung 2026-12-14): GPU-Machbarkeitstest (Readme Stufe 7), gemessen statt geschätzt.
-  Fragen: (a) Gibt es im strikten Pfad einen GPU-Teil mit messbarem Vorteil? Kandidaten nur
-  reihenfolgeunabhängige oder float32-exakte Operationen (Peak-Maxima, Resampler-Kern in float32 mit
-  fester FMA-Reihenfolge, ohne Fast-Math). (b) Was bringt ein nicht-strikter float32-Pfad auf Metal
-  (K-Filter als Scan, Fenstersummen) für Stapelbetrieb, und wie weit weicht er von FFmpeg ab?
-  Ergebnis: Messung mit Transferkosten gegen die CPU-Stufen, Entscheidung als D-Eintrag.
+**State 2026-12-14 (M9):** implemented B1 (frame references in the framer, buffer pool for the 192-kHz frames,
+reused resampler buffers). Chain −13–20%, e2e 7.5–11.5× faster than the FFmpeg CLI at
+2.7–3.7× less CPU time, everything bit-identical. Profile M9: InMeter thread 96% busy, of which 79%
+window sums; loudnorm only 53% busy. Track by track instead of simultaneously: −22–27% CPU time,
++12–22% wall time (M9). Next step:
+* A1b, changed approach: delayed, interleaved 3-s queries instead of more threads. Each query
+  is the chain `[0, p)` (prefix cache) and then `[p, N)` over the still-old ring slots. These slots
+  are overwritten only in the following steps; all open queries of a ring revolution read
+  them in the same order. Instead of computing each chain alone immediately (latency-bound, one FMA chain
+  per channel pair), before every overwrite of a 100-ms block each open chain advances over exactly this
+  block – up to 30 independent chains in one loop, data loaded only once. Every single
+  chain stays unchanged in order and start value (bit-identical, class A). Price: the measured values
+  of a chunk are only fixed at the end of the ring revolution (up to 3 s later); the InMeter holds back the frames
+  that long so that the queues stay bounded. The histogram queries (`global`,
+  `relative_threshold`, `range`) are then recomputed per chunk in the old order. Expectation:
+  less CPU time and a shorter critical path at the same time – also helps track by track.
+* Then 400-ms blocks diagonally interleaved (4 chains per block, without delay) and gain/limiter (#7).
+* After A1b (decision 2026-12-14): GPU feasibility test (Readme stage 7), measured instead of estimated.
+  Questions: (a) Is there a GPU part in the strict path with a measurable advantage? Candidates only
+  order-independent or float32-exact operations (peak maxima, resampler kernel in float32 with
+  fixed FMA order, without fast-math). (b) What does a non-strict float32 path on Metal bring
+  (K filter as a scan, window sums) for batch operation, and how far does it deviate from FFmpeg?
+  Result: measurement including transfer costs against the CPU stages, decision as a D entry.
 
 
-**Stand 2026-12-15 (M11):** umgesetzt A1b (verzögerte, verschränkte 3-s-Abfragen), laufende
-400-ms-Ketten und D15 (Warteschlange nach Samples hinter dem verzögerten Eingangsmesser, Rückhalt im
-Muxer für eine zeitunabhängige Paketreihenfolge). Kette −29–34 % gegen M10 (15,8–16,0× gegen
-`reference`), e2e 7,9–13,6× schneller als die FFmpeg-CLI bei 4,1–4,3× weniger CPU-Zeit, alles
-bitidentisch. GPU-Machbarkeitstest gemessen, Entscheidung D14: kein GPU-Teil im Standardpfad.
-Profil M11: kritischer Pfad ist jetzt der loudnorm-Thread (99,6 % belegt: Gain-Schleife 42 %,
-`detect_peak` 31 %, Limiter 18 %), dahinter der Aufwärts-Resampler (82 %) und der Eingangsmesser (66 %).
-Nächste Schritte nach Hebel:
-* #7 Gain-Schleife, `detect_peak` und Limiter: SIMD-Vorfilter für die Peak-Suche, Gain-Anwendung
-  vektorisiert (je Sample unveränderte Operation), Kopien im Limiter-Puffer (`memmove` 8 %) abbauen.
-* Danach #6, sobald der Aufwärts-Resampler begrenzt: Kanäle auf zwei Threads (bitgleich, CPU).
-* Offen aus M11: bekannte Abweichung bei früh endenden Audiospuren (D7), Speicher der zurückgehaltenen
-  192-kHz-Frames (float32 statt double ablegen, wo verlustfrei).
+**State 2026-12-15 (M11):** implemented A1b (delayed, interleaved 3-s queries), running
+400-ms chains and D15 (queue by samples behind the delayed input meter, hold-back in the
+muxer for a time-independent packet order). Chain −29–34% against M10 (15.8–16.0× against
+`reference`), e2e 7.9–13.6× faster than the FFmpeg CLI at 4.1–4.3× less CPU time, everything
+bit-identical. GPU feasibility test measured, decision D14: no GPU part in the default path.
+Profile M11: the critical path is now the loudnorm thread (99.6% busy: gain loop 42%,
+`detect_peak` 31%, limiter 18%), behind it the up-resampler (82%) and the input meter (66%).
+Next steps by leverage:
+* #7 gain loop, `detect_peak` and limiter: SIMD prefilter for the peak search, gain application
+  vectorized (operation unchanged per sample), reduce copies in the limiter buffer (`memmove` 8%).
+* Then #6, as soon as the up-resampler is the limit: channels on two threads (bit-identical, CPU).
+* Open from M11: known deviation for early-ending audio tracks (D7), memory of the held-back
+  192-kHz frames (store as float32 instead of double where lossless).
 
-**Stand 2026-12-15 (M12):** #7 umgesetzt: Gain-Rampe, Peak-Vorfilter (Blöcke von 32 Frames ohne
-Wert über der Decke werden übersprungen) und Ausgabe-Klemme des Limiters mit NEON, je Wert gleiche
-Operationen. loudnorm-Stufe 1,45–1,51× schneller, Kette −6–11 % Wandzeit und −18 % CPU-Zeit, e2e
-−16–17 % CPU-Zeit; ganze Filme bitidentisch. Profil M12: loudnorm nur noch 45 % belegt, kritischer
-Pfad ist der Aufwärts-Resampler (99 %). Nächste Schritte:
-* #6 Aufwärts-Resampler: Kanäle auf zwei Threads (eigener Resampler je Hälfte; Zustand hängt nur von
-  den Framegrößen ab), Ausgabe direkt in den gepackten Frame.
-* Danach Eingangsmesser (82 %) und Decoder (73 %); im loudnorm-Thread bleibt vor allem `memmove`
-  (18 %, Chunk-Zusammenbau und Ring).
+**State 2026-12-15 (M12):** #7 implemented: gain ramp, peak prefilter (blocks of 32 frames without
+a value above the ceiling are skipped) and output clamp of the limiter with NEON, same
+operations per value. loudnorm stage 1.45–1.51× faster, chain −6–11% wall time and −18% CPU time, e2e
+−16–17% CPU time; whole films bit-identical. Profile M12: loudnorm only 45% busy, critical
+path is the up-resampler (99%). Next steps:
+* #6 up-resampler: channels on two threads (own resampler per half; state depends only on
+  the frame sizes), output directly into the packed frame.
+* Then input meter (82%) and decoder (73%); in the loudnorm thread mainly `memmove`
+  (18%, chunk assembly and ring) remains.
 
-**Stand 2026-12-15 (M13):** #6 umgesetzt: zweite Hälfte der Kanäle mit eigenem Resampler in einem
-Hilfsthread, bis zu 8 Frames versetzt, Zusammenführen direkt in den gepackten Frame; bitidentisch.
-Stufe 1,6–1,7× schneller, in beiden Pässen aber nur −6 % e2e-Wandzeit bei +8–11 % CPU-Zeit. Darum nur
-in der Analyse (D16): −4–5 % Wandzeit, +5 % CPU-Zeit. In Pass 2 begrenzt der AC3-Encoder (99 %),
-dahinter der Abwärts-Resampler (88 %). Nächste Schritte:
-* Pass 1 der nächsten Spur neben dem Encoder-gebundenen Pass 2 der vorigen (nur bei mehreren Spuren).
-* Eingangsmesser und Decoder in Pass 1; `memmove` im loudnorm-Thread; Abwärts-Resampler aufteilen erst,
-  wenn der Encoder nicht mehr begrenzt.
+**State 2026-12-15 (M13):** #6 implemented: second half of the channels with its own resampler in a
+helper thread, offset by up to 8 frames, merging directly into the packed frame; bit-identical.
+Stage 1.6–1.7× faster, but in both passes only −6% e2e wall time at +8–11% CPU time. Therefore only
+in the analysis (D16): −4–5% wall time, +5% CPU time. In pass 2 the AC3 encoder is the limit (99%),
+behind it the down-resampler (88%). Next steps:
+* Pass 1 of the next track alongside the encoder-bound pass 2 of the previous one (only with several tracks).
+* Input meter and decoder in pass 1; `memmove` in the loudnorm thread; split the down-resampler only
+  when the encoder is no longer the limit.
 
-Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
-`r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
-nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).
+After that the remaining serial core: gain controller (1 `pow` per 100 ms), gain application, limiter,
+`r128_out` until the switch. Whether the research goal of 5–10× is reached is decided by the measurement
+after #1–#6 (Amdahl: the serial remainder determines the limit).
 
-## 5. Später / nur nicht-strikt
+## 5. Later / non-strict only
 
-* Klasse C (eigener Schalter, nie Standard): laufende Summen/Prefix-Sums für Fenster, float32-DSP,
-  FFT/polyphase-Oversampling, schnellere `log10`/`pow`. Messen, wie oft `%.2f`-Statistik und PCM
-  vom strikten Modus abweichen.
-* GPU: gemessen (M11), kein Teil im Standardpfad (D14). Bitgleich möglich nur für den
-  float32-Aufwärts-Resampler (mit Subnormal-Prüfung, Stapel ≥ 64 Frames); float32-DSP auf der GPU
-  höchstens im nicht-strikten Modus.
-* x86-/Linux-Referenzsatz, CI.
+* Class C (own switch, never default): running sums/prefix sums for windows, float32 DSP,
+  FFT/polyphase oversampling, faster `log10`/`pow`. Measure how often `%.2f` statistics and PCM
+  deviate from strict mode.
+* GPU: measured (M11), no part in the default path (D14). Bit equality possible only for the
+  float32 up-resampler (with subnormal check, batch ≥ 64 frames); float32 DSP on the GPU
+  at most in non-strict mode.
+* x86/Linux reference set, CI.
 
-## 6. Risiken
+## 6. Risks
 
-* Entwurfszeit-Code (K-Filter-Design, swr-Filterbank, `av_bessel_i0`) könnte im Homebrew-Binary anders
-  kontrahiert sein als im eigenen Build ⇒ Konstanten gegen Homebrew-Ergebnisse (Golden-Tests) prüfen.
-* libm: Rust ruft auf macOS dieselbe System-libm; andere Plattformen ⇒ eigener Referenzsatz.
-* Limiter- und Chunking-Eigenheiten sind leicht falsch zu portieren ⇒ Teilstufen-Orakel zuerst.
+* Design-time code (K-filter design, swr filter bank, `av_bessel_i0`) could be contracted differently in the
+  Homebrew binary than in the own build ⇒ check constants against Homebrew results (golden tests).
+* libm: Rust calls the same system libm on macOS; other platforms ⇒ own reference set.
+* Limiter and chunking peculiarities are easy to port wrongly ⇒ sub-stage oracle first.
