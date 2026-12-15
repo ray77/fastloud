@@ -408,3 +408,161 @@ Die Werte sind nur innerhalb von M10 vergleichbar.
   Spur sind beide Modi gleich (kein Spool).
 * Der echte Modus liegt unter der Schätzung aus M9 (Summe zweier Einzelläufe 4,12 / 4,30 s), weil
   Demux und Mux nur einmal laufen; andere Zielwerte und Last, also nur grob vergleichbar.
+
+## M11 – Stufe 5: verzögerte Fensterabfragen (A1b), laufende 400-ms-Ketten, Warteschlange nach Samples (2026-12-15)
+Binaries: `tracks` = `work/verify/fastloud-1a9d19b` (Stand M10, Commit `fd3e212`), `a1b` =
+`fastloud-7dfffb1` (A1b mit D15), `gating` = `fastloud-b8c481d` (zusätzlich laufende 400-ms-Ketten;
+SHA-1 4a65e73c…), `ref` = `fastloud-b8c481d --backend reference`. Was sich geändert hat:
+* A1b: Die 3-s-Fensterabfragen des Eingangsmessers laufen verzögert und verschränkt (Plan §4,
+  Stand M9). Vor jedem Überschreiben eines Ring-Blocks rückt jede offene Kette über genau diesen
+  Block vor; die Messwerte eines Chunks stehen am Ende des Ringumlaufs fest. `FASTLOUD_DEFER=0`
+  schaltet das ab.
+* 400-ms-Ketten: Die Quadratsummen der bis zu vier offenen Gating-Blöcke laufen direkt nach jedem
+  Schreiben in den Ring mit (`native/ebur128/gating.rs`); `calc_gating_block` übernimmt die fertige
+  Summe. Jede Kette behält Startwert und Reihenfolge.
+* D15: Warteschlange nach Samples hinter dem verzögerten Eingangsmesser, Rückhalt kopierter und
+  gespoolter Pakete im Muxer.
+Keine Rechnung geändert. Rohdaten `work/bench/20261215-085711-m11c` (erster Lauf
+`work/bench/20261214-234732-m11`), Logs `work/verify/{tests,accept,synth,film,bench-m11}-b8c481d*`,
+Profil `work/profile/20261215-092329-m11c-tm2`. Alle Läufe unter `caffeinate -i` (siehe unten).
+
+### Bitvergleich (ffref gegen FFmpeg 9.0.2, `b8c481d`)
+| Prüfung | Ergebnis |
+|---|---|
+| Workspace-Tests | 115 bestanden, 5 ignoriert (neu: Gating-Ketten, Budget-Warteschlange, Rückhalt im Muxer) |
+| synthetische Suite | 119 identisch, 6 XFAIL, 0 Fehler |
+| 8 Ausschnitt-Prüfungen wie M8 | identisch |
+| **ganze Filme** (testmovie1, testmovie2, testmovie3) | **identisch** |
+| `FASTLOUD_DEFER=0` testmovie3 1 Pass, testmovie3 1 Pass, testmovie2 `--tracks parallel` | identisch |
+| Paketreihenfolge im Container, 4 Läufe testmovie2 1 Pass | 4× gleich (`8475291e51c7`), gleich dem Stand vor A1b |
+
+Gegenproben mit absichtlich eingebauten Fehlern: Der Test der Gating-Ketten erkennt 4 von 5 (der
+fünfte, „kein Zurücksetzen bei einem Positionssprung“, ist gleichwertig: die Kette wird immer vor dem
+Ringüberlauf entnommen); die Tests der Budget-Warteschlange 3 von 3 (zwei davon als Hänger); der Test
+des Rückhalts 3 von 3.
+
+### Erster Lauf (2026-12-14, 23:47): A1b langsamer statt schneller
+Erster Bench mit A1b (`3c32a05`, damals Warteschlange von 4 Frames) gegen `tracks`, Load beim Start 1,4:
+
+| e2e (Median, s) / CPU-s | tracks | A1b `3c32a05` | A1b + 400-ms-Ketten (Vorstand) |
+|---|---|---|---|
+| testmovie1 | 2,01 / 6,8 | 2,15 / 6,0 | 2,11 / 5,7 |
+| testmovie2 | 3,64 / 13,9 | 3,94 / 12,4 | 3,90 / 11,8 |
+| testmovie3 | 3,83 / 14,3 | 4,09 / 12,7 | 4,07 / 12,1 |
+
+A1b sparte 10–12 % CPU-Zeit, kostete aber 6–9 % Wandzeit; `FASTLOUD_DEFER=0` war auf demselben
+Binary schneller (testmovie1 2,06–2,10 gegen 2,24 s). Ursache: Der Eingangsmesser gibt seine Frames
+schubweise frei (je Ringumlauf ~3 s Audio); hinter einer Warteschlange von 4 Frames blockiert er, bis
+loudnorm den Schub abgearbeitet hat, die beiden Stufen laufen abwechselnd. Gegenprobe mit einer
+Warteschlange von 256 Frames (Wandzeit, s):
+
+| Ausschnitt | Queue 4, verzögert | Queue 4, sofort | Queue 256, verzögert | Queue 256, sofort |
+|---|---|---|---|---|
+| testmovie1 | 2,15–2,17 | 1,91–1,92 | 1,71–1,72 | 1,85–1,87 |
+| testmovie2 | 3,93–4,08 | 3,47–3,69 | 3,02–3,08 | – |
+| testmovie3 | 4,08–4,33 | – | 3,46–3,73 | 3,97–4,03 |
+
+Daraus D15: Warteschlange nach Samples (720 000) statt nach Frames; gleiche Wandzeit wie Queue 256
+(testmovie1 1,71–1,72 s, testmovie2 3,03–3,21 s, testmovie3 3,19–3,44 s), ohne die Speichergrenze aufzugeben.
+Mit der größeren Warteschlange lief die Paketreihenfolge im Container auseinander (D15) – erst nach dem
+Rückhalt im Muxer ist die Abnahme wieder vollständig identisch.
+
+Drei Läufe dieser Nacht dauerten 304–973 s statt 2–4 s: Der Mac ging trotz laufender Prozesse in den
+Wartungsschlaf (`pmset -g log`, 00:38–00:54 und 01:02–01:18). Die Läufe sind verworfen; alle
+weiteren Messungen laufen unter `caffeinate -i`.
+
+### Geschwindigkeit (120 s Audio; 1 Aufwärm- + 3 Messläufe, Median)
+Load beim Start 3,71, am Ende 4,77: fremde Prozesse (CleanMyMac-HealthMonitor ~1,1 Kerne, Spotlight
+`mds_stores` ~0,6, Jump Desktop ~0,6). `tracks` lief dadurch ~5 % langsamer als im ersten Lauf; die
+Werte sind nur innerhalb dieses Laufs vergleichbar.
+
+| Stufe (Median, s) | testmovie1 tracks / a1b / gating | testmovie2 tracks / a1b / gating | testmovie3 tracks / a1b / gating |
+|---|---|---|---|
+| loudnorm (Eingangsmesser + loudnorm, 192k) | 0,98 / 0,71 / **0,67** | 0,97 / 0,70 / **0,66** | 0,97 / 0,70 / **0,67** |
+| chain | 1,09 / 0,79 / **0,76** | 1,12 / 0,78 / **0,79** | 1,15 / 0,79 / **0,76** |
+| chain CPU-s | 3,45 / 3,14 / **2,82** | 3,57 / 3,18 / **2,96** | 3,64 / 3,19 / **2,85** |
+| Faktor chain gegen ref (gating) | **15,9×** | **16,0×** | **15,8×** |
+
+e2e (`fastloud IN OUT`, 2 Pässe, alle Spuren, Spur für Spur wie seit D13), Wandzeit in s, Faktor gegen
+FFmpeg, CPU-Sekunden:
+
+| Ausschnitt | ffmpeg | tracks | a1b | gating | CPU-s ffmpeg / tracks / a1b / gating |
+|---|---|---|---|---|---|
+| testmovie1 (1 Spur 5.1) | 25,17 | 2,12 (11,9×) | 1,81 (13,9×) | **1,86 (13,6×)** | 26,4 / 7,2 / 6,7 / **6,5** |
+| testmovie2 (2 Spuren) | 27,17 | 4,00 (6,8×) | 3,35 (8,1×) | **3,23 (8,4×)** | 57,1 / 15,1 / 14,3 / **13,2** |
+| testmovie3 (2 Spuren) | 26,90 | 4,14 (6,5×) | 3,48 (7,7×) | **3,39 (7,9×)** | 56,5 / 15,4 / 14,3 / **13,3** |
+
+* Gegen M10 (`tracks`): Kette −29–34 % Wandzeit und −17–22 % CPU-Zeit; e2e −12 % (1 Spur) bzw.
+  −18–19 % (2 Spuren) Wandzeit bei −10–13 % CPU-Zeit.
+* Ergebnis gegen die FFmpeg-CLI: e2e **7,9–13,6×** schneller bei **4,1–4,3×** weniger CPU-Zeit.
+  Zwei Spuren nacheinander sind damit etwa so schnell wie in M9 gleichzeitig (3,23 / 3,39 s gegen
+  3,26 / 3,49 s, andere Last), bei rund einem Drittel weniger CPU-Zeit (13,2 gegen 19,8 CPU-s).
+* Die 400-ms-Ketten sparen gegenüber `a1b` vor allem CPU-Zeit (Kette −7–11 %, e2e −3–8 %); die
+  Wandzeit von testmovie1 liegt in der Streuung (gating 1,77–1,93 s, a1b 1,80–1,81 s).
+* Gegenüber dem ersten Lauf brauchen die Varianten mit Budget-Warteschlange e2e 11–13 % mehr
+  CPU-Zeit, das unveränderte `tracks` 5 % mehr. Ein Teil davon ist vermutlich der Preis der
+  Überlappung (mehr gleichzeitig laufende Threads); nicht getrennt gemessen.
+
+### Verzögert gegen sofort (`FASTLOUD_DEFER`, gleiches Binary `b8c481d`, e2e, 1 Aufwärm- + 3 Läufe, Median)
+| Ausschnitt | verzögert: Wand / CPU-s | sofort: Wand / CPU-s | Wand | CPU-Zeit |
+|---|---|---|---|---|
+| testmovie1 | 1,97 / 6,72 | 2,25 / 7,22 | −12 % | −7 % |
+| testmovie2 | 3,47 / 13,49 | 3,98 / 14,50 | −13 % | −7 % |
+| testmovie3 | 3,62 / 13,72 | 4,28 / 15,00 | −15 % | −9 % |
+
+Direkt nach dem Bench gemessen (Load beim Ende 6,9). Mit D15 ist A1b in Wand- und CPU-Zeit ein Gewinn.
+
+### Speicher (Spitzen-RSS, e2e 2 Pässe, `/usr/bin/time -l`)
+| Ausschnitt | M10 `1a9d19b` | A1b `3c32a05` (Queue 4) | `b8c481d` |
+|---|---|---|---|
+| testmovie1 | 318,5 MB | 342,6 MB | 333,2 MB |
+| testmovie2 | 329,4 MB | 349,8 MB | 347,2 MB |
+
+A1b hält bis zu einen Ringumlauf 192-kHz-Frames zurück (+15–24 MB); die Budget-Warteschlange und der
+Rückhalt im Muxer kosten darüber hinaus nichts Messbares.
+
+### Profil (ganzer Film testmovie2, Pass 1, `b8c481d`, 20 s ab Sekunde 5, je Thread)
+Load während der Aufnahme ~7 (fremde Prozesse und Bench-Ende); bei Last zählt `sample` auch
+laufbereite, aber verdrängte Threads als belegt – die Anteile sind obere Grenzen.
+
+| Thread | belegt | größte Anteile (an allen Samples des Threads) |
+|---|---|---|
+| loudnorm | **99,6 %** | Gain-Schleife `filter_frame` 42 %, `detect_peak` 31 %, Limiter 18 %, `memmove` 8 % |
+| Aufwärts-Resampler 48 → 192 kHz | 82 % | Kern 55 %, `swr_convert` 17 %, `multiple_resample` 5 % |
+| Eingangsmesser | 66 % | K-Filter 20 %, verschränkte Fensterketten 19 %, `memmove` 6 % |
+| `r128_out` | 50 % | K-Filter 24 %, Quadratsummen 14 %, Sample-Peak 6 % |
+| Decoder | 49 % | libavcodec 38 %, Frame-Hash (D12) 5 % |
+| Demuxer | 18 % | überwiegend `swtch_pri` (Warten auf Platz) |
+
+* Der kritische Pfad ist jetzt der loudnorm-Thread (Gain-Anwendung, Peak-Suche, Limiter), nicht
+  mehr der Eingangsmesser (M9: 96 %, jetzt 66 %). Zum Vergleich der Vorstand der 400-ms-Ketten mit
+  Warteschlange von 4 Frames (`work/profile/20261215-005524-m11-tm2-gating`): kein Thread über 55 %
+  belegt – die Stufen warteten abwechselnd aufeinander (siehe oben).
+* Zweitgrößter Thread ist der Aufwärts-Resampler (82 %); er wird zum Engpass, sobald loudnorm
+  schneller wird.
+
+### GPU-Machbarkeitstest (Readme Stufe 7, `gpu-probe`, 3 Läufe, `work/verify/gpu-probe-386def8`)
+Der einzige Teil des strikten Pfads, den FFmpeg in float32 rechnet, ist der Aufwärts-Resampler
+48 → 192 kHz (`int_sample_fmt` FLTP für alle Eingänge mit ≤ 4 Byte/Sample). Die Probe rechnet seinen
+Kern (32 Taps, feste FMA-Reihenfolge wie der C-Code) mit Metal (ohne Fast-Math) und vergleicht jedes
+Ausgabebit mit dem NEON-Kern der Pipeline. Eingabe: 121 s 6-Kanal-Audio aus testmovie2 plus ein
+angehängter Block mit Randwerten (Subnormale, Extremwerte).
+
+* Bitvergleich: 348 215 von 139 391 208 Ausgabewerten weichen ab, alle im Randwert-Block (246 808
+  davon sind auf der CPU subnormal, 101 407 sonstige mit normalem Ergebnis, keine Inf/NaN, auf der GPU
+  nie subnormal). Metal setzt fp32-Subnormale auf 0. Auf dem echten Audio ist die GPU bitgleich; einsetzbar also nur
+  mit Eingangsprüfung und Rückfall auf die CPU.
+* Zeit für 121 s 6-Kanal-Audio: CPU NEON (1 Thread) 0,395–0,398 s, GPU in einem Dispatch
+  0,033 s (11,9–12,0×). Ohne Kopien in die Metal-Puffer (gemeinsamer Speicher, Quelle einmal befüllt);
+  in der Pipeline käme mindestens eine Kopie je Frame hinzu.
+* In Pipeline-Größe (AC3-Frames à 1536 Eingangs-Samples, Dispatch synchron):
+
+| Frames je Dispatch | Audio je Dispatch | µs je Dispatch | s je 120 s Audio |
+|---|---|---|---|
+| 1 | 0,032 s | 215–224 | 0,81–0,84 |
+| 8 | 0,256 s | 341–343 | 0,160–0,161 |
+| 64 | 2,048 s | 1 059–1 088 | 0,062–0,064 |
+| 512 | 16,384 s | 4 891–4 945 | 0,036 |
+
+  Frame für Frame ist die GPU langsamer als die CPU (0,81 gegen 0,40 s); erst ab ~8 Frames je
+  Dispatch schneller. Entscheidung: D14.

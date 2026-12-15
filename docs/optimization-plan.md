@@ -136,6 +136,21 @@ Fenstersummen; loudnorm nur noch 53 % belegt. Spur für Spur statt gleichzeitig:
   (K-Filter als Scan, Fenstersummen) für Stapelbetrieb, und wie weit weicht er von FFmpeg ab?
   Ergebnis: Messung mit Transferkosten gegen die CPU-Stufen, Entscheidung als D-Eintrag.
 
+
+**Stand 2026-12-15 (M11):** umgesetzt A1b (verzögerte, verschränkte 3-s-Abfragen), laufende
+400-ms-Ketten und D15 (Warteschlange nach Samples hinter dem verzögerten Eingangsmesser, Rückhalt im
+Muxer für eine zeitunabhängige Paketreihenfolge). Kette −29–34 % gegen M10 (15,8–16,0× gegen
+`reference`), e2e 7,9–13,6× schneller als die FFmpeg-CLI bei 4,1–4,3× weniger CPU-Zeit, alles
+bitidentisch. GPU-Machbarkeitstest gemessen, Entscheidung D14: kein GPU-Teil im Standardpfad.
+Profil M11: kritischer Pfad ist jetzt der loudnorm-Thread (99,6 % belegt: Gain-Schleife 42 %,
+`detect_peak` 31 %, Limiter 18 %), dahinter der Aufwärts-Resampler (82 %) und der Eingangsmesser (66 %).
+Nächste Schritte nach Hebel:
+* #7 Gain-Schleife, `detect_peak` und Limiter: SIMD-Vorfilter für die Peak-Suche, Gain-Anwendung
+  vektorisiert (je Sample unveränderte Operation), Kopien im Limiter-Puffer (`memmove` 8 %) abbauen.
+* Danach #6, sobald der Aufwärts-Resampler begrenzt: Kanäle auf zwei Threads (bitgleich, CPU).
+* Offen aus M11: bekannte Abweichung bei früh endenden Audiospuren (D7), Speicher der zurückgehaltenen
+  192-kHz-Frames (float32 statt double ablegen, wo verlustfrei).
+
 Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
 `r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
 nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).
@@ -145,8 +160,9 @@ nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).
 * Klasse C (eigener Schalter, nie Standard): laufende Summen/Prefix-Sums für Fenster, float32-DSP,
   FFT/polyphase-Oversampling, schnellere `log10`/`pow`. Messen, wie oft `%.2f`-Statistik und PCM
   vom strikten Modus abweichen.
-* GPU: zurückgestellt. Apple-GPUs ohne f64 ⇒ für den strikten Pfad ungeeignet; höchstens
-  ordnungsunabhängige Operationen (Peak-Maxima) oder float32 im nicht-strikten Modus (wgpu).
+* GPU: gemessen (M11), kein Teil im Standardpfad (D14). Bitgleich möglich nur für den
+  float32-Aufwärts-Resampler (mit Subnormal-Prüfung, Stapel ≥ 64 Frames); float32-DSP auf der GPU
+  höchstens im nicht-strikten Modus.
 * x86-/Linux-Referenzsatz, CI.
 
 ## 6. Risiken
