@@ -654,12 +654,19 @@ pub fn benchmark(
                         let stats_path = want_stats.then(|| stats_tmp_path(si));
                         let (r, (_, st)) = measure(|| {
                             let p = match stage {
-                                Stage::Up => Proc::Conv(Converter::new(
-                                    be,
-                                    f0,
-                                    ftb,
-                                    &sink(ff::AV_SAMPLE_FMT_DBL, 192_000),
-                                )?),
+                                Stage::Up => Proc::Conv({
+                                    let mut c = Converter::new(
+                                        be,
+                                        f0,
+                                        ftb,
+                                        &sink(ff::AV_SAMPLE_FMT_DBL, 192_000),
+                                    )?;
+                                    // as in the threaded chain
+                                    if crate::chain::threads_default() {
+                                        c.split_channels()?;
+                                    }
+                                    c
+                                }),
                                 Stage::Down => Proc::Conv(Converter::new(
                                     be,
                                     f0,
