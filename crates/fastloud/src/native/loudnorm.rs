@@ -72,6 +72,7 @@
 
 use super::Ebur128Api;
 use super::libm;
+use super::limiter;
 use super::{channel, mode};
 use crate::av::{ChannelLayout, Frame, FramePool};
 use crate::error::{Result, check, invalid};
@@ -82,6 +83,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 const AV_NOPTS_VALUE: i64 = i64::MIN;
+/// Frames `detect_peak` checks at once for a value above the ceiling.
+const PEAK_BLOCK: i32 = 32;
 
 /// `enum FrameType` (af_loudnorm.c:32).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -270,6 +273,14 @@ pub(crate) struct Cov {
     delta_new: u32,
     lra_clamp: u32,
     detect_rejected: u32,
+    /// `detect_peak` blocks passed over (no value above the ceiling).
+    peak_skip: u32,
+    /// `detect_peak` blocks scanned value by value.
+    peak_scan: u32,
+    /// INNER_FRAME gain segments (more than frames: the rings wrapped).
+    gain_segments: u32,
+    /// INNER_FRAME gain value by value (buffer indices apart).
+    gain_slow: u32,
 }
 
 #[cfg(test)]
@@ -281,6 +292,23 @@ macro_rules! cov {
 #[cfg(not(test))]
 macro_rules! cov {
     ($s:ident . $f:ident) => {};
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: run the INNER_FRAME gain value by value (the fallback).
+    static GAIN_SLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn gain_slow_forced() -> bool {
+    #[cfg(test)]
+    {
+        GAIN_SLOW.with(|g| g.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// The input link of the filter: the frame queue and the `ff_inlink_*`
@@ -1120,7 +1148,8 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
     }
 
     /// af_loudnorm.c:173. Returns `(peak_delta, peak_value)`; `peak_value`
-    /// is only meaningful if `peak_delta != -1`.
+    /// is only meaningful if `peak_delta != -1`. Frames are checked in blocks
+    /// of [`PEAK_BLOCK`] first (see the loop).
     fn detect_peak(&mut self, offset: i32, nb_samples: i32, channels: i32) -> (i32, f64) {
         let ceiling = self.target_tp;
         let size = self.limiter_buf_size;
@@ -1138,54 +1167,85 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             }
         }
 
-        for n in 0..nb_samples {
-            let mut c = 0;
-            while c < channels {
-                let this = self.limiter_buf[wrap(index + c) as usize].abs();
-                let mut next = self.limiter_buf[wrap(index + c + channels) as usize].abs();
+        let chu = channels as usize;
+        let mut n = 0;
+        while n < nb_samples {
+            // Pre-filter: in a block of frames without any value above the
+            // ceiling nothing can be detected (`this > ceiling` fails), and
+            // the loop below would only set prev_smp[c] to the last value
+            // of every channel. Otherwise the block runs value by value.
+            let room = (size - index) / channels;
+            let end = if room > 0 {
+                let k = PEAK_BLOCK.min(nb_samples - n).min(room);
+                let (lo, hi) = (index as usize, (index + k * channels) as usize);
+                if !limiter::any_above(&self.limiter_buf[lo..hi], ceiling) {
+                    cov!(self.peak_skip);
+                    for c in 0..chu {
+                        self.prev_smp[c] = self.limiter_buf[hi - chu + c].abs();
+                    }
+                    n += k;
+                    index += k * channels;
+                    if index >= size {
+                        index -= size;
+                    }
+                    continue;
+                }
+                cov!(self.peak_scan);
+                n + k
+            } else {
+                n + 1
+            };
+            while n < end {
+                let mut c = 0;
+                while c < channels {
+                    let this = self.limiter_buf[wrap(index + c) as usize].abs();
+                    let mut next = self.limiter_buf[wrap(index + c + channels) as usize].abs();
 
-                if (self.prev_smp[c as usize] <= this)
-                    && (next <= this)
-                    && (this > ceiling)
-                    && (n > 0)
-                {
-                    let mut detected = true;
-                    for i in 2..12 {
-                        next = self.limiter_buf[wrap(index + c + (i * channels)) as usize].abs();
-                        if next > this {
-                            detected = false;
-                            break;
+                    if (self.prev_smp[c as usize] <= this)
+                        && (next <= this)
+                        && (this > ceiling)
+                        && (n > 0)
+                    {
+                        let mut detected = true;
+                        for i in 2..12 {
+                            next =
+                                self.limiter_buf[wrap(index + c + (i * channels)) as usize].abs();
+                            if next > this {
+                                detected = false;
+                                break;
+                            }
                         }
-                    }
 
-                    if !detected {
-                        cov!(self.detect_rejected);
-                        // `continue` of the `for c` loop: skips prev_smp[c] = this.
-                        c += 1;
-                        continue;
-                    }
-
-                    let mut max_peak = 0.0;
-                    for c2 in 0..channels {
-                        if c2 == 0 || self.limiter_buf[(index + c2) as usize].abs() > max_peak {
-                            max_peak = self.limiter_buf[(index + c2) as usize].abs();
+                        if !detected {
+                            cov!(self.detect_rejected);
+                            // `continue` of the `for c` loop: skips prev_smp[c] = this.
+                            c += 1;
+                            continue;
                         }
 
-                        self.prev_smp[c2 as usize] =
-                            self.limiter_buf[wrap(index + c2) as usize].abs();
+                        let mut max_peak = 0.0;
+                        for c2 in 0..channels {
+                            if c2 == 0 || self.limiter_buf[(index + c2) as usize].abs() > max_peak {
+                                max_peak = self.limiter_buf[(index + c2) as usize].abs();
+                            }
+
+                            self.prev_smp[c2 as usize] =
+                                self.limiter_buf[wrap(index + c2) as usize].abs();
+                        }
+
+                        self.peak_index = index;
+                        return (n, max_peak);
                     }
 
-                    self.peak_index = index;
-                    return (n, max_peak);
+                    self.prev_smp[c as usize] = this;
+                    c += 1;
                 }
 
-                self.prev_smp[c as usize] = this;
-                c += 1;
-            }
-
-            index += channels;
-            if index >= size {
-                index -= size;
+                index += channels;
+                if index >= size {
+                    index -= size;
+                }
+                n += 1;
             }
         }
         (-1, 0.0)
@@ -1370,16 +1430,33 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             }
         }
 
+        // out = limiter_buf, clamped to ±ceiling; in segments up to the end
+        // of the ring (`index` is a multiple of `channels`).
         let mut o = 0usize;
-        for _n in 0..nb_samples {
-            for c in 0..channels as usize {
-                out[o + c] = self.limiter_buf[index as usize + c];
-                if out[o + c].abs() > ceiling {
-                    out[o + c] = ceiling * (if out[o + c] < 0. { -1. } else { 1. });
+        let mut n = 0;
+        while n < nb_samples {
+            let room = (self.limiter_buf_size - index) / channels;
+            if room <= 0 {
+                // not reached (index < size); keeps the C indexing
+                let chu = channels as usize;
+                for c in 0..chu {
+                    out[o + c] = self.limiter_buf[index as usize + c];
+                    if out[o + c].abs() > ceiling {
+                        out[o + c] = ceiling * (if out[o + c] < 0. { -1. } else { 1. });
+                    }
                 }
+                o += chu;
+                index += channels;
+                n += 1;
+                continue;
             }
-            o += channels as usize;
-            index += channels;
+            let k = room.min(nb_samples - n);
+            let len = (k * channels) as usize;
+            let i = index as usize;
+            limiter::clamp(&mut out[o..o + len], &self.limiter_buf[i..i + len], ceiling);
+            o += len;
+            n += k;
+            index += k * channels;
             if index >= self.limiter_buf_size {
                 index -= self.limiter_buf_size;
             }
@@ -1642,8 +1719,72 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                     self.index + 11 - 30
                 });
 
-                let mut s_off = 0usize;
-                for n in 0..in_nb {
+                // Per value: buf[prev_buf_index] = src, then limiter_buf =
+                // buf[buf_index] * ramp * offset. buf_index runs 210 ms ahead
+                // of prev_buf_index (FIRST_FRAME advanced it while filling
+                // limiter_buf), so the values read are older input. When the
+                // ranges read and written in this frame do not overlap in the
+                // ring, the order does not matter: first limiter_buf from the
+                // range read, then src into the range written, both in
+                // segments up to the next ring wrap. Value by value otherwise.
+                let mut n0 = 0;
+                let len_all = in_nb * ch;
+                let mut dist = self.buf_index - self.prev_buf_index;
+                if dist < 0 {
+                    dist += self.buf_size;
+                }
+                if len_all <= dist
+                    && len_all <= self.buf_size - dist
+                    && self.limiter_buf_index < self.limiter_buf_size
+                    && self.buf_index < self.buf_size
+                    && self.prev_buf_index < self.buf_size
+                    && !gain_slow_forced()
+                {
+                    let mut n = 0;
+                    while n < in_nb {
+                        cov!(self.gain_segments);
+                        let k = (in_nb - n)
+                            .min((self.limiter_buf_size - self.limiter_buf_index) / ch)
+                            .min((self.buf_size - self.buf_index) / ch);
+                        let len = (k * ch) as usize;
+                        let (b, l) = (self.buf_index as usize, self.limiter_buf_index as usize);
+                        limiter::gain_ramp(
+                            &mut self.limiter_buf[l..l + len],
+                            &self.buf[b..b + len],
+                            chu,
+                            n as usize,
+                            in_nb as usize,
+                            gain,
+                            gain_next,
+                            self.offset,
+                        );
+                        n += k;
+                        self.limiter_buf_index += k * ch;
+                        if self.limiter_buf_index >= self.limiter_buf_size {
+                            self.limiter_buf_index -= self.limiter_buf_size;
+                        }
+                        self.buf_index += k * ch;
+                        if self.buf_index >= self.buf_size {
+                            self.buf_index -= self.buf_size;
+                        }
+                    }
+                    let mut n = 0;
+                    while n < in_nb {
+                        let k = (in_nb - n).min((self.buf_size - self.prev_buf_index) / ch);
+                        let len = (k * ch) as usize;
+                        let (w, o) = (self.prev_buf_index as usize, n as usize * chu);
+                        self.buf[w..w + len].copy_from_slice(&src[o..o + len]);
+                        n += k;
+                        self.prev_buf_index += k * ch;
+                        if self.prev_buf_index >= self.buf_size {
+                            self.prev_buf_index -= self.buf_size;
+                        }
+                    }
+                    n0 = in_nb;
+                }
+                let mut s_off = n0 as usize * chu;
+                for n in n0..in_nb {
+                    cov!(self.gain_slow);
                     for c in 0..chu {
                         self.buf[self.prev_buf_index as usize + c] = src[s_off + c];
                         // gain + (n / nb) * (gain_next - gain): fused.
@@ -2498,6 +2639,10 @@ mod tests {
             total.delta_new += c.delta_new;
             total.lra_clamp += c.lra_clamp;
             total.detect_rejected += c.detect_rejected;
+            total.peak_skip += c.peak_skip;
+            total.peak_scan += c.peak_scan;
+            total.gain_segments += c.gain_segments;
+            total.gain_slow += c.gain_slow;
         };
         for (params, kind) in [
             (p(-5., 20., -9.), Synth::Clipping),
@@ -2537,6 +2682,184 @@ mod tests {
         assert!(
             total.detect_rejected > 0,
             "detect_peak look-ahead rejection"
+        );
+        assert!(
+            total.peak_skip > 0 && total.peak_scan > 0,
+            "detect_peak pre-filter"
+        );
+        // every INNER_FRAME is one delta_new or delta_hold; more segments than
+        // frames: the rings wrapped inside frames
+        assert!(
+            total.gain_segments > total.delta_new + total.delta_hold,
+            "gain segments across ring wraps"
+        );
+        assert_eq!(total.gain_slow, 0, "the buf indices move in step");
+
+        // The value-by-value fallback of the gain, against the C code.
+        GAIN_SLOW.with(|g| g.set(true));
+        let r = run_synth(
+            "cov gain fallback",
+            &p(-14., 5., -1.),
+            2,
+            8.0,
+            Synth::Music,
+            Framing::fixed(19_200),
+        );
+        GAIN_SLOW.with(|g| g.set(false));
+        assert!(r.cov.gain_slow > 0 && r.cov.gain_segments == 0);
+    }
+
+    /// `detect_peak` as written in af_loudnorm.c:173, value by value (the
+    /// code before the block pre-filter).
+    #[allow(clippy::too_many_arguments)]
+    fn detect_peak_reference(
+        buf: &[f64],
+        size: i32,
+        limiter_buf_index: i32,
+        prev_smp: &mut [f64],
+        first: bool,
+        ceiling: f64,
+        offset: i32,
+        nb_samples: i32,
+        channels: i32,
+    ) -> (i32, f64, Option<i32>) {
+        let wrap = |x: i32| if x < size { x } else { x - size };
+        let mut index = limiter_buf_index + (offset * channels) + (1920 * channels);
+        if index >= size {
+            index -= size;
+        }
+        if first {
+            for c in 0..channels {
+                prev_smp[c as usize] = buf[(index + c - channels) as usize].abs();
+            }
+        }
+        for n in 0..nb_samples {
+            let mut c = 0;
+            while c < channels {
+                let this = buf[wrap(index + c) as usize].abs();
+                let mut next = buf[wrap(index + c + channels) as usize].abs();
+                if (prev_smp[c as usize] <= this) && (next <= this) && (this > ceiling) && (n > 0) {
+                    let mut detected = true;
+                    for i in 2..12 {
+                        next = buf[wrap(index + c + (i * channels)) as usize].abs();
+                        if next > this {
+                            detected = false;
+                            break;
+                        }
+                    }
+                    if !detected {
+                        c += 1;
+                        continue;
+                    }
+                    let mut max_peak = 0.0;
+                    for c2 in 0..channels {
+                        if c2 == 0 || buf[(index + c2) as usize].abs() > max_peak {
+                            max_peak = buf[(index + c2) as usize].abs();
+                        }
+                        prev_smp[c2 as usize] = buf[wrap(index + c2) as usize].abs();
+                    }
+                    return (n, max_peak, Some(index));
+                }
+                prev_smp[c as usize] = this;
+                c += 1;
+            }
+            index += channels;
+            if index >= size {
+                index -= size;
+            }
+        }
+        (-1, 0.0, None)
+    }
+
+    #[test]
+    fn detect_peak_prefilter_matches_scalar() {
+        use super::super::ebur128::Ebur128;
+        // Random limiter buffers (values below the ceiling, sparse peaks
+        // above it, NaN), random ring positions, prev_smp states and ranges:
+        // the block pre-filter must give the result, the peak position and
+        // the prev_smp state of the value-by-value code.
+        let tb = ff::av_make_q(1, 192_000);
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (mut found, mut skipped) = (0, 0);
+        for ch in [1usize, 2, 3, 6, 8] {
+            let layout = default_layout(ch);
+            let mut ln =
+                Loudnorm::<Ebur128>::new(&p(-16., 11., -1.5), false, &layout, 192_000, tb).unwrap();
+            let size = ln.limiter_buf_size;
+            let ceiling = ln.target_tp;
+            for case in 0..150u32 {
+                // per mille: peaks, NaN
+                let (peaks, nans) = match case % 4 {
+                    0 => (1, 1),
+                    1 => (5, 0),
+                    2 => (20, 50),
+                    _ => (2, 10),
+                };
+                for v in ln.limiter_buf.iter_mut() {
+                    let r = rnd();
+                    let x = ((r >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 1.9 * ceiling;
+                    let m = r % 1000;
+                    *v = if m < peaks {
+                        x.signum() * ceiling * (1.0 + (r >> 40) as f64 / (1u64 << 24) as f64)
+                    } else if m < peaks + nans {
+                        if r & 1 == 0 { f64::NAN } else { -f64::NAN }
+                    } else {
+                        x
+                    };
+                }
+                for v in ln.prev_smp.iter_mut() {
+                    let r = rnd();
+                    *v = match r % 4 {
+                        0 => f64::NAN,
+                        1 => ceiling * 3.0,
+                        _ => ((r >> 11) as f64 / (1u64 << 53) as f64) * ceiling,
+                    };
+                }
+                let lbi = (rnd() % (size / ch as i32) as u64) as i32 * ch as i32;
+                ln.limiter_buf_index = lbi;
+                let first = case % 9 == 0;
+                ln.frame_type = if first {
+                    FrameType::First
+                } else {
+                    FrameType::Inner
+                };
+                let offset = (rnd() % 19_201) as i32;
+                let nb = 1 + (rnd() % 19_200) as i32;
+                let mut prev = ln.prev_smp.clone();
+                let want = detect_peak_reference(
+                    &ln.limiter_buf,
+                    size,
+                    lbi,
+                    &mut prev,
+                    first,
+                    ceiling,
+                    offset,
+                    nb,
+                    ch as i32,
+                );
+                let skip0 = ln.cov.peak_skip;
+                let got = ln.detect_peak(offset, nb, ch as i32);
+                let ctx = format!("ch {ch} case {case}");
+                assert_eq!(got.0, want.0, "{ctx}: peak_delta");
+                assert_eq!(got.1.to_bits(), want.1.to_bits(), "{ctx}: peak value");
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&ln.prev_smp), bits(&prev), "{ctx}: prev_smp");
+                if let Some(i) = want.2 {
+                    assert_eq!(ln.peak_index, i, "{ctx}: peak_index");
+                    found += 1;
+                }
+                skipped += usize::from(ln.cov.peak_skip > skip0);
+            }
+        }
+        assert!(
+            found > 300 && skipped > 300,
+            "found {found}, skipped {skipped}"
         );
     }
 
