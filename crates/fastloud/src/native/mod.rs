@@ -13,6 +13,7 @@
 
 pub mod ebur128;
 pub mod libm;
+pub mod limiter;
 pub mod loudnorm;
 pub mod resample;
 
