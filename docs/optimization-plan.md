@@ -151,6 +151,16 @@ Nächste Schritte nach Hebel:
 * Offen aus M11: bekannte Abweichung bei früh endenden Audiospuren (D7), Speicher der zurückgehaltenen
   192-kHz-Frames (float32 statt double ablegen, wo verlustfrei).
 
+**Stand 2026-12-15 (M12):** #7 umgesetzt: Gain-Rampe, Peak-Vorfilter (Blöcke von 32 Frames ohne
+Wert über der Decke werden übersprungen) und Ausgabe-Klemme des Limiters mit NEON, je Wert gleiche
+Operationen. loudnorm-Stufe 1,45–1,51× schneller, Kette −6–11 % Wandzeit und −18 % CPU-Zeit, e2e
+−16–17 % CPU-Zeit; ganze Filme bitidentisch. Profil M12: loudnorm nur noch 45 % belegt, kritischer
+Pfad ist der Aufwärts-Resampler (99 %). Nächste Schritte:
+* #6 Aufwärts-Resampler: Kanäle auf zwei Threads (eigener Resampler je Hälfte; Zustand hängt nur von
+  den Framegrößen ab), Ausgabe direkt in den gepackten Frame.
+* Danach Eingangsmesser (82 %) und Decoder (73 %); im loudnorm-Thread bleibt vor allem `memmove`
+  (18 %, Chunk-Zusammenbau und Ring).
+
 Danach verbleibender serieller Kern: Gain-Regler (1 `pow` je 100 ms), Gain-Anwendung, Limiter,
 `r128_out` bis zum Umschalten. Ob das Forschungsziel 5–10× erreicht wird, entscheidet die Messung
 nach #1–#6 (Amdahl: der serielle Rest bestimmt die Grenze).

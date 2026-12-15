@@ -566,3 +566,76 @@ angehängter Block mit Randwerten (Subnormale, Extremwerte).
 
   Frame für Frame ist die GPU langsamer als die CPU (0,81 gegen 0,40 s); erst ab ~8 Frames je
   Dispatch schneller. Entscheidung: D14.
+
+## M12 – Stufe 5: Gain-Rampe, Peak-Vorfilter und Ausgabe-Klemme von loudnorm vektorisiert (#7) (2026-12-15)
+Binaries: `gating` = `work/verify/fastloud-b8c481d` (Stand M11), `lim` = `fastloud-ffd1529`
+(SHA-1 d02cc5b8…). Was sich geändert hat (`native/limiter.rs`, `native/loudnorm.rs`):
+* Gain-Schleife (`INNER_FRAME`): `buf_index` läuft dem Lesezeiger `prev_buf_index` immer um die
+  Limiter-Puffergröße (210 ms) voraus, Lese- und Schreibbereich eines Frames überlappen also nicht.
+  Dann rechnet ein NEON-Kern die Rampe `fma((n0 + f) / nb, gain_next − gain, gain)` für zwei Frames
+  auf einmal und multipliziert kanalpaarweise; das Zurückschreiben der Eingabe in den 3-s-Ring ist
+  eine Kopie. Sonst (oder im Test erzwungen) bleibt die alte Schleife Wert für Wert.
+* `detect_peak`: Vorfilter je Block von 32 Frames. Liegt kein |x| über der Decke, kann im Block
+  nichts erkannt werden; einziger Effekt ist `prev_smp` = |letzter Wert| je Kanal. Blöcke mit einem
+  Kandidaten laufen durch den unveränderten Code.
+* Ausgabe-Klemme des Limiters: NEON-Vergleich und Auswahl, ringstückweise.
+Gleiche Operationen in gleicher Reihenfolge je Wert, kein Fast-Math. Rohdaten `work/bench/*-m12`,
+Logs `work/verify/{tests,accept,synth,film,bench-m12}-ffd1529*`, Profil `work/profile/*-m12-tm2`.
+
+### Bitvergleich (ffref gegen FFmpeg 9.0.2, `ffd1529`)
+| Prüfung | Ergebnis |
+|---|---|
+| Workspace-Tests | 119 bestanden, 5 ignoriert (neu: Kerne gegen Skalar mit NaN/±0/Inf/Subnormalen, Peak-Vorfilter gegen alten Code, erzwungener Rückfallpfad) |
+| synthetische Suite | 119 identisch, 6 XFAIL, 0 Fehler |
+| 8 Ausschnitt-Prüfungen wie M8 | identisch |
+| **ganze Filme** (testmovie1, testmovie2, testmovie3) | **identisch** |
+| starke Begrenzung auf echtem Audio: testmovie1 `-8 / 20 / -6` 2 Pässe, testmovie2 `-9 / 5 / -4` 1 Pass | identisch |
+| testmovie3 `--tracks parallel` | identisch |
+| Paketreihenfolge im Container, 4 Läufe testmovie2 1 Pass | 4× gleich (`8475291e51c7`) |
+
+Gegenproben mit absichtlich eingebauten Fehlern (Peak-Vorfilter überspringt immer, kein
+`prev_smp` im übersprungenen Block, erster statt letzter Frame für `prev_smp`, Vorzeichen der Klemme,
+Index der Rampe): Die bestehenden loudnorm-Tests (Vergleich mit dem C-Code) erkannten 3 von 5; die
+beiden `prev_smp`-Fehler wirken nur, wenn der nächste Block knapp über der Decke beginnt. Der neue
+Test `detect_peak_prefilter_matches_scalar` (zufällige Puffer, Spitzen, NaN, Startzustände, 1–8
+Kanäle) erkennt alle drei Vorfilter-Fehler.
+
+### Geschwindigkeit (120 s Audio; 1 Aufwärm- + 3 Messläufe, Median)
+Load beim Start 1,9 (davor Filmabnahme), am Ende 4,0. Rohdaten `work/bench/20261215-112707-m12`.
+
+| Stufe (Median, s) | testmovie1 gating / lim | testmovie2 gating / lim | testmovie3 gating / lim |
+|---|---|---|---|
+| loudnorm (Eingangsmesser + loudnorm, 192k) | 0,659 / **0,435** (1,51×) | 0,632 / **0,435** (1,45×) | 0,640 / **0,438** (1,46×) |
+| chain | 0,714 / **0,633** | 0,693 / **0,653** | 0,703 / **0,635** |
+| chain CPU-s | 2,65 / **2,17** | 2,63 / **2,14** | 2,64 / **2,16** |
+| up (48 → 192 kHz, unverändert) | 0,486 / 0,487 | 0,486 / 0,487 | 0,486 / 0,487 |
+
+e2e (`fastloud IN OUT`, 2 Pässe, Spur für Spur), Wandzeit in s (Spanne), CPU-Sekunden:
+
+| Ausschnitt | ffmpeg | gating | lim | CPU-s ffmpeg / gating / lim |
+|---|---|---|---|---|
+| testmovie1 (1 Spur 5.1) | 24,46 | 1,68 (1,67–1,71) | **1,41** (1,41–1,42) | 25,6 / 6,0 / **5,1** |
+| testmovie2 (2 Spuren) | 26,17 | 2,97 (2,97–2,97) | **2,76** (2,76–2,79) | 55,2 / 12,2 / **10,2** |
+| testmovie3 (2 Spuren) | 27,00 | 3,14 (3,14–3,14) | 3,22 (2,90–3,37) | 56,5 / 12,4 / **10,9** |
+
+* loudnorm-Stufe 1,45–1,51× schneller, CPU-Zeit der Kette −18 %, e2e −16–17 % CPU-Zeit.
+* Wandzeit e2e: testmovie1 −16 %, testmovie2 −7 %; testmovie3 streut stark (2,90–3,37 s, Load stieg zum Ende
+  auf 4) und ist hier nicht auswertbar – zweite Messung in M13.
+* Die Kette gewinnt weniger als die loudnorm-Stufe: Der Aufwärts-Resampler (0,49 s) ist jetzt die
+  langsamste Stufe und begrenzt den Durchsatz.
+
+### Profil (ganzer Film testmovie2, Pass 1, `ffd1529`, 20 s ab Sekunde 5, je Thread)
+`work/profile/20261215-113652-m12-tm2`, Load ~4.
+
+| Thread | belegt | größte Anteile (an allen Samples des Threads) |
+|---|---|---|
+| Aufwärts-Resampler 48 → 192 kHz | **99,3 %** | Kern 74,7 %, `swr_convert` 13,6 %, `multiple_resample` 5,3 %, `memmove` 4,1 % |
+| Eingangsmesser | 81,6 % | K-Filter 23 %, Fensterketten 26 %, Sample-Peak 8 % |
+| Decoder | 73,4 % | libavcodec 60 %, Frame-Hash (D12) 6 % |
+| `r128_out` | 58,1 % | K-Filter 25 %, Quadratsummen 19 %, Sample-Peak 7 % |
+| loudnorm | 45,3 % | `memmove` 17,9 %, Gain-Rampe 11,9 %, Limiter 7,7 %, `detect_peak` 6,5 % |
+| Demuxer | 11,6 % | überwiegend Warten |
+
+* loudnorm von 99,6 % (M11) auf 45 % belegt; der Rest des Threads ist jetzt vor allem Kopieren
+  (Chunk-Zusammenbau, Ring).
+* Kritischer Pfad ist der Aufwärts-Resampler – nächster Schritt #6 (Kanäle auf zwei Threads).
