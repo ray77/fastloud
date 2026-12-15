@@ -449,6 +449,20 @@ impl ChannelLayout {
         })?;
         Ok(ChannelLayout(l))
     }
+    /// Parses an FFmpeg layout description such as `5.1(side)`.
+    pub fn from_description(s: &str) -> Result<Self> {
+        let c = cstring(s)?;
+        let mut l = ff::AVChannelLayout::default();
+        check(
+            unsafe { ff::av_channel_layout_from_string(&mut l, c.as_ptr()) },
+            || format!("unknown channel layout '{s}'"),
+        )?;
+        Ok(ChannelLayout(l))
+    }
+    /// Same channels in the same order.
+    pub fn same_as(&self, other: &ChannelLayout) -> bool {
+        unsafe { ff::av_channel_layout_compare(&self.0, &other.0) == 0 }
+    }
     pub fn nb_channels(&self) -> usize {
         self.0.nb_channels.max(0) as usize
     }
@@ -519,6 +533,49 @@ impl CodecParams {
     }
     pub fn channel_layout(&self) -> Result<ChannelLayout> {
         unsafe { ChannelLayout::copy_from(&(*self.0).ch_layout) }
+    }
+    /// Parameters of an audio stream, for tests: codec, layout description
+    /// (`"N channels"` = known only by its count), rate, bit rate.
+    #[cfg(test)]
+    pub(crate) fn audio(id: ff::AVCodecID, layout: &str, rate: i32, bit_rate: i64) -> Self {
+        let p = unsafe { ff::avcodec_parameters_alloc() };
+        assert!(!p.is_null());
+        unsafe {
+            (*p).codec_type = ff::AVMEDIA_TYPE_AUDIO;
+            (*p).codec_id = id;
+            (*p).sample_rate = rate;
+            (*p).bit_rate = bit_rate;
+            match layout.strip_suffix(" channels") {
+                Some(n) => {
+                    ff::av_channel_layout_uninit(&mut (*p).ch_layout);
+                    (*p).ch_layout.order = ff::AV_CHANNEL_ORDER_UNSPEC;
+                    (*p).ch_layout.nb_channels = n.parse().unwrap();
+                }
+                None => {
+                    let l = ChannelLayout::from_description(layout).unwrap();
+                    ff::av_channel_layout_copy(&mut (*p).ch_layout, l.as_ptr());
+                }
+            }
+        }
+        CodecParams(p)
+    }
+    /// The ffmpeg CLI's `guess_input_channel_layout` (ffmpeg_demux.c) with
+    /// the default `guess_layout_max`: a layout known only by its channel
+    /// count (PCM in Matroska, for example) becomes the default layout for
+    /// that count, e.g. 8 channels -> 7.1. Returns the guess.
+    pub fn guess_channel_layout(&mut self) -> Option<String> {
+        unsafe {
+            let l = &mut (*self.0).ch_layout;
+            if l.order != ff::AV_CHANNEL_ORDER_UNSPEC {
+                return None;
+            }
+            let n = l.nb_channels;
+            ff::av_channel_layout_uninit(l);
+            ff::av_channel_layout_default(l, n);
+            (l.order != ff::AV_CHANNEL_ORDER_UNSPEC)
+                .then(|| ChannelLayout::copy_from(l).ok().map(|c| c.describe()))
+                .flatten()
+        }
     }
 }
 
@@ -821,6 +878,36 @@ pub fn find_encoder_by_name(name: &str) -> Result<*const ff::AVCodec> {
         return invalid(format!("encoder '{name}' is not an audio encoder"));
     }
     Ok(codec)
+}
+
+/// Channel layouts an encoder accepts (`None` = unrestricted).
+pub(crate) fn encoder_ch_layouts(codec: *const ff::AVCodec) -> Option<Vec<ChannelLayout>> {
+    unsafe {
+        let mut cfg: *const std::os::raw::c_void = ptr::null();
+        let mut n: c_int = 0;
+        let r = ff::avcodec_get_supported_config(
+            ptr::null(),
+            codec,
+            ff::AV_CODEC_CONFIG_CHANNEL_LAYOUT,
+            0,
+            &mut cfg,
+            &mut n,
+        );
+        if r < 0 || cfg.is_null() {
+            return None;
+        }
+        std::slice::from_raw_parts(cfg as *const ff::AVChannelLayout, n as usize)
+            .iter()
+            .map(|l| ChannelLayout::copy_from(l))
+            .collect::<Result<Vec<_>>>()
+            .ok()
+    }
+}
+
+/// Whether FFmpeg marks the encoder experimental: the ffmpeg CLI refuses it
+/// without `-strict experimental` (FFmpeg's DTS and TrueHD encoders).
+pub(crate) fn encoder_is_experimental(codec: *const ff::AVCodec) -> bool {
+    unsafe { (*codec).capabilities & ff::AV_CODEC_CAP_EXPERIMENTAL as c_int != 0 }
 }
 
 pub fn find_encoder_by_id(id: ff::AVCodecID) -> Result<*const ff::AVCodec> {

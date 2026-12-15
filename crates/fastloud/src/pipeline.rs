@@ -275,6 +275,8 @@ pub struct StreamResult {
     pub decoder: String,
     pub input_layout: String,
     pub input_sample_rate: i32,
+    /// Layout the stream was mixed down to before loudnorm (D17).
+    pub downmix: Option<String>,
     pub stats: LoudnormStats,
     pub samples_in: u64,
     pub samples_out: u64,
@@ -355,6 +357,8 @@ struct Worker {
     input_index: usize,
     audio_index: usize,
     params: LoudnormParams,
+    /// Mix down to this layout before loudnorm (D17).
+    downmix: Option<String>,
     decoder: Decoder,
     pkt_tb: ff::AVRational,
     sink: Sink,
@@ -507,6 +511,7 @@ impl Worker {
             decoder,
             input_layout: layout,
             input_sample_rate: rate,
+            downmix: self.downmix.clone(),
             stats,
             samples_in: self.samples_in,
             samples_out: self.samples_out,
@@ -588,7 +593,10 @@ impl Worker {
     fn init_graph(&mut self, first: &Frame, tb: ff::AVRational) -> Result<()> {
         let layout = unsafe { av::ChannelLayout::copy_from(&(*first.as_ptr()).ch_layout)? };
         let spec = match &self.sink {
-            Sink::Discard => SinkSpec::default(),
+            Sink::Discard => SinkSpec {
+                downmix: self.downmix.clone(),
+                ..SinkSpec::default()
+            },
             Sink::Encode {
                 codec, sample_rate, ..
             } => {
@@ -604,7 +612,8 @@ impl Worker {
                 SinkSpec {
                     sample_fmts: av::encoder_sample_fmts(*codec),
                     sample_rate: Some(rate),
-                    ch_layout: Some(layout.describe()),
+                    ch_layout: Some(self.downmix.clone().unwrap_or_else(|| layout.describe())),
+                    downmix: self.downmix.clone(),
                 }
             }
             Sink::Pcm {
@@ -615,6 +624,7 @@ impl Worker {
                 sample_fmts: Some(vec![*sample_fmt]),
                 sample_rate: Some(sample_rate.unwrap_or(first.sample_rate())),
                 ch_layout: Some(layout.describe()),
+                downmix: None,
             },
         };
         let mode = match (&self.replay, self.record) {
@@ -889,6 +899,8 @@ struct WorkerSpec {
     input_index: usize,
     audio_index: usize,
     params: LoudnormParams,
+    /// Mix down to this layout before loudnorm (D17).
+    downmix: Option<String>,
     sink: Sink,
     /// Analysis pass of a run that may replay: record a trace.
     record: bool,
@@ -904,7 +916,10 @@ fn make_worker(
     pass: u32,
 ) -> Result<Worker> {
     let st = input.stream(spec.input_index);
-    let par = unsafe { CodecParams::copy_from((*st).codecpar)? };
+    let mut par = unsafe { CodecParams::copy_from((*st).codecpar)? };
+    if let Some(l) = par.guess_channel_layout() {
+        log::debug!("stream {}: guessed channel layout {l}", spec.input_index);
+    }
     let pkt_tb = input.stream_time_base(spec.input_index);
     let decoder = Decoder::new(&par, pkt_tb)?;
     let dump = match &common.dump_pcm {
@@ -923,6 +938,7 @@ fn make_worker(
         input_index: spec.input_index,
         audio_index: spec.audio_index,
         params: spec.params,
+        downmix: spec.downmix,
         decoder,
         pkt_tb,
         sink: spec.sink,
@@ -1477,7 +1493,7 @@ pub fn analyze(
     common: &CommonOptions,
     progress: Option<(&ProgressFn, u32, u32)>,
 ) -> Result<PassReport> {
-    analyze_impl(input_path, params, common, Prog::new(progress), false)
+    analyze_impl(input_path, params, common, Prog::new(progress), false, None)
 }
 
 /// [`analyze`] that also records what the second pass of a two-pass run can
@@ -1488,12 +1504,25 @@ pub fn analyze_traced(
     common: &CommonOptions,
     progress: Option<(&ProgressFn, u32, u32)>,
 ) -> Result<(PassReport, PassTrace)> {
+    analyze_traced_for(input_path, params, common, progress, None)
+}
+
+/// [`analyze_traced`] that measures every stream as `enc` will encode it:
+/// mixed down first where its encoder needs that (D17).
+fn analyze_traced_for(
+    input_path: &Path,
+    params: &LoudnormParams,
+    common: &CommonOptions,
+    progress: Option<(&ProgressFn, u32, u32)>,
+    enc: Option<&EncodeOptions>,
+) -> Result<(PassReport, PassTrace)> {
     let mut r = analyze_impl(
         input_path,
         params,
         common,
         Prog::new(progress),
         common.backend != Backend::Reference,
+        enc,
     )?;
     let streams = r
         .streams
@@ -1515,6 +1544,7 @@ fn analyze_impl(
     common: &CommonOptions,
     progress: Option<Prog>,
     record: bool,
+    enc: Option<&EncodeOptions>,
 ) -> Result<PassReport> {
     params.validate()?;
     let t0 = Instant::now();
@@ -1536,7 +1566,7 @@ fn analyze_impl(
                 ..common.clone()
             };
             let prog = progress.map(|p| p.track(k as u32 + 1, n));
-            streams.extend(analyze_impl(input_path, params, &c, prog, record)?.streams);
+            streams.extend(analyze_impl(input_path, params, &c, prog, record, enc)?.streams);
         }
         return Ok(PassReport {
             pass: 1,
@@ -1552,12 +1582,20 @@ fn analyze_impl(
     for (w, &si) in selected.iter().enumerate() {
         routes[si] = Route::Audio(w);
         let audio_index = audio_all.iter().position(|&x| x == si).unwrap();
+        let downmix = match enc {
+            Some(e) => {
+                let par = unsafe { CodecParams::copy_from((*input.stream(si)).codecpar)? };
+                plan_output(&par, e)?.downmix
+            }
+            None => None,
+        };
         workers.push(make_worker(
             &input,
             WorkerSpec {
                 input_index: si,
                 audio_index,
                 params: params.clone(),
+                downmix,
                 sink: Sink::Discard,
                 record,
                 replay: None,
@@ -1577,12 +1615,113 @@ fn analyze_impl(
     })
 }
 
+/// Encoder for sources FFmpeg decodes but has no stable encoder for
+/// (TrueHD, DTS, ...), and its bit rate (D17).
+const FALLBACK_ENCODER: &str = "ac3";
+const FALLBACK_BIT_RATE: i64 = 640_000;
+/// Layout for sources with more channels than their encoder stores (D17).
+const DOWNMIX_LAYOUT: &str = "5.1(side)";
+
+/// How one selected audio stream is encoded.
+struct OutputPlan {
+    codec: *const ff::AVCodec,
+    bit_rate: i64,
+    /// Output sample rate (`None` = the source's).
+    sample_rate: Option<i32>,
+    /// Mix down to this layout before loudnorm.
+    downmix: Option<String>,
+    /// Where the output differs from the source's codec and layout.
+    notes: Vec<String>,
+}
+
+/// The output rule (D17): the requested encoder, else the source's codec,
+/// and where FFmpeg has no stable encoder for that one, AC3 at 640 kbit/s.
+/// A layout the encoder cannot store (7.1 into AC3) is mixed down to
+/// 5.1(side) before loudnorm, so that loudnorm measures and limits the
+/// channels that are delivered. A source rate the encoder does not take
+/// (96 kHz into AC3) becomes the closest one it takes, as the ffmpeg CLI
+/// picks it without `-ar`.
+fn plan_output(par: &CodecParams, enc: &EncodeOptions) -> Result<OutputPlan> {
+    let mut par = unsafe { CodecParams::copy_from(par.as_ptr())? };
+    par.guess_channel_layout();
+    let mut notes = Vec::new();
+    let (codec, fallback) = match &enc.codec {
+        Some(name) => (av::find_encoder_by_name(name)?, false),
+        None => match av::find_encoder_by_id(par.codec_id()) {
+            Ok(c) if !av::encoder_is_experimental(c) => (c, false),
+            _ => {
+                notes.push(format!(
+                    "FFmpeg has no stable {} encoder: writing {FALLBACK_ENCODER} at {} kbit/s",
+                    codec_name(par.codec_id()),
+                    FALLBACK_BIT_RATE / 1000
+                ));
+                (av::find_encoder_by_name(FALLBACK_ENCODER)?, true)
+            }
+        },
+    };
+    let bit_rate = enc.bit_rate.unwrap_or(if fallback {
+        FALLBACK_BIT_RATE
+    } else if enc.codec.is_none() {
+        par.bit_rate()
+    } else {
+        0
+    });
+    let src_rate = par.sample_rate();
+    let sample_rate = match (enc.sample_rate, av::encoder_sample_rates(codec)) {
+        (None, Some(rates)) if !rates.contains(&src_rate) && !rates.is_empty() => {
+            // closest rate, the higher one on a tie
+            let r = *rates
+                .iter()
+                .min_by_key(|&&r| ((r - src_rate).abs(), -r))
+                .unwrap();
+            notes.push(format!(
+                "{} does not take {src_rate} Hz: resampling to {r} Hz",
+                encoder_name(codec)
+            ));
+            Some(r)
+        }
+        (r, _) => r,
+    };
+    let src = par.channel_layout()?;
+    let downmix = match av::encoder_ch_layouts(codec) {
+        Some(ok)
+            if src.0.order == ff::AV_CHANNEL_ORDER_NATIVE
+                && !ok.iter().any(|l| l.same_as(&src)) =>
+        {
+            let to = av::ChannelLayout::from_description(DOWNMIX_LAYOUT)?;
+            if src.nb_channels() <= to.nb_channels() || !ok.iter().any(|l| l.same_as(&to)) {
+                return invalid(format!(
+                    "encoder {} cannot store {} audio (choose another one with --codec)",
+                    encoder_name(codec),
+                    src.describe()
+                ));
+            }
+            notes.push(format!(
+                "{} cannot store {}: mixing it down to {DOWNMIX_LAYOUT} before loudnorm",
+                encoder_name(codec),
+                src.describe()
+            ));
+            Some(DOWNMIX_LAYOUT.to_string())
+        }
+        _ => None,
+    };
+    Ok(OutputPlan {
+        codec,
+        bit_rate,
+        sample_rate,
+        downmix,
+        notes,
+    })
+}
+
 /// Output codec choice.
 #[derive(Clone, Debug, Default)]
 pub struct EncodeOptions {
-    /// Encoder name (`ac3`, `aac`, `eac3`, `flac`, ...). `None` = same codec as the source.
+    /// Encoder name (`ac3`, `aac`, `eac3`, `flac`, ...). `None` = same codec
+    /// as the source, or AC3 where FFmpeg has no stable encoder for it (D17).
     pub codec: Option<String>,
-    /// Bit rate in bit/s. `None` = source bit rate (or encoder default).
+    /// Bit rate in bit/s. `None` = source bit rate (or encoder default; 640
+    /// kbit/s for the AC3 fallback).
     pub bit_rate: Option<i64>,
     /// Output sample rate. `None` = source sample rate.
     pub sample_rate: Option<i32>,
@@ -1684,10 +1823,8 @@ fn normalize_pass_ex(
         let ty = input.stream_type(si);
         if let Some(w) = selected.iter().position(|&x| x == si) {
             let par = unsafe { CodecParams::copy_from((*st).codecpar)? };
-            let codec = match &enc.codec {
-                Some(name) => av::find_encoder_by_name(name)?,
-                None => av::find_encoder_by_id(par.codec_id())?,
-            };
+            let plan = plan_output(&par, enc)?;
+            let codec = plan.codec;
             let cid = unsafe { (*codec).id };
             if !out.supports_codec(cid) {
                 return invalid(format!(
@@ -1696,11 +1833,7 @@ fn normalize_pass_ex(
                     codec_name(cid)
                 ));
             }
-            let bit_rate = enc.bit_rate.unwrap_or(if enc.codec.is_none() {
-                par.bit_rate()
-            } else {
-                0
-            });
+            let bit_rate = plan.bit_rate;
             let tag = format!(
                 "FastLoud {} (lavc {})",
                 env!("CARGO_PKG_VERSION"),
@@ -1722,15 +1855,19 @@ fn normalize_pass_ex(
             }
             routes[si] = Route::Audio(workers.len());
             let audio_index = audio_all.iter().position(|&x| x == si).unwrap();
+            for note in &plan.notes {
+                log::warn!("a:{audio_index}: {note}");
+            }
             workers.push(make_worker(
                 &input,
                 WorkerSpec {
                     input_index: si,
                     audio_index,
                     params: per_stream(w),
+                    downmix: plan.downmix.clone(),
                     sink: Sink::Encode {
                         codec,
-                        sample_rate: enc.sample_rate,
+                        sample_rate: plan.sample_rate,
                         out_index,
                         stage: Some(EncodeStage::new(
                             codec,
@@ -1886,11 +2023,13 @@ pub(crate) fn normalize_with(
             ..common.clone()
         };
         let a = if replay {
-            let (a, t) = analyze_traced(input, params, &c, progress.map(|p| (p, 1, 2)))?;
+            let (a, t) =
+                analyze_traced_for(input, params, &c, progress.map(|p| (p, 1, 2)), Some(enc))?;
             trace = Some(tweak(t));
             a
         } else {
-            analyze(input, params, &c, progress.map(|p| (p, 1, 2)))?
+            let prog = Prog::new(progress.map(|p| (p, 1, 2)));
+            analyze_impl(input, params, &c, prog, false, Some(enc))?
         };
         for s in &a.streams {
             let mut p = params.clone();
@@ -2016,6 +2155,7 @@ pub fn render_pcm_traced(
             input_index: si,
             audio_index,
             params: params.clone(),
+            downmix: None,
             sink: Sink::Pcm {
                 sample_fmt,
                 sample_rate,
@@ -2468,6 +2608,94 @@ mod tests {
         assert!(packets(&a) == packets(&b));
         assert!(spools_in(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D17: fallback encoder, downmix, rate and the options that override them.
+    #[test]
+    fn output_plan_rule() {
+        fn plan(
+            id: ff::AVCodecID,
+            layout: &str,
+            rate: i32,
+            bit_rate: i64,
+            codec: Option<&str>,
+            br: Option<i64>,
+        ) -> (String, i64, Option<i32>, Option<String>, usize) {
+            let par = CodecParams::audio(id, layout, rate, bit_rate);
+            let enc = EncodeOptions {
+                codec: codec.map(str::to_string),
+                bit_rate: br,
+                ..Default::default()
+            };
+            let p = plan_output(&par, &enc).unwrap();
+            (
+                encoder_name(p.codec),
+                p.bit_rate,
+                p.sample_rate,
+                p.downmix,
+                p.notes.len(),
+            )
+        }
+        let side = Some("5.1(side)".to_string());
+        // no stable encoder: AC3 640k, 7.1 mixed down
+        assert_eq!(
+            plan(ff::AV_CODEC_ID_TRUEHD, "7.1", 48000, 0, None, None),
+            ("ac3".into(), 640_000, None, side.clone(), 2)
+        );
+        assert_eq!(
+            plan(
+                ff::AV_CODEC_ID_DTS,
+                "5.1(side)",
+                48000,
+                1_509_000,
+                None,
+                None
+            ),
+            ("ac3".into(), 640_000, None, None, 1)
+        );
+        // ... and 96 kHz down to 48 kHz
+        assert_eq!(
+            plan(ff::AV_CODEC_ID_TRUEHD, "5.1(side)", 96000, 0, None, None),
+            ("ac3".into(), 640_000, Some(48000), None, 2)
+        );
+        // stable encoder: kept with the source bit rate, no notes
+        assert_eq!(
+            plan(ff::AV_CODEC_ID_AC3, "5.1(side)", 48000, 448_000, None, None),
+            ("ac3".into(), 448_000, None, None, 0)
+        );
+        // E-AC3 7.1 stays E-AC3, but as 5.1(side)
+        assert_eq!(
+            plan(ff::AV_CODEC_ID_EAC3, "7.1", 48000, 1_024_000, None, None),
+            ("eac3".into(), 1_024_000, None, side.clone(), 1)
+        );
+        // --codec / --bitrate win; FLAC takes 7.1 as it is
+        assert_eq!(
+            plan(ff::AV_CODEC_ID_TRUEHD, "7.1", 48000, 0, Some("flac"), None),
+            ("flac".into(), 0, None, None, 0)
+        );
+        assert_eq!(
+            plan(ff::AV_CODEC_ID_TRUEHD, "7.1", 48000, 0, None, Some(448_000)),
+            ("ac3".into(), 448_000, None, side.clone(), 2)
+        );
+        // a layout known only by its channel count is guessed like the CLI does
+        assert_eq!(
+            plan(
+                ff::AV_CODEC_ID_PCM_S24LE,
+                "8 channels",
+                48000,
+                0,
+                Some("ac3"),
+                None
+            ),
+            ("ac3".into(), 0, None, side, 1)
+        );
+        // six channels AC3 cannot store: no downmix that would make sense
+        let par = CodecParams::audio(ff::AV_CODEC_ID_FLAC, "6.0", 48000, 0);
+        let enc = EncodeOptions {
+            codec: Some("ac3".into()),
+            ..Default::default()
+        };
+        assert!(plan_output(&par, &enc).is_err());
     }
 
     #[test]

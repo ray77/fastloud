@@ -14,12 +14,17 @@ For every selected audio stream it compares:
 The ffmpeg reference is the classic recipe: pass 1 with print_format=json,
 pass 2 with measured_* / offset / linear=true, encoder and sample rate of the
 source (`-c:a <src codec> -b:a <src bitrate> -ar <src rate>`, FastLoud's
-default). No large PCM files are written: ffmpeg hashes the PCM with its
-`hash` muxer and FastLoud with --hash-pcm.
+default), with FastLoud's output rule (D17): where FFmpeg has no stable
+encoder for the source codec (TrueHD, DTS) `-c:a ac3 -b:a 640k`, and a layout
+the encoder cannot store mixed down before loudnorm
+(`-af aresample=ochl=5.1(side),loudnorm=...`). No large PCM files are
+written: ffmpeg hashes the PCM with its `hash` muxer and FastLoud with
+--hash-pcm.
 
 Usage:
   scripts/ffref.py INPUT [--lufs -16 --lra 11 --tp -1.5] [--passes 2]
-                   [--audio all|0,1] [--workdir work/ref] [--keep]
+                   [--audio all|0,1] [--codec NAME] [--bitrate 384k]
+                   [--workdir work/ref] [--keep]
 Exit code 0 = identical, 1 = mismatch, 2 = error.
 """
 
@@ -27,6 +32,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +42,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # Reference encoder name per source codec where the CLI's default encoder for the
 # name differs from the one FastLoud selects by codec id (native `opus` is experimental).
-ENC_NAME = {"opus": "libopus"}
+ENC_NAME = {"opus": "libopus", "dts": "dca"}
+# FastLoud's output rule (D17): fallback encoder and bit rate, downmix layout.
+FALLBACK_ENC, FALLBACK_BIT_RATE, DOWNMIX = "ac3", "640000", "5.1(side)"
 # Raw PCM codec used to hash the encoder input in the sample format the encoder consumes.
 HASH_PCM = {"u8": "pcm_u8", "s16": "pcm_s16le", "s32": "pcm_s32le", "s64": "pcm_s64le",
             "flt": "pcm_f32le", "dbl": "pcm_f64le"}
@@ -56,6 +64,46 @@ def run(cmd, **kw):
 def ffprobe_json(path, *args):
     p, _ = run(["ffprobe", "-v", "error", "-of", "json", *args, str(path)])
     return json.loads(p.stdout)
+
+
+def encoder_info(name):
+    """Capabilities of an ffmpeg encoder: experimental?, supported layouts (None = any)."""
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-h", f"encoder={name}"], capture_output=True, text=True)
+    lines = (p.stdout + p.stderr).splitlines()
+    if not lines or not lines[0].startswith("Encoder "):
+        return None
+    caps = next((l for l in lines if "General capabilities:" in l), "") + " "
+    lay = next((l.split(":", 1)[1] for l in lines if "Supported channel layouts:" in l), None)
+    rates = next(([int(x) for x in l.split(":", 1)[1].split()] for l in lines if "Supported sample rates:" in l), None)
+    return {"experimental": " exp " in caps, "layouts": lay, "rates": rates}
+
+
+def guessed_layouts(path):
+    """Layouts the ffmpeg CLI guesses for audio streams known only by channel count (by stream index)."""
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-v", "warning", "-i", str(path), "-map", "0:a", "-t", "0",
+                        "-f", "null", "-"], capture_output=True, text=True)
+    return {int(m.group(1)): m.group(2) for m in re.finditer(r"aist#0:(\d+)/\S+ @ \S+\] Guessed Channel Layout: (\S+)",
+                                                              p.stderr)}
+
+
+def output_plan(s, codec, bitrate):
+    """Encoder, bit rate, sample rate and downmix layout for audio stream `s` (FastLoud's plan_output, D17)."""
+    fallback = False
+    if codec:
+        name = codec
+    else:
+        name = ENC_NAME.get(s["codec_name"], s["codec_name"])
+        info = encoder_info(name)
+        if info is None or info["experimental"]:
+            name, fallback = FALLBACK_ENC, True
+    info = encoder_info(name) or {"layouts": None, "rates": None}
+    br = bitrate or (FALLBACK_BIT_RATE if fallback else (None if codec else s.get("bit_rate")))
+    rate = int(s["sample_rate"])
+    if info["rates"] and rate not in info["rates"]:
+        rate = min(info["rates"], key=lambda r: (abs(r - rate), -r))  # closest, higher on a tie
+    lay = s.get("channel_layout")
+    downmix = DOWNMIX if info["layouts"] and lay and f" {lay} " not in f" {info['layouts']} " else None
+    return name, br, downmix, str(rate)
 
 
 def fmt(v):
@@ -116,6 +164,8 @@ def main():
     ap.add_argument("--tp", type=float, default=-2.0)
     ap.add_argument("--passes", type=int, default=2, choices=(1, 2))
     ap.add_argument("--audio", default="all")
+    ap.add_argument("--codec", help="fastloud --codec (default: source codec, D17 fallback)")
+    ap.add_argument("--bitrate", help="fastloud --bitrate, e.g. 384k")
     ap.add_argument("--workdir", type=Path, default=ROOT / "work" / "ref")
     ap.add_argument("--fastloud", type=Path, default=ROOT / "target" / "release" / "fastloud")
     ap.add_argument("--keep", action="store_true", help="keep output media files")
@@ -134,6 +184,10 @@ def main():
 
     probe = ffprobe_json(a.input, "-show_streams")
     audio = [s for s in probe["streams"] if s["codec_type"] == "audio"]
+    for idx, lay in guessed_layouts(a.input).items():
+        for s in audio:
+            if s["index"] == idx and not s.get("channel_layout"):
+                s["channel_layout"] = lay
     sel = list(range(len(audio))) if a.audio == "all" else [int(x) for x in a.audio.split(",")]
     ext = a.input.suffix
     report = {"input": str(a.input), "params": {"I": a.lufs, "LRA": a.lra, "TP": a.tp},
@@ -150,6 +204,10 @@ def main():
            "--audio", a.audio]
     if a.backend:
         cmd += ["--backend", a.backend]
+    if a.codec:
+        cmd += ["--codec", a.codec]
+    if a.bitrate:
+        cmd += ["--bitrate", a.bitrate]
     if a.tracks:
         cmd += ["--tracks", a.tracks]
     print(f"fastloud: {' '.join(cmd)}")
@@ -160,13 +218,21 @@ def main():
     fl_pass1 = {s["audio_index"]: s for s in fl["reports"][0]["streams"]} if a.passes == 2 else {}
     fl_final = {s["audio_index"]: s for s in fl["reports"][-1]["streams"]}
 
+    plans = {n: output_plan(audio[n], a.codec, a.bitrate) for n in sel}
+    pre = {n: f"aresample=ochl={plans[n][2]}," if plans[n][2] else "" for n in sel}
+    for n in sel:
+        print(f"a:{n}: {audio[n]['codec_name']} {audio[n].get('channel_layout')} {audio[n]['sample_rate']} Hz"
+              f" -> {plans[n][0]} {plans[n][1] or '(encoder default)'} {plans[n][3]} Hz"
+              + (f", downmix {plans[n][2]}" if plans[n][2] else ""))
+
     # ------------------------------------------------------ ffmpeg pass 1 ---
     measured = {}
     if a.passes == 2:
         cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(a.input)]
         for n in sel:
             cmd += ["-map", f"0:a:{n}", "-af",
-                    loudnorm(a.lufs, a.lra, a.tp, extra=f":print_format=json:stats_file={wd}/ff-pass1-a{n}.json"),
+                    pre[n] + loudnorm(a.lufs, a.lra, a.tp,
+                                      extra=f":print_format=json:stats_file={wd}/ff-pass1-a{n}.json"),
                     "-f", "null", "-"]
         print("ffmpeg pass 1 ...")
         _, dt = run(cmd)
@@ -176,16 +242,17 @@ def main():
 
     # ------------------------------------------------------ ffmpeg pass 2 ---
     ff_out = wd / f"ffmpeg{ext}"
-    filters = {n: loudnorm(a.lufs, a.lra, a.tp, measured.get(n) if finite(measured.get(n, {})) else None)
+    filters = {n: pre[n] + loudnorm(a.lufs, a.lra, a.tp, measured.get(n) if finite(measured.get(n, {})) else None)
                for n in sel}
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(a.input)]
     if not a.skip_ffmpeg_container:
         cmd += ["-map", "0", "-c", "copy"]
         for n in sel:
             s = audio[n]
-            cmd += [f"-c:a:{n}", ENC_NAME.get(s["codec_name"], s["codec_name"]), f"-ar:a:{n}", s["sample_rate"], f"-filter:a:{n}", filters[n]]
-            if s.get("bit_rate"):
-                cmd += [f"-b:a:{n}", s["bit_rate"]]
+            enc, br, _, rate = plans[n]
+            cmd += [f"-c:a:{n}", enc, f"-ar:a:{n}", rate, f"-filter:a:{n}", filters[n]]
+            if br:
+                cmd += [f"-b:a:{n}", br]
         cmd += [str(ff_out)]
     for n in sel:
         s = audio[n]
@@ -194,7 +261,7 @@ def main():
         efmt = efmt["streams"][0]["sample_fmt"].rstrip("p") if efmt["streams"] else "flt"
         pcm_codec = HASH_PCM.get(efmt, "pcm_f32le")
         cmd += ["-map", f"0:a:{n}", "-af", filters[n] + f":print_format=json:stats_file={wd}/ff-pass2-a{n}.json",
-                "-ar", s["sample_rate"], "-c:a", pcm_codec, "-f", "hash", "-hash", "sha256",
+                "-ar", plans[n][3], "-c:a", pcm_codec, "-f", "hash", "-hash", "sha256",
                 str(wd / f"ff-pcm-a{n}.sha256")]
     print("ffmpeg pass 2 ...")
     _, dt = run(cmd)

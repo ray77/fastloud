@@ -302,6 +302,7 @@ impl<'a> Run<'a> {
             sample_fmts: Some(vec![av_fmt(cfg.out_fmt)]),
             sample_rate: Some(cfg.out_rate),
             ch_layout: None,
+            downmix: None,
         };
         let reference = LoudnormGraph::convert(
             first,

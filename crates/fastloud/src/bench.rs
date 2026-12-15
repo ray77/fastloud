@@ -458,6 +458,7 @@ fn sink(fmt: ff::AVSampleFormat, rate: i32) -> SinkSpec {
         sample_fmts: Some(vec![fmt]),
         sample_rate: Some(rate),
         ch_layout: None,
+        downmix: None,
     }
 }
 

@@ -272,7 +272,9 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
         trace: InTraceMode,
     ) -> Result<Self> {
         // loudnorm's input link: packed dbl at the rate query_formats demands,
-        // channel layout unchanged (loudnorm accepts any).
+        // channel layout unchanged (loudnorm accepts any) unless mixed down
+        // in front of it. A downmix leaves the conversion to libswresample,
+        // in the same single step as the reference graph's `aresample`.
         let rate = input_sample_rate(params, first.sample_rate());
         let up = Conv::new(
             first,
@@ -280,7 +282,8 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
             &SinkSpec {
                 sample_fmts: Some(vec![ff::AV_SAMPLE_FMT_DBL]),
                 sample_rate: Some(rate),
-                ch_layout: None,
+                ch_layout: sink_spec.downmix.clone(),
+                downmix: None,
             },
             native_resample,
         )?;
@@ -1330,6 +1333,7 @@ mod tests {
             sample_fmts: Some(vec![fmt]),
             sample_rate: Some(rate),
             ch_layout: None,
+            downmix: None,
         }
     }
 
