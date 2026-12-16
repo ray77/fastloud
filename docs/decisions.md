@@ -474,3 +474,28 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   runs of pass 2, with and without an existing output; `batch` with one and two files at a time, and its rerun; the second signal
   while a read hangs; an ignored signal. On Windows the test sends Ctrl-Break, because Ctrl-C cannot be sent to another
   process group; the second signal has no test there. When this was written, the Windows part had only been cross-built, not run.
+
+## D29 – A stage that stops closes its input queue first (2026-12-16)
+* Error: a cancelled run could hang forever. So could a run that failed in the middle, without any cancelling: full disk, encoder
+  error, or nobody reading the output of `fastloud pcm IN -` any more. The code is in `main` since 2026-12-14, when the input meter
+  became a stage of its own (A1).
+* Cause: a stage of the native chain whose output nobody takes any more ends and calls `finish`. That of loudnorm waits for the state of
+  the input meter, the stage before it. The meter could be waiting itself: for room in the queue between the two, which was full, and
+  which loudnorm still held open. Whether it was full depended on the speed of the stages and on the place in the file, because the meter
+  releases 3 s at a time (D15).
+* Fix: the input queue belongs to the function that feeds the stage (`feed_all` in `chain/pipe.rs`), so it is closed on every way out
+  before `finish` runs. Then the meter finds it closed and ends, too. Dropping it at the one `return` that was wrong would have
+  been enough, but the next one would be just as easy to miss.
+* The rule behind it: before waiting for a thread, let go of everything that thread may be waiting for. All places where threads wait for
+  each other were checked for it:
+  * `Worker::run` broke it, too. After a panic in an audio worker, its encoder thread went on waiting for frames, because the worker still
+    held the other end of the queue, and the run hung instead of returning `Error::Panic`. Fixed.
+  * Without fault: `Pipe::finish` and `Drop` (both ends are closed before joining), the split up-conversion and loudnorm's output meter (their
+    queues are closed before joining, and the helper threads wait for nothing but work), the encoder, spool and mux threads (each owns its
+    receiver and drops it on every way out), and `run_demux`, also when the progress callback panics. The meter without deferred
+    queries (`FASTLOUD_DEFER=0`) had the same error in a queue that counts frames, and the same fix covers it.
+* Tests: two in `chain/pipe.rs` that do not depend on timing and hang every time without the fix; a run whose output fails after 3, 4, … 10 s
+  of audio, which hung at five of these eight places; an encoder that cannot be opened; and `full_disk`, the real program with a limit
+  on the file size. The panic in a worker was only checked by hand. A test of a run that takes minutes now fails instead of holding
+  up the others, and the test step of the CI ends after 20 minutes.
+* Checked on an Apple M1 under full load, with Ctrl-C at random moments: 21 of 116 runs hung before, none of 1334 now.

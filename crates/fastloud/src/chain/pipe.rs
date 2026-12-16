@@ -14,8 +14,9 @@
 //!   flushing. Before EOF `pull` never blocks (`Again`); after `push(None)` it
 //!   blocks until a frame, `Eof` or an error is available.
 //! * Shutdown: closing the input queue stops the stages in order; a stage
-//!   whose downstream queue is gone stops too. Threads are always joined
-//!   (in `finish` and in `Drop`).
+//!   whose downstream queue is gone stops too. It closes its own input queue
+//!   before anything else, so that a stage waiting for room there stops as
+//!   well (D29). Threads are always joined (in `finish` and in `Drop`).
 //! * A stage that releases its output in bursts (the deferred input meter
 //!   releases about one 3 s ring cycle at a time) gets an output queue bounded
 //!   by samples instead of frames ([`Stage::out_budget`]). With a queue of a
@@ -54,7 +55,9 @@ pub(super) enum Msg {
 /// end of the stream; all frames that became ready are appended to `out`.
 pub(super) trait Stage: Send {
     fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()>;
-    /// Called once when the stage's thread ends.
+    /// Called once when the stage's thread ends, unless the stream ended with
+    /// an error. Its input queue is closed by then, so `finish` may wait for
+    /// something the stage before it leaves behind when it ends.
     fn finish(self: Box<Self>) -> Option<LoudnormStats> {
         None
     }
@@ -173,7 +176,22 @@ impl Drop for Rx {
     }
 }
 
+/// The body of a stage's thread.
+///
+/// `finish` may wait for the stage before this one, and that one may be waiting
+/// for room in the queue between them. So the queue must be closed first, on
+/// every way out; `feed_all` takes it and drops it when it returns (D29).
 fn run_stage(mut st: Box<dyn Stage>, rx: Rx, tx: Tx) -> Option<LoudnormStats> {
+    if feed_all(&mut *st, rx, &tx) {
+        st.finish()
+    } else {
+        None
+    }
+}
+
+/// Feeds a stage until the end of the stream, or until one of its queues is
+/// closed; `false` after an error, which goes on to the next stage.
+fn feed_all(st: &mut dyn Stage, rx: Rx, tx: &Tx) -> bool {
     let mut out = Vec::new();
     loop {
         let (input, eof) = match rx.recv() {
@@ -181,27 +199,26 @@ fn run_stage(mut st: Box<dyn Stage>, rx: Rx, tx: Tx) -> Option<LoudnormStats> {
             Ok(Msg::Eof) => (None, true),
             Ok(Msg::Err(e)) => {
                 tx.send(Msg::Err(e));
-                return None;
+                return false;
             }
             // The producer closed the queue without EOF (early shutdown).
-            Err(_) => break,
+            Err(_) => return true,
         };
         let r = st.feed(input, &mut out);
         for f in out.drain(..) {
             if !tx.send(Msg::Frame(f)) {
-                return st.finish();
+                return true;
             }
         }
         if let Err(e) = r {
             tx.send(Msg::Err(e));
-            return None;
+            return false;
         }
         if eof {
             tx.send(Msg::Eof);
-            break;
+            return true;
         }
     }
-    st.finish()
 }
 
 pub(super) struct Pipe {
@@ -386,6 +403,7 @@ impl Drop for Pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::within;
 
     /// A frame without data: only `nb_samples` and `pts` are set.
     fn frame(n: usize, pts: i64) -> Frame {
@@ -523,6 +541,139 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         b.close();
         assert!(!h.join().unwrap());
+    }
+
+    /// A burst that hands something to the next stage when it ends (like the
+    /// input meter its state); here it only goes away.
+    struct Ahead {
+        burst: Burst,
+        _end: Sender<()>,
+    }
+
+    impl Stage for Ahead {
+        fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()> {
+            self.burst.feed(input, out)
+        }
+        fn out_budget(&self) -> Option<usize> {
+            self.burst.budget
+        }
+    }
+
+    /// Waits in `finish` for the stage before it (like loudnorm). It delivers
+    /// nothing before `gone` says that nobody takes its output any more.
+    struct Waits {
+        gone: Receiver<()>,
+        end: Receiver<()>,
+    }
+
+    impl Stage for Waits {
+        fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()> {
+            let _ = self.gone.recv();
+            out.extend(input);
+            Ok(())
+        }
+        fn finish(self: Box<Self>) -> Option<LoudnormStats> {
+            assert!(self.end.recv().is_err());
+            None
+        }
+    }
+
+    /// What [`Ahead`] releases at once: far more than the queue behind it
+    /// holds, so it waits for room as soon as nobody takes its frames.
+    const FRAMES: usize = 4 * QUEUE;
+
+    /// An [`Ahead`], and the end that [`Waits`] waits for.
+    fn ahead(budget: Option<usize>) -> (Box<Ahead>, Receiver<()>) {
+        let (tx, end) = channel();
+        let burst = Burst {
+            held: Vec::new(),
+            every: FRAMES,
+            budget,
+        };
+        (Box::new(Ahead { burst, _end: tx }), end)
+    }
+
+    /// The caller gives up while a stage waits for room in front of one that
+    /// waits for it at its end (D29).
+    #[test]
+    fn a_stage_that_waits_for_the_one_before_it_lets_it_end() {
+        for budget in [Some(100), None] {
+            for finish in [false, true] {
+                let what = format!("budget {budget:?}, finish {finish}");
+                within(1, &what, move || {
+                    let (ahead, end) = ahead(budget);
+                    let (let_go, gone) = channel();
+                    let mut p = Pipe::new(vec![ahead, Box::new(Waits { gone, end })]).unwrap();
+                    for i in 0..FRAMES {
+                        p.push(Some(&mut frame(30, i as i64))).unwrap();
+                    }
+                    // what `finish` and `drop` do first; `Waits` is let go
+                    // afterwards, so it always finds its output closed
+                    drop(p.rx.take());
+                    drop(let_go);
+                    if finish {
+                        assert!(p.finish().unwrap().is_none());
+                    }
+                });
+            }
+        }
+    }
+
+    /// The same without a caller that gives up: a stage further down fails.
+    /// Its error reaches the caller, and the threads end.
+    #[test]
+    fn an_error_behind_a_stage_that_waits_ends_the_pipe() {
+        /// Fails at the first frame.
+        struct Fails {
+            _gone: Sender<()>,
+        }
+        impl Stage for Fails {
+            fn feed(&mut self, _: Option<Frame>, _: &mut Vec<Frame>) -> Result<()> {
+                invalid("broken stage")
+            }
+        }
+        /// Passes the first frame on, then behaves like [`Waits`].
+        struct FirstThenWaits(bool, Waits);
+        impl Stage for FirstThenWaits {
+            fn feed(&mut self, input: Option<Frame>, out: &mut Vec<Frame>) -> Result<()> {
+                if std::mem::replace(&mut self.0, true) {
+                    return self.1.feed(input, out);
+                }
+                out.extend(input);
+                Ok(())
+            }
+            fn finish(self: Box<Self>) -> Option<LoudnormStats> {
+                Box::new(self.1).finish()
+            }
+        }
+        for budget in [Some(100), None] {
+            within(1, &format!("budget {budget:?}"), move || {
+                let (ahead, end) = ahead(budget);
+                let (let_go, gone) = channel();
+                let mut p = Pipe::new(vec![
+                    ahead,
+                    Box::new(FirstThenWaits(false, Waits { gone, end })),
+                    Box::new(Fails { _gone: let_go }),
+                ])
+                .unwrap();
+                // like the pipeline: push, pull, and go on until the error
+                let mut f = Frame::new();
+                let mut i = 0;
+                let e = loop {
+                    if let Err(e) = p.push(Some(&mut frame(30, i))) {
+                        break e;
+                    }
+                    if let Err(e) = p.pull(&mut f) {
+                        break e;
+                    }
+                    i += 1;
+                };
+                assert!(
+                    matches!(&e, Error::Invalid(m) if m == "broken stage"),
+                    "{e}"
+                );
+            });
+        }
     }
 
     #[test]

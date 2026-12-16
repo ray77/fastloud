@@ -161,6 +161,8 @@ jobs:
         run: python3 -I scripts/external.py --git
 
       - name: Tests
+        # takes about 5 minutes; a hang must not use up the job's time
+        timeout-minutes: 20
         run: cargo test --release --workspace
 
       - name: Build
@@ -312,6 +314,8 @@ jobs:
 
       - name: Tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        # takes about 6 minutes; a hang must not use up the job's time
+        timeout-minutes: 20
         run: cargo test --release --workspace --no-fail-fast
 
       - name: Synthetic suite, reference backend

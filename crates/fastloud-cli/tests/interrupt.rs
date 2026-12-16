@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! Ctrl-C with the real program and real signals (docs/decisions.md D28).
+//! Ctrl-C with the real program and real signals (docs/decisions.md D28), and
+//! a full disk, which ends a run in the same way (D29).
 //!
 //! On Unix the signal goes to the child process, as from a terminal. On
 //! Windows it is Ctrl-Break: a process can send that to a group of its own,
@@ -161,6 +162,19 @@ fn write_wav(path: &Path, seconds: u32) {
     w.flush().unwrap();
 }
 
+/// A file with two FLAC tracks, so that pass 2 keeps the first one in a spool
+/// file.
+fn two_tracks(dir: &Path) -> PathBuf {
+    let (wav, input) = (dir.join("in.wav"), dir.join("in.mkv"));
+    write_wav(&wav, 40);
+    ok(fastloud()
+        .args(["-q", "normalize"])
+        .args([&wav, &input])
+        .args(["--add-track", "--passes", "1", "--codec", "flac"]));
+    std::fs::remove_file(&wav).unwrap();
+    input
+}
+
 /// The names of all files in `dir`, sorted.
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
@@ -185,14 +199,7 @@ const SLOW: [&str; 4] = ["--backend", "reference", "--progress", "json"];
 #[test]
 fn single_file() {
     let dir = folder("single");
-    let (wav, input) = (dir.join("in.wav"), dir.join("in.mkv"));
-    write_wav(&wav, 40);
-    // two tracks, so that pass 2 keeps the first one in a spool file
-    ok(fastloud()
-        .args(["-q", "normalize"])
-        .args([&wav, &input])
-        .args(["--add-track", "--passes", "1", "--codec", "flac"]));
-    std::fs::remove_file(&wav).unwrap();
+    let input = two_tracks(&dir);
     let output = dir.join("out.mkv");
 
     // when (pass and track), what, and whether there already is an output
@@ -388,5 +395,45 @@ fn ignored_signal() {
     send(&p.child, Signal::CtrlC);
     assert_eq!(p.wait().code(), Some(0));
     assert_eq!(names(&dir), ["in.wav", "out.wav"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The output or a spool file cannot grow any more in the middle of pass 2: an
+/// error at once, no temporary file stays, the old output does.
+#[cfg(unix)]
+#[test]
+fn full_disk() {
+    use std::os::unix::process::CommandExt;
+    let dir = folder("full");
+    let (input, output) = (two_tracks(&dir), dir.join("out.mkv"));
+    std::fs::write(&output, "the old file").unwrap();
+    let before = names(&dir);
+    for tracks in ["sequential", "parallel"] {
+        let mut c = fastloud();
+        c.args(["-q", "normalize", "-y", "--tracks", tracks])
+            .args([&input, &output]);
+        // SAFETY: both calls are async-signal-safe.
+        unsafe {
+            c.pre_exec(|| {
+                // no file over 2 MB; the write fails instead of a signal
+                let limit = libc::rlimit {
+                    rlim_cur: 2_000_000,
+                    rlim_max: 2_000_000,
+                };
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let mut p = Running::start(&mut c);
+        let status = p.wait();
+        let err: Vec<String> = p.lines.iter().collect();
+        assert_eq!(status.code(), Some(1), "{tracks}: {status}, {err:#?}");
+        assert!(err.concat().contains("File too large"), "{err:#?}");
+        assert_eq!(names(&dir), before, "{tracks}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"the old file");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

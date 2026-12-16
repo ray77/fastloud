@@ -48,6 +48,8 @@ mod params;
 pub mod probe;
 mod progress;
 mod stats;
+#[cfg(test)]
+mod testing;
 
 // internals, public for the command line program, its benchmarks and tests
 #[doc(hidden)]

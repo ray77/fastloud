@@ -583,7 +583,10 @@ impl Worker {
             return self.run_stream(rx);
         };
         let name = format!("encode-{}", self.input_index);
-        std::thread::scope(|s| {
+        // `move`: the scope waits for the encoder thread, which waits for more
+        // frames as long as `self` exists. After a panic in here only the
+        // closure's end drops it (D29).
+        std::thread::scope(move |s| {
             let (ftx, frx) = bounded::<(Frame, i32)>(ENCODER_QUEUE);
             if let Sink::Encode { to_enc, .. } = &mut self.sink {
                 *to_enc = Some(ftx);
@@ -2706,6 +2709,7 @@ impl Drop for PartFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::within;
 
     /// Writes a 16-bit PCM WAV with a bursty synthetic signal (quiet and loud
     /// passages, so loudnorm has a loudness range to work with).
@@ -3445,28 +3449,31 @@ mod tests {
         output: &Path,
         passes: u32,
         c: &CommonOptions,
-        tweak: impl FnOnce(PassTrace) -> PassTrace,
-        on: impl Fn(&Progress) + Sync + 'static,
+        tweak: impl FnOnce(PassTrace) -> PassTrace + Send + 'static,
+        on: impl Fn(&Progress) + Send + Sync + 'static,
     ) -> (Result<(Vec<PassReport>, bool)>, Vec<Progress>) {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = seen.clone();
-        let cb = move |p: &Progress| {
-            sink.lock().unwrap().push(*p);
-            on(p);
-        };
-        let r = normalize_with(
-            input,
-            output,
-            &params(false, false),
-            passes,
-            &EncodeOptions::default(),
-            c,
-            Some(&cb),
-            true,
-            tweak,
-        );
-        let v = seen.lock().unwrap().clone();
-        (r, v)
+        let (input, output, c) = (input.to_path_buf(), output.to_path_buf(), c.clone());
+        within(5, "normalize", move || {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = seen.clone();
+            let cb = move |p: &Progress| {
+                sink.lock().unwrap().push(*p);
+                on(p);
+            };
+            let r = normalize_with(
+                &input,
+                &output,
+                &params(false, false),
+                passes,
+                &EncodeOptions::default(),
+                &c,
+                Some(&cb),
+                true,
+                tweak,
+            );
+            let v = seen.lock().unwrap().clone();
+            (r, v)
+        })
     }
 
     /// `n` six-channel tracks of `secs` seconds in one Matroska file.
@@ -3519,7 +3526,7 @@ mod tests {
                 &out,
                 passes,
                 &CommonOptions { tracks, ..common() },
-                |t| match corrupt {
+                move |t| match corrupt {
                     Some(f) => t.with_corrupt_frame(f),
                     None => t,
                 },
@@ -3642,6 +3649,81 @@ mod tests {
             }
         }
         assert!(std::fs::read(&input).unwrap() == source, "input changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run that fails in the middle ends with its error, however full the
+    /// queues are (D29): here the result cannot be written any more.
+    #[test]
+    fn a_full_disk_ends_the_run() {
+        /// Has room for that many bytes.
+        struct Disk(usize);
+        impl Write for Disk {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                let full = std::io::ErrorKind::StorageFull;
+                self.0 = self.0.checked_sub(b.len()).ok_or(full)?;
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = test_dir("full-disk");
+        let wav = dir.join("in.wav");
+        // The conversion to 44.1 kHz is the slowest stage here. loudnorm waits
+        // for it, and the input meter, 3 s at a time, for loudnorm.
+        write_wav(&wav, 8, 96_000, 12.0, 9);
+        for secs in 3..=10 {
+            let wav = wav.clone();
+            let r = within(1, &format!("no room after {secs} s"), move || {
+                render_pcm(
+                    &wav,
+                    0,
+                    &params(false, false),
+                    ff::AV_SAMPLE_FMT_S16,
+                    Some(44_100),
+                    Box::new(Disk(secs * 44_100 * 8 * 2)),
+                    &common(),
+                )
+            });
+            let full = std::io::ErrorKind::StorageFull;
+            assert!(
+                matches!(&r, Err(Error::Io(e)) if e.kind() == full),
+                "{:?}",
+                r.map(|_| ())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same with an encoder that cannot be opened, which shows when the
+    /// first frame has come through all stages before it.
+    #[test]
+    fn a_failing_encoder_ends_the_run() {
+        let dir = test_dir("failing-encoder");
+        let (wav, input) = (dir.join("in.wav"), dir.join("in.mkv"));
+        write_wav(&wav, 2, 48_000, 30.0, 9);
+        mux_tracks(&[wav.clone(), wav], &input);
+        let before = files_in(&dir);
+        for tracks in [TrackMode::Sequential, TrackMode::Parallel] {
+            let (input, out) = (input.clone(), dir.join("out.mkv"));
+            let r = within(1, &format!("encoder error, {tracks:?}"), move || {
+                let enc = EncodeOptions {
+                    codec: Some("mp2".into()),
+                    bit_rate: Some(123_456),
+                    sample_rate: Some(48_000),
+                    ..Default::default()
+                };
+                let c = CommonOptions { tracks, ..common() };
+                normalize(&input, &out, &params(false, false), 1, &enc, &c, None)
+            });
+            assert!(
+                matches!(&r, Err(Error::Av { what, .. }) if what.contains("encoder mp2")),
+                "{:?}",
+                r.map(|_| ())
+            );
+            assert_eq!(files_in(&dir), before, "{tracks:?}: files left behind");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
