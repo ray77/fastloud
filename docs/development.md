@@ -123,6 +123,83 @@ cargo test --release --workspace        # among others native::ebur128, native::
 
 Short test excerpts without re-encoding: `ffmpeg -ss 600 -t 120 -i Samples/X.mkv -map 0 -c copy work/clips/x-120s.mkv`.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push (and on pull requests from forks) on two fixed images:
+
+| Job | Gate | Reported, not gating |
+|---|---|---|
+| macOS arm64 (`macos-26`) | fmt, clippy `-D warnings`, `cargo test --release --workspace`, synthetic suite with the default backend (`native`) | – |
+| Linux x86_64 (`ubuntu-24.04`) | fmt, clippy `-D warnings`, all tests except `native::*`, synthetic suite with `--backend reference` | `native::*` tests and synthetic suite with `--backend native` (see below) |
+
+Both jobs build FFmpeg from the pinned submodule with `scripts/build-ffmpeg.sh` (plus libopus for the
+Opus case) and never use a packaged FFmpeg: package managers move on (Homebrew is at 9.1), and only
+9.0.2 is the reference (D2). The install prefix and the oracle object `ebur128.o` are cached under the
+pinned commit, the runner image and the hash of the build script, the cargo target directory under the
+Rust version and `Cargo.lock`. The images and the Rust version are pinned on purpose: compiler and libm
+decide the bits (D9). The real test films are not available in CI; tests that need them skip themselves.
+
+### x86_64: the native engine is not bit-identical
+
+Checked on 2026-12-16 with FFmpeg n9.0.2 built for `x86_64-apple-darwin` (clang, `-Os`, with nasm),
+under Rosetta on an Apple M1. FFmpeg selects its resampler kernels by CPU, so every suite ran twice:
+as a CPU without AVX (SSE kernels) and, with `ROSETTA_ADVERTISE_AVX=1`, as one with AVX2 and FMA3.
+Each suite has 147 runs; XFAIL are the runs the FFmpeg CLI itself rejects.
+
+| Synthetic suite on x86_64 | PASS | XFAIL | MISMATCH | ERROR |
+|---|---:|---:|---:|---:|
+| `reference`, SSE | 141 | 6 | 0 | 0 |
+| `reference`, AVX2/FMA3 | 141 | 6 | 0 | 0 |
+| `native`, SSE | 73 | 6 | 68 | 0 |
+| `native`, AVX2/FMA3 | 79 | 6 | 62 | 0 |
+
+* The pipeline (decoding, encoding, mux, timestamps, tags) is identical on x86_64: `reference` has no
+  deviation, and outside `native::*` every test passes.
+* `native` deviates wherever samples go through the 192 kHz path (dynamic mode, files shorter than 3 s).
+  A few of these runs pass all the same: silence, or rounding to the output format hides the difference.
+  Linear mode at the source rate passes, and the printed statistics agree in every run.
+* The largest deviation in six cases measured (f64 PCM) is 1.5e-7, about -137 dBFS, for a float source (f32);
+  AC3 5.1 reaches 1.8e-8, FLAC sources stay below 3e-12. Inaudible, but not bit-identical.
+* 64 of the 94 `native::*` tests that ran fail (run as a CPU without AVX).
+* `auto` selects `native` on every platform, so on x86_64 `--backend reference` is needed for output
+  that is bit-identical to FFmpeg.
+
+Causes. It is not the missing SIMD: the scalar kernels that run instead of NEON compute exactly what the
+NEON kernels compute, and that is the arm64 reference.
+
+| Where | arm64 reference = port | FFmpeg on x86_64 |
+|---|---|---|
+| `a*b + c` in `ebur128.c`, `af_loudnorm.c`, filter design in `resample.c` | fused by clang (one rounding, `mul_add`) | no FMA in the x86-64 baseline: product and sum rounded separately |
+| `resample_common`, float | 4 lanes, fused, `(a0+a1)+(a2+a3)` | `x86/resample.asm`: SSE 4 lanes, AVX and FMA3 8 lanes folded to 4; fused only with FMA3; `(a0+a2)+(a1+a3)` |
+| `resample_common`, double | 2 chains, fused | SSE2 2 lanes; AVX and FMA3 4 lanes folded to 2; fused only with FMA3 |
+| `resample_linear` | one chain per filter row, interpolated in double | same lanes as above, interpolated per lane in the sample type before the horizontal sum |
+| `pow(10, x)` | `__exp10` (clang for Apple targets) | macOS: the same; Linux: Apple clang 21 targeting Linux keeps `pow`, the port calls `exp10` (effect not tested) |
+
+There is therefore no single x86_64 reference: FFmpeg's own output differs between CPUs with and
+without AVX/FMA3.
+
+That this list is complete on macOS x86_64 was checked with a throwaway prototype (not merged): product and
+sum rounded separately in place of `mul_add`, plus a scalar model of the three `resample.asm` variants chosen
+by `av_get_cpu_flags()`. With it `native` reaches 141 PASS, 6 XFAIL and no MISMATCH at both CPU levels. Of the
+differential tests, eight (SSE) and eleven (FMA3) still fail: the kernel tests, which expect the arm64 summation
+order, and five resampler tests whose first difference is the sign of a NaN. An x86_64 port also needs SIMD
+kernels of its own, a run with AVX but without FMA3, and a check on Linux (glibc, `pow`); until then the CI job gates on `reference` there.
+
+To repeat the check (needs `nasm`, and an x86_64 libopus for the Opus case):
+
+```bash
+NAME=n9.0.2-x86_64 CC="clang -arch x86_64" \
+EXTRA_CONFIGURE="--enable-cross-compile --arch=x86_64 --target-os=darwin --enable-libopus" scripts/build-ffmpeg.sh
+F=$PWD/work/ffmpeg
+export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR=$F/n9.0.2-x86_64/lib/pkgconfig PATH=$F/n9.0.2-x86_64/bin:$PATH
+export FASTLOUD_FFMPEG_BUILD=$F/build-n9.0.2-x86_64 FASTLOUD_FFMPEG_PREFIX=$F/n9.0.2-x86_64
+cargo test --release --workspace --target x86_64-apple-darwin --no-fail-fast
+cargo build --release --target x86_64-apple-darwin
+python3 -I scripts/synth.py --fastloud target/x86_64-apple-darwin/release/fastloud --backend native
+```
+
+Set `ROSETTA_ADVERTISE_AVX=1` for the AVX2/FMA3 runs.
+
 ## Benchmarks
 
 `fastloud benchmark` measures the stages of an audio stream individually, on audio in memory
