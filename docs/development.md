@@ -41,6 +41,7 @@ crates/fastloud-cli   program `fastloud`
 tools/pcmdiff         bitwise PCM comparison (streaming, SHA-256, localization of deviations)
 scripts/ffref.py      reference comparison FastLoud vs. ffmpeg CLI
 scripts/synth.py      synthetic edge-case suite (calls ffref.py)
+scripts/passthrough.py  streams that are not normalized vs. ffmpeg -c copy (attachments, compressed subtitles, chapters)
 scripts/bench.py      benchmark harness: variants vs. ffmpeg CLI, history
 scripts/profile.py    sampling profile (macOS sample / Linux perf) by library/function
 third_party/FFmpeg    pinned FFmpeg source state n9.0.2 (submodule, reference only)
@@ -222,6 +223,13 @@ Generate synthetic edge cases and check all of them (result in `work/synth/summa
 ```bash
 python3 -I scripts/synth.py            # generates work/synth/*.mkv and compares everything
 python3 -I scripts/synth.py --no-generate --only flac,short
+```
+
+Check the streams that are passed through (generates a Matroska file with three audio tracks, zlib- and
+bzip2-compressed subtitles, attachments, a cover picture and chapters, and compares with `ffmpeg -c copy`):
+
+```bash
+python3 -I scripts/passthrough.py --fastloud target/release/fastloud
 ```
 
 Localize deviations:

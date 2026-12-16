@@ -82,6 +82,26 @@ impl OutputFile {
         }
     }
 
+    /// Whether the muxer can take a copy of a stream, as far as that is known
+    /// before writing the header. [`supports_codec`](Self::supports_codec)
+    /// alone misses two things Matroska stores: attachments (fonts for
+    /// subtitles and other files), and video codecs that only have a FOURCC,
+    /// such as a PNG cover picture. The ffmpeg CLI does not ask and copies both.
+    pub fn can_copy(&self, ty: ff::AVMediaType, id: ff::AVCodecID) -> bool {
+        let matroska = self.format_name() == "matroska";
+        match ty {
+            ff::AVMEDIA_TYPE_ATTACHMENT => matroska,
+            ff::AVMEDIA_TYPE_VIDEO if matroska && !self.supports_codec(id) => unsafe {
+                let tags = [ff::avformat_get_riff_video_tags(), ptr::null()];
+                ff::av_codec_get_tag(tags.as_ptr(), id) != 0
+            },
+            ff::AVMEDIA_TYPE_VIDEO | ff::AVMEDIA_TYPE_AUDIO | ff::AVMEDIA_TYPE_SUBTITLE => {
+                self.supports_codec(id)
+            }
+            _ => false,
+        }
+    }
+
     /// Adds a stream that receives packets of `ist` unchanged.
     pub(crate) fn add_copy_stream(&mut self, ist: *const ff::AVStream) -> Result<usize> {
         unsafe {
@@ -159,6 +179,23 @@ impl OutputFile {
             ff::av_dict_set(&mut (*st).metadata, k.as_ptr(), v.as_ptr(), 0);
             if default {
                 (*st).disposition |= ff::AV_DISPOSITION_DEFAULT as i32;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_attachment(&mut self, name: &str, mime: &str, data: &[u8]) {
+        unsafe {
+            let st = self.new_stream().unwrap();
+            let par = (*st).codecpar;
+            (*par).codec_type = ff::AVMEDIA_TYPE_ATTACHMENT;
+            let padded = data.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+            (*par).extradata = ff::av_mallocz(padded) as *mut u8;
+            ptr::copy_nonoverlapping(data.as_ptr(), (*par).extradata, data.len());
+            (*par).extradata_size = data.len() as i32;
+            for (k, v) in [("filename", name), ("mimetype", mime)] {
+                let (k, v) = (cstring(k).unwrap(), cstring(v).unwrap());
+                ff::av_dict_set(&mut (*st).metadata, k.as_ptr(), v.as_ptr(), 0);
             }
         }
     }

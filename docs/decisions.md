@@ -50,6 +50,10 @@ same sample rate as the source. Decision of the project owner.
   (`BPS`, `DURATION`, `NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES`, `_STATISTICS_*`) – the CLI copies them
   unchecked even though they are wrong after re-encoding. Tag `encoder` = `FastLoud <ver> (lavc <encoder>)`.
 * Unknown/non-muxable streams (e.g. data) are dropped with a warning.
+  * **Addendum 2026-12-16:** `avformat_query_codec` alone does not decide this for Matroska. It answers "no" for
+    every attachment (subtitle fonts) and for video codecs stored by FOURCC (PNG cover pictures), so FastLoud
+    dropped both, with a warning, although the ffmpeg CLI copies them. Now they are copied; a cover picture becomes
+    a video track, as with the CLI. Found and checked with `scripts/passthrough.py`.
 * Matroska files are never byte-identical (random UIDs, date) – what is compared are packet data,
   timestamps, parameters, tags and chapters (`scripts/ffref.py`).
 

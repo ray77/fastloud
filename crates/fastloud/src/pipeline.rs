@@ -2262,14 +2262,7 @@ fn normalize_pass_ex(
             )?);
         } else {
             let id = unsafe { (*(*st).codecpar).codec_id };
-            let copyable = matches!(
-                ty,
-                ff::AVMEDIA_TYPE_VIDEO
-                    | ff::AVMEDIA_TYPE_AUDIO
-                    | ff::AVMEDIA_TYPE_SUBTITLE
-                    | ff::AVMEDIA_TYPE_ATTACHMENT
-            ) && out.supports_codec(id);
-            if copyable {
+            if out.can_copy(ty, id) {
                 let out_index = out.add_copy_stream(st)?;
                 if clear_default && ty == ff::AVMEDIA_TYPE_AUDIO {
                     out.clear_default(out_index);
@@ -3016,6 +3009,61 @@ mod tests {
             unsafe { (*inp1.stream(0)).disposition } & ff::AV_DISPOSITION_DEFAULT as i32,
             0
         );
+    }
+
+    /// Attachments have no packets: their data is in the stream header.
+    #[test]
+    fn attachments_are_copied() {
+        let dir = test_dir("attachments");
+        let w = dir.join("t.wav");
+        write_wav(&w, 2, 48000, 3.5, 8);
+        let input = dir.join("in.mkv");
+        let files: [(&str, &str, &[u8]); 2] = [
+            ("a font.ttf", "application/x-truetype-font", &[7; 5000]),
+            ("note.txt", "text/plain", b"hello"),
+        ];
+        {
+            let mut wav = InputFile::open(&w).unwrap();
+            let mut o = OutputFile::create(&input, None).unwrap();
+            o.add_copy_stream(wav.stream(0)).unwrap();
+            for (name, mime, data) in files {
+                o.add_attachment(name, mime, data);
+            }
+            o.write_header().unwrap();
+            let mut pkt = Packet::new();
+            while wav.read(&mut pkt).unwrap() {
+                o.write(0, pkt.take(), wav.stream_time_base(0)).unwrap();
+            }
+            o.finish().unwrap();
+        }
+        let attachments = |path: &Path| -> Vec<(String, String, Vec<u8>)> {
+            let inp = InputFile::open(path).unwrap();
+            let head = headers(path);
+            (0..inp.nb_streams())
+                .filter(|&i| inp.stream_type(i) == ff::AVMEDIA_TYPE_ATTACHMENT)
+                .map(|i| {
+                    let tags = unsafe { av::dict_entries((*inp.stream(i)).metadata) };
+                    let tag = |key: &str| {
+                        let t = tags.iter().find(|(k, _)| k == key);
+                        t.map(|(_, v)| v.clone()).unwrap_or_default()
+                    };
+                    (tag("filename"), tag("mimetype"), head[i].3.clone())
+                })
+                .collect()
+        };
+        let want: Vec<_> = files
+            .map(|(n, m, d)| (n.to_string(), m.to_string(), d.to_vec()))
+            .into();
+        assert_eq!(attachments(&input), want);
+        let (p, enc) = (params(false, false), EncodeOptions::default());
+        let out = dir.join("out.mkv");
+        normalize_with(&input, &out, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
+        assert_eq!(attachments(&out), want);
+        // a container that has none drops them and keeps the rest
+        let wav = dir.join("out.wav");
+        normalize_with(&input, &wav, &p, 1, &enc, &common(), None, true, |t| t).unwrap();
+        assert_eq!(headers(&wav).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
