@@ -244,10 +244,8 @@ decide the bits (D9). The real test films are not available in CI; tests that ne
 
 The Windows job builds everything static with MSVC as in [library.md](library.md#windows), with zlib, bzip2 and opus from
 the vcpkg of the image. Its gates are clippy, the tests, the synthetic suite with both backends, and
-`scripts/external.py --static`, whose program runs without FFmpeg on the `PATH`. All checks run even if one fails. Left out is
-`native::ebur128::tests`: it compares FFmpeg's internal C structs with the Rust state and reads their `unsigned long`
-fields as 64 bits, which are 32 on Windows. `ffmpeg-symbols.log` in the uploaded logs lists the functions that the reference
-objects call after a fresh build of FFmpeg.
+`scripts/external.py --static`, whose program runs without FFmpeg on the `PATH`. All checks run even if one fails. After a
+fresh build of FFmpeg, `ffmpeg-symbols.log` in the uploaded logs lists the functions that the reference objects call.
 
 ### x86_64
 

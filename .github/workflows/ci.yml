@@ -310,12 +310,9 @@ jobs:
           $simd = 'Avx', 'Avx2', 'Fma' | Where-Object { ([type]"System.Runtime.Intrinsics.X86.$_")::IsSupported }
           "CPU: $((Get-CimInstance Win32_Processor)[0].Name) ($($simd -join ' '))" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
 
-      # native::ebur128::tests looks into FFmpeg's C structs and expects 64 bits
-      # for `unsigned long`, which has 32 on Windows. The suite covers the code.
       - name: Tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          cargo test --release --workspace --no-fail-fast -- --skip native::ebur128::tests::
+        run: cargo test --release --workspace --no-fail-fast
 
       - name: Synthetic suite, reference backend
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

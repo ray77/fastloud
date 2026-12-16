@@ -993,6 +993,7 @@ impl Ebur128Api for Ebur128 {
 mod tests {
     use super::super::cref_impl::CRef;
     use super::*;
+    use std::os::raw::c_ulong;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -1301,6 +1302,8 @@ mod tests {
     // channel_map 0x20, samples_in_100ms 0x28, b[5] 0x30, a[5] 0x58, v[5][5]
     // 0x80, block_energy_histogram 0x148, short_term_block_energy_histogram
     // 0x150, short_term_frame_counter 0x158, sample_peak 0x160, window 0x168.
+    // `unsigned long` has 32 bits on Windows; the offsets are the same there,
+    // because each such field is followed by padding.
     // This sees things the public getters cannot (e.g. the denormal flush of
     // the filter state, the raw K-filtered ring buffer).
 
@@ -1356,13 +1359,13 @@ mod tests {
                 "audio_data_index ({ctx})"
             );
             assert_eq!(
-                c_field::<usize>(c, 0x18),
-                r.needed_frames,
+                c_field::<c_ulong>(c, 0x18),
+                r.needed_frames as c_ulong,
                 "needed_frames ({ctx})"
             );
             assert_eq!(
-                c_field::<usize>(c, 0x28),
-                r.samples_in_100ms,
+                c_field::<c_ulong>(c, 0x28),
+                r.samples_in_100ms as c_ulong,
                 "samples_in_100ms ({ctx})"
             );
             assert_eq!(
@@ -1370,7 +1373,11 @@ mod tests {
                 r.short_term_frame_counter,
                 "short_term_frame_counter ({ctx})"
             );
-            assert_eq!(c_field::<u64>(c, 0x168), r.window, "window ({ctx})");
+            assert_eq!(
+                c_field::<c_ulong>(c, 0x168),
+                r.window as c_ulong,
+                "window ({ctx})"
+            );
             for k in 0..5 {
                 assert_eq!(
                     c_field::<f64>(c, 0x30 + 8 * k).to_bits(),
@@ -1395,13 +1402,13 @@ mod tests {
                 "channel_map ({ctx})"
             );
             assert_eq!(
-                c_slice::<u64>(c, 0x148, 1000),
-                &r.block_energy_histogram[..],
+                c_slice::<c_ulong>(c, 0x148, 1000),
+                r.block_energy_histogram.map(|n| n as c_ulong),
                 "block histogram ({ctx})"
             );
             assert_eq!(
-                c_slice::<u64>(c, 0x150, 1000),
-                &r.short_term_block_energy_histogram[..],
+                c_slice::<c_ulong>(c, 0x150, 1000),
+                r.short_term_block_energy_histogram.map(|n| n as c_ulong),
                 "short-term histogram ({ctx})"
             );
             let cp = c_slice::<f64>(c, 0x160, ch);
