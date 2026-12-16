@@ -3679,6 +3679,7 @@ mod tests {
             InputFile::open_cancellable(&long, &cancel),
             Err(Error::Cancelled)
         ));
+        drop(open); // Windows does not delete open files
         std::fs::remove_file(&long).unwrap();
         // a fresh token runs again
         let (r, _) = watched(&input, &out, 2, &common(), |t| t, |_| {});

@@ -319,12 +319,11 @@ The libraries are built for the C runtime as a DLL (`/MD`), Rust's default. A pr
 
 **What was checked:**
 
-| Check | Where |
+| Where | What |
 |---|---|
-| Library, CLI, all tests and an external program compile and link, `clippy` without warnings, with Rust's GNU toolchain | cross-built on macOS |
-| The committed bindings fit: the same for the GNU toolchain, other names for the enum types (`int`) for MSVC | macOS, clang with both targets |
-| Static FFmpeg 9.0.2 with zlib and bzip2, licence "LGPL version 2.1 or later" | cross-built on macOS with mingw-w64 |
-| Build with MSVC, tests, synthetic suite, external program | CI job `Windows x86_64`, **not run yet** |
+| Windows Server 2025, x86_64 with AVX2 and FMA3, by CI with every change | FFmpeg and FastLoud build with MSVC; the tests, including Unicode names, long paths and replacing files; 147 synthetic runs with each backend, none of them different from the `ffmpeg` program of the same build; the example above as a program of its own, with nothing but `System32` on the `PATH` |
+| Cross-built on macOS only | Rust's GNU toolchain (`x86_64-pc-windows-gnu`) with FFmpeg made by mingw-w64: everything compiles and links |
+| Not checked | Windows 10 and 11, films of full length, network drives, FAT and exFAT |
 
 ## Platforms
 
@@ -333,7 +332,7 @@ The libraries are built for the C runtime as a DLL (`/MD`), Rust's default. A pr
 | macOS, Apple silicon | Supported; bit-identical to FFmpeg 9.0.2, checked with every change. With shared and with static FFmpeg |
 | Linux x86_64 | Supported; bit-identical to FFmpeg 9.0.2 built with clang on the same CPU, checked by CI with a shared FFmpeg. Static FFmpeg not tried |
 | macOS on Intel, Linux arm64 | Not tested |
-| Windows x86_64 | Prepared, but **not run on Windows yet**. Only with static FFmpeg, see [Windows](#windows) |
+| Windows x86_64 | Supported with static FFmpeg and Rust's MSVC toolchain; bit-identical to FFmpeg 9.0.2 built with MSVC on the same CPU, checked by CI. See [Windows](#windows) |
 | Windows on ARM | Not supported |
 | 32-bit systems | Not supported |
 

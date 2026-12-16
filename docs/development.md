@@ -229,7 +229,7 @@ Short test excerpts without re-encoding: `ffmpeg -ss 600 -t 120 -i Samples/X.mkv
 
 `.github/workflows/ci.yml` runs on every push (and on pull requests from forks) on three fixed images:
 macOS arm64 (`macos-26`), Linux x86_64 (`ubuntu-24.04`) and Windows x86_64 (`windows-2025`, described at the end of
-this section). Every step is a gate on the first two: fmt, clippy
+this section). Every step is a gate. On the first two: fmt, clippy
 `-D warnings`, `cargo test --release --workspace` and the synthetic suite with `--backend native`. Linux also
 runs the suite with `--backend reference`, which tells a deviation of the native engine from one of the
 platform. Another step checks that the reference objects call the same function for `pow(10, x)` as
@@ -243,9 +243,11 @@ Rust version and `Cargo.lock`. The images and the Rust version are pinned on pur
 decide the bits (D9). The real test films are not available in CI; tests that need them skip themselves.
 
 The Windows job builds everything static with MSVC as in [library.md](library.md#windows), with zlib, bzip2 and opus from
-the vcpkg of the image. Gates are clippy, all tests except `native::*`, the synthetic suite with
-`--backend reference`, and `scripts/external.py --static`, whose program runs without FFmpeg on the `PATH`. The `native::*` tests and the suite with `--backend native` are reported, not gating,
-until they have run on Windows once.
+the vcpkg of the image. Its gates are clippy, the tests, the synthetic suite with both backends, and
+`scripts/external.py --static`, whose program runs without FFmpeg on the `PATH`. All checks run even if one fails. Left out is
+`native::ebur128::tests`: it compares FFmpeg's internal C structs with the Rust state and reads their `unsigned long`
+fields as 64 bits, which are 32 on Windows. `ffmpeg-symbols.log` in the uploaded logs lists the functions that the reference
+objects call after a fresh build of FFmpeg.
 
 ### x86_64
 
@@ -280,6 +282,10 @@ What differs between the two references:
 Linux (glibc) without emulation is covered by CI: in the first run (2026-12-16, Ubuntu 24.04, FFmpeg built
 with clang 18) all tests passed, and the suite had 141 PASS, 6 XFAIL and 0 MISMATCH with both backends. The job
 prints the CPU of the runner, because the kernel family depends on it.
+
+Windows is covered by CI, too: in the first complete run (2026-12-16, Windows Server 2025, AMD EPYC with AVX2 and FMA3, FFmpeg built
+with `cl.exe` 19.52 and nasm) the suite had 141 PASS, 6 XFAIL and 0 MISMATCH with both backends. The reference objects call
+`pow`, `exp`, `log10`, `sin`, `cos` and `tan` of the C runtime, like the port.
 
 Not checked: FFmpeg builds of Linux distributions (other compilers and options), and FMA4 (AMD Bulldozer
 family), which is implemented after the assembly but cannot be compared without such a CPU.

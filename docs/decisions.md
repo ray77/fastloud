@@ -423,8 +423,7 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   shown the problems behind D23 and D24. CI runs the git variant.
 
 ## D26 – Windows: MSVC and a static FFmpeg (2026-12-16)
-* Cross-checked on macOS only so far; the first CI run decides (library.md, "What was checked").
-* Intended way: Rust's MSVC toolchain with FFmpeg 9.0.2 built by `cl.exe` through FFmpeg's own `--toolchain=msvc`, static,
+* Way: Rust's MSVC toolchain with FFmpeg 9.0.2 built by `cl.exe` through FFmpeg's own `--toolchain=msvc`, static,
   with the same parts as D22. Libraries made with mingw-w64 need its C runtime and libgcc and do not fit into an MSVC program.
   vcpkg has an FFmpeg port, but it is at 9.1; only zlib, bzip2 and opus come from there.
 * `-O2` instead of `-Os`: `cl.exe` optimizes nothing with `-Os` alone, and `-O2` is FFmpeg's default for it. The reference is
@@ -436,3 +435,5 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
 * `sha2-asm` supports no Windows target. `sha2` without it uses the SHA instructions of the CPU if there are any.
 * Replacing an output: `std::fs::rename` replaces on Windows, too, but fails while another program has the old file open. The
   check comes before the first pass, so that it costs nobody a finished run.
+* Result on Windows Server 2025 in CI: both backends are bit-identical to the `ffmpeg` program of the same build (141 PASS,
+  6 XFAIL, 0 MISMATCH each), so the suite with `--backend native` is a gate there, as on the other platforms.
