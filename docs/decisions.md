@@ -1,235 +1,254 @@
-# Entscheidungen (Decision Log)
+# Decisions (Decision Log)
 
-Jede Entscheidung mit Datum, Begründung und Konsequenz. Neue Einträge unten anhängen.
+Each decision with date, rationale and consequence. Append new entries at the bottom.
 
-## D1 – Lizenz LGPL-2.1-or-later (2026-12-13)
-Ein Rust-Port von `af_loudnorm.c` / `ebur128.c` (LGPL-2.1+) ist ein abgeleitetes Werk. FastLoud steht daher
-unter LGPL-2.1-or-later (`LICENSE`). Direkte Portierung des FFmpeg-Codes ist erlaubt; Attribution in den
-Quelldateien beibehalten. Jede neue Abhängigkeit muss LGPL-kompatibel sein.
+## D1 – License LGPL-2.1-or-later (2026-12-13)
+A Rust port of `af_loudnorm.c` / `ebur128.c` (LGPL-2.1+) is a derived work. FastLoud is therefore
+licensed under LGPL-2.1-or-later (`LICENSE`). Direct porting of the FFmpeg code is allowed; keep the attribution in the
+source files. Every new dependency must be LGPL-compatible.
 
-## D2 – Fixierter FFmpeg-Stand: n9.0.2 (2026-12-13)
-`third_party/FFmpeg` ist ein Git-Submodul auf Tag `n9.0.2`, Commit `946fcce07b6dcd0331c8cc609192aeff5e1924f8`.
-Das entspricht exakt der installierten Homebrew-Version (libavcodec 63.1.102, libavfilter 12.1.102, …),
-sodass Referenzausgaben des `ffmpeg`-Programms direkt vergleichbar sind. Stufe 1 linkt gegen die
-Homebrew-Bibliotheken (per pkg-config, austauschbar über `PKG_CONFIG_PATH`); ein eigener minimaler
-FFmpeg-Build folgt später.
+## D2 – Pinned FFmpeg state: n9.0.2 (2026-12-13)
+`third_party/FFmpeg` is a Git submodule at tag `n9.0.2`, commit `946fcce07b6dcd0331c8cc609192aeff5e1924f8`.
+This corresponds exactly to the installed Homebrew version (libavcodec 63.1.102, libavfilter 12.1.102, …),
+so reference outputs of the `ffmpeg` program are directly comparable. Stage 1 links against the
+Homebrew libraries (via pkg-config, replaceable through `PKG_CONFIG_PATH`); a dedicated minimal
+FFmpeg build follows later.
 
-## D3 – Definition „1:1 wie FFmpeg“ (Referenzpipeline) (2026-12-13)
-Referenz ist das `ffmpeg`-CLI n9.0.2 mit **`-ar <Eingangsrate>`**:
+## D3 – Definition of "1:1 like FFmpeg" (reference pipeline) (2026-12-13)
+The reference is the `ffmpeg` CLI n9.0.2 with **`-ar <input rate>`**:
 
 ```
 ffmpeg -i IN -map 0 -c copy -c:a <codec> -b:a <bitrate> -ar <rate> -filter:a:N loudnorm=... OUT
 ```
 
-Begründung: loudnorm arbeitet im dynamischen Modus intern mit 192 kHz. Ohne `-ar` wählt das CLI die
-Encoder-Rate, die 192 kHz am nächsten liegt – bei AC3 48 kHz, bei **AAC aber 96 kHz**, bei PCM 192 kHz.
-FastLoud behält standardmäßig die Eingangsrate (D5), das entspricht `-ar <Eingangsrate>`.
+Rationale: in dynamic mode loudnorm works internally at 192 kHz. Without `-ar` the CLI picks the
+encoder rate closest to 192 kHz – 48 kHz for AC3, but **96 kHz for AAC**, 192 kHz for PCM.
+FastLoud keeps the input rate by default (D5), which corresponds to `-ar <input rate>`.
 
-Filterkette (identisch zum CLI, siehe `docs/ffmpeg-cli-audio-path.md`):
+Filter chain (identical to the CLI, see `docs/ffmpeg-cli-audio-path.md`):
 `abuffer → [auto aresample] → loudnorm → [auto aresample] → aformat → abuffersink`.
-Die Konverter fügt libavfilter mit Standardoptionen selbst ein. Wichtig für die spätere eigene Engine:
-Das Upsampling 48→192 kHz rechnet swresample intern in **float (FLTP)**, das Downsampling in **double (DBLP)**.
+libavfilter inserts the converters itself with default options. Important for the later own engine:
+swresample computes the upsampling 48→192 kHz internally in **float (FLTP)**, the downsampling in **double (DBLP)**.
 
-## D4 – Two-Pass-Rezept (2026-12-13)
-Wie das verbreitete FFmpeg-Rezept: Pass 1 `print_format=json`, Pass 2 mit
-`measured_I/measured_LRA/measured_TP/measured_thresh/offset` = **exakt die von Pass 1 gedruckten Strings**
-(`%.2f`-gerundet) und `linear=true`. Ist die Bedingung für den linearen Modus nicht erfüllt
-(`measured_LRA > LRA` oder True Peak würde überschritten), fällt loudnorm still auf dynamisch zurück –
-bei Spielfilmen (LRA 15–22 LU) mit `LRA=11` ist das der Normalfall. Nicht-endliche Messwerte
-(digitale Stille, `-inf`) ⇒ Pass 2 läuft ohne Messwerte (Single-Pass-Verhalten), mit Warnung.
-Standard ist `--passes 2`.
+## D4 – Two-pass recipe (2026-12-13)
+Like the common FFmpeg recipe: pass 1 `print_format=json`, pass 2 with
+`measured_I/measured_LRA/measured_TP/measured_thresh/offset` = **exactly the strings printed by pass 1**
+(rounded to `%.2f`) and `linear=true`. If the condition for linear mode is not met
+(`measured_LRA > LRA` or the true peak would be exceeded), loudnorm silently falls back to dynamic –
+for feature films (LRA 15–22 LU) with `LRA=11` this is the normal case. Non-finite measured values
+(digital silence, `-inf`) ⇒ pass 2 runs without measured values (single-pass behavior), with a warning.
+The default is `--passes 2`.
 
-## D5 – Standard-Ausgabecodec = Quellcodec (2026-12-13)
-Ohne `--codec`: gleicher Codec (Encoder per Codec-ID), gleiche Bitrate, gleiche Kanalbelegung,
-gleiche Samplerate wie die Quelle. Entscheidung des Projektinhabers.
+## D5 – Default output codec = source codec (2026-12-13)
+Without `--codec`: same codec (encoder by codec ID), same bitrate, same channel assignment,
+same sample rate as the source. Decision of the project owner.
 
-## D6 – Zeitstempel und Container (2026-12-13)
-* Wie das CLI ohne `-copyts`: alle Zeitstempel um `-start_time` verschoben, Kapitel ebenso.
-* Kopierte Streams: Codec-Parameter, Zeitbasis, Disposition, Metadaten, Codec-Tag-Regel wie `streamcopy_init`.
-* Neu kodierte Audiostreams: Metadaten der Quelle **ohne** veraltete mkvmerge-Statistik-Tags
-  (`BPS`, `DURATION`, `NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES`, `_STATISTICS_*`) – das CLI kopiert diese
-  ungeprüft, obwohl sie nach dem Neukodieren falsch sind. Tag `encoder` = `FastLoud <ver> (lavc <encoder>)`.
-* Unbekannte/nicht muxbare Streams (z. B. Data) werden mit Warnung verworfen.
-* Matroska-Dateien sind nie byte-identisch (zufällige UIDs, Datum) – verglichen werden Paketdaten,
-  Zeitstempel, Parameter, Tags und Kapitel (`scripts/ffref.py`).
+## D6 – Timestamps and container (2026-12-13)
+* Like the CLI without `-copyts`: all timestamps shifted by `-start_time`, chapters likewise.
+* Copied streams: codec parameters, time base, disposition, metadata, codec tag rule as in `streamcopy_init`.
+* Re-encoded audio streams: metadata of the source **without** stale mkvmerge statistics tags
+  (`BPS`, `DURATION`, `NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES`, `_STATISTICS_*`) – the CLI copies them
+  unchecked even though they are wrong after re-encoding. Tag `encoder` = `FastLoud <ver> (lavc <encoder>)`.
+* Unknown/non-muxable streams (e.g. data) are dropped with a warning.
+* Matroska files are never byte-identical (random UIDs, date) – what is compared are packet data,
+  timestamps, parameters, tags and chapters (`scripts/ffref.py`).
 
-## D7 – Pipeline-Architektur Stufe 1 (2026-12-13)
-Demux-Thread → je ausgewählter Audiospur ein Worker-Thread (Decode → loudnorm-Graph → Encode) →
-Mux-Thread. Video/Untertitel/Anhänge gehen ohne Dekodierung direkt zum Muxer. Alle Queues begrenzt
-(Worker 48 Pakete, Muxer 256) ⇒ Backpressure, konstanter Speicher. Der Muxer puffert nur, bis alle
-Encoder initialisiert sind (Parameter stehen erst nach dem ersten dekodierten Frame fest, wie im CLI).
-Mehrere Audiospuren werden bereits parallel verarbeitet.
+## D7 – Pipeline architecture stage 1 (2026-12-13)
+Demux thread → one worker thread per selected audio track (decode → loudnorm graph → encode) →
+mux thread. Video/subtitles/attachments go directly to the muxer without decoding. All queues are bounded
+(worker 48 packets, muxer 256) ⇒ backpressure, constant memory. The muxer only buffers until all
+encoders are initialized (parameters are only fixed after the first decoded frame, as in the CLI).
+Multiple audio tracks are already processed in parallel.
 
-Exakt vom CLI übernommen (`crates/fastloud/src/timing.rs`, `pipeline.rs`), nachdem die synthetische
-Suite Abweichungen in Paketierung und Zeitstempeln gezeigt hatte:
-* Decoder-Zeitstempel wie `audio_ts_process()` (ffmpeg_dec.c): stichprobengenaue, geglättete pts in `1/rate`.
-* Encoder wird erst beim **ersten gefilterten Frame** geöffnet (`enc_open`, ffmpeg_enc.c): Format, Rate,
-  Layout aus dem Frame; bei Encodern ohne variable Framegröße `frame_size = nb_samples` des ersten Frames
-  (relevant z. B. für FLAC); `bits_per_raw_sample = min(Decoder, Bytes×8)`; Flags `FRAME_DURATION`,
+Taken over exactly from the CLI (`crates/fastloud/src/timing.rs`, `pipeline.rs`) after the synthetic
+suite had shown deviations in packetization and timestamps:
+* Decoder timestamps like `audio_ts_process()` (ffmpeg_dec.c): sample-accurate, smoothed pts in `1/rate`.
+* The encoder is only opened at the **first filtered frame** (`enc_open`, ffmpeg_enc.c): format, rate,
+  layout from the frame; for encoders without variable frame size `frame_size = nb_samples` of the first frame
+  (relevant e.g. for FLAC); `bits_per_raw_sample = min(decoder, bytes×8)`; flags `FRAME_DURATION`,
   `GLOBAL_HEADER` (mkv), `thread_count = 0`.
-* Frames werden wie in der Sync-Queue des CLI (sync_queue.c) auf `frame_size` zerlegt; jedes Frame trägt
-  `duration` – sonst stimmt die Dauer des letzten AC3/E-AC3-Pakets nicht.
+* Frames are split into `frame_size` as in the CLI's sync queue (sync_queue.c); every frame carries
+  `duration` – otherwise the duration of the last AC3/E-AC3 packet is wrong.
 
-Bekannte Abweichungen vom CLI (bewusst, ohne Einfluss auf die Vergleichsfälle):
-* Formatwechsel mitten im Stream ⇒ Fehler (CLI baut den Graphen neu auf und verliert dabei den loudnorm-Zustand).
-* Downmix-Side-Data wird nicht an `abuffer` übergeben; relevant nur bei Kanal-Remix, den FastLoud nicht macht.
+Known deviations from the CLI (deliberate, without influence on the comparison cases):
+* Format change in the middle of the stream ⇒ error (the CLI rebuilds the graph and loses the loudnorm state in the process).
+* Downmix side data is not passed to `abuffer`; relevant only for channel remix, which FastLoud does not do.
 
-Bekannte, noch offene Abweichung (gefunden 2026-12-15, nicht untersucht):
-* Endet eine Audiospur deutlich vor den übrigen Streams (Testdatei `work/clips/testmovie2-ashort.mkv`:
-  Spur a:0 nach 60 s abgeschnitten, Video 126 s), schlägt in ffref (2 Pässe) die Prüfung
-  `audio packet timestamps` fehl (pts/dts/Dauer der Audiopakete in Dateireihenfolge), und die
-  FFmpeg-CLI schreibt für die gekürzte Spur kein Kanal-Layout (`channel_layout` leer statt
-  `5.1(side)`). PCM, Statistik und Paketdaten aller Streams sind identisch. Tritt schon mit dem
-  Stand vor A1b auf (`fd3e212`, `3c32a05`), ist also keine Folge von D15.
+Known, still open deviation (found 2026-12-15, not investigated):
+* If an audio track ends well before the other streams (test file `work/clips/testmovie2-ashort.mkv`:
+  track a:0 truncated after 60 s, video 126 s), the check
+  `audio packet timestamps` (pts/dts/duration of the audio packets in file order) fails in ffref (2 passes), and the
+  FFmpeg CLI writes no channel layout for the shortened track (`channel_layout` empty instead of
+  `5.1(side)`). PCM, statistics and packet data of all streams are identical. It already occurs with the
+  state before A1b (`fd3e212`, `3c32a05`), so it is not a consequence of D15.
 
-Fälle, in denen schon das CLI scheitert und FastLoud identisch scheitert (gewollt, 1:1):
-* Eingang < 3 s mit FLAC: loudnorm gibt alles als ein Frame aus, FLAC lehnt die Blockgröße ab.
-* Two-Pass mit gemessener Lautheit > 0 LUFS: `measured_I` liegt außerhalb [-99, 0].
+Cases in which the CLI already fails and FastLoud fails identically (intended, 1:1):
+* Input < 3 s with FLAC: loudnorm outputs everything as one frame, FLAC rejects the block size.
+* Two-pass with measured loudness > 0 LUFS: `measured_I` lies outside [-99, 0].
 
-## D8 – Validierungsprinzip (2026-12-13)
-Ein Ergebnis gilt nur als korrekt, wenn `scripts/ffref.py` gegen das CLI „identical“ meldet
-(Statistik-Strings, PCM-SHA-256, Paketdaten aller Streams, Audio-Zeitstempel, Tags, Kapitel).
-Für bitgenaue Lokalisierung von Abweichungen: `fastloud pcm` + `pcmdiff`.
+## D8 – Validation principle (2026-12-13)
+A result counts as correct only if `scripts/ffref.py` reports "identical" against the CLI
+(statistics strings, PCM SHA-256, packet data of all streams, audio timestamps, tags, chapters).
+For bit-exact localization of deviations: `fastloud pcm` + `pcmdiff`.
 
-## D9 – Bitgenau heißt: wie der Referenz-Build gerechnet hat (2026-12-13)
-Die Bits hängen nicht nur vom C-Quelltext ab: clang fasst `a*b+c` innerhalb eines Ausdrucks zu FMA
-zusammen, die Fenstersummen, K-Filter, Gauß-Glättung und Limiter-Hüllkurven sind im Homebrew-Binary
-fusioniert, die Histogrammsummen nicht (docs/loudnorm-algorithm.md §5). Homebrew baut FFmpeg über
-seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheidung:
-* Referenz = FFmpeg n9.0.2 auf arm64/macOS wie von Homebrew gebaut (System-libm).
-* `scripts/build-ffmpeg.sh` baut denselben Stand mit `-Os` und Symbolen nach `work/ffmpeg/n9.0.2`;
-  geprüft bitidentisch zu Homebrew (loudnorm-PCM, reiner Decode, aresample 192 kHz; FastLoud gegen
-  diese Bibliotheken: ffref identisch). Er dient für Profiling und als Teilstufen-Orakel.
-* Andere Plattformen/Compiler bekommen einen eigenen Referenzsatz, bevor dort „bitidentisch“
-  behauptet wird.
+## D9 – Bit-exact means: as the reference build computed (2026-12-13)
+The bits depend not only on the C source: clang fuses `a*b+c` within an expression into FMA;
+the window sums, K filter, Gaussian smoothing and limiter envelopes are fused in the Homebrew binary,
+the histogram sums are not (docs/loudnorm-algorithm.md §5). Homebrew builds FFmpeg through
+its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision:
+* Reference = FFmpeg n9.0.2 on arm64/macOS as built by Homebrew (system libm).
+* `scripts/build-ffmpeg.sh` builds the same state with `-Os` and symbols into `work/ffmpeg/n9.0.2`;
+  verified bit-identical to Homebrew (loudnorm PCM, plain decode, aresample 192 kHz; FastLoud against
+  these libraries: ffref identical). It serves for profiling and as a sub-stage oracle.
+* Other platforms/compilers get their own reference set before "bit-identical" is
+  claimed there.
 
-## D10 – Weg zur eigenen Engine (2026-12-13)
-* Portieren statt einbinden: `ebur128.c`, `af_loudnorm.c` und die zwei benutzten swresample-Kernel
-  werden aus dem fixierten FFmpeg (LGPL-2.1+) nach Rust portiert, mit Herkunftsangabe.
-  sdroege/ebur128 (MIT) nur als Vergleich, nicht als Basis (Flush-to-Zero, gebackene Tabellen).
-* Reihenfolge: Teilstufen-Orakel → treuer skalarer Port → Verifikation → erst dann optimieren
-  (docs/optimization-plan.md). Kein Optimierungsschritt ohne erneuten Bitvergleich.
-* Unabhängig davon und sofort: Encoder/Decoder je Stream in eigene Threads (bitneutral, M5).
+## D10 – Path to the own engine (2026-12-13)
+* Port instead of link: `ebur128.c`, `af_loudnorm.c` and the two swresample kernels in use
+  are ported from the pinned FFmpeg (LGPL-2.1+) to Rust, with a provenance note.
+  sdroege/ebur128 (MIT) only as a comparison, not as a basis (flush-to-zero, baked tables).
+* Order: sub-stage oracle → faithful scalar port → verification → only then optimize
+  (docs/optimization-plan.md). No optimization step without a renewed bit comparison.
+* Independently of that and immediately: encoder/decoder per stream in their own threads (bit-neutral, M5).
 
-## D11 – Native Kette und Backend-Wahl (2026-12-13)
-* `--backend native` rechnet mit den Rust-Ports aus `fastloud::native`: ebur128, loudnorm
-  (einschließlich der libavfilter-Semantik um den Filter: `ff_inlink_consume_samples`, EOF,
-  pts/duration) und aresample/swresample für Float/Double-Formate. Jeder Port ist per
-  Differenztest gegen den kompilierten C-Code bitweise abgesichert.
-* Die Formataushandlung bleibt bei libavfilter: Für jeden Konvertierschritt wird der Graph
-  `abuffer → aformat → abuffersink` konfiguriert und das ausgehandelte Format gelesen. Gerechnet
-  wird nativ, wenn der Port die Kombination abdeckt, sonst über genau diesen Graph
-  (Ganzzahlformate s16/s32, Layoutwechsel). Damit kann sich nur das *Wie*, nie das *Was* der
-  Konvertierung unterscheiden.
-* `auto` bleibt `reference`, bis `native` auf Clips, synthetischer Suite und ganzen Filmen
-  „identical“ ist und vermessen wurde.
-* **Nachtrag 2026-12-13:** Bitgleichheit ist erreicht (alle drei Filme identisch, M6). `native` ist
-  aber noch nicht schneller (Kette ≈ 4–9 % langsamer, Upsampler ≈ 2,8×, M6). `auto` wählt das
-  schnellste bitidentische Backend und bleibt darum `reference`, bis `native` messbar schneller ist.
-* **Nachtrag 2026-12-14:** Nach Stufe 5 ist `native` identisch auf Ausschnitten, Suite und allen drei
-  Filmen und 7,3× (Kette) bzw. 5,5–6,9× (e2e gegen FFmpeg) schneller (M7). Die CLI wählt mit `auto`
-  (Standard) darum `native`; `reference` bleibt wählbar. Die Bibliothek (`Backend::default()`) bleibt
-  `Reference`, bis eine eigene Auswahl-Logik (Stufe 9) dort entscheidet.
-* `native-cref` (Cargo-Feature `cref`) ist nur Diagnose: Rust-loudnorm über FFmpegs kompiliertem
-  ebur128, Konvertierung durch libavfilter. Damit lassen sich Integrations- von Portfehlern trennen.
+## D11 – Native chain and backend choice (2026-12-13)
+* `--backend native` computes with the Rust ports from `fastloud::native`: ebur128, loudnorm
+  (including the libavfilter semantics around the filter: `ff_inlink_consume_samples`, EOF,
+  pts/duration) and aresample/swresample for float/double formats. Every port is secured bit for bit
+  by a differential test against the compiled C code.
+* Format negotiation stays with libavfilter: for every conversion step the graph
+  `abuffer → aformat → abuffersink` is configured and the negotiated format is read. Computation
+  is native if the port covers the combination, otherwise through exactly this graph
+  (integer formats s16/s32, layout changes). Thus only the *how*, never the *what* of the
+  conversion can differ.
+* `auto` remains `reference` until `native` is "identical" on clips, the synthetic suite and whole films
+  and has been measured.
+* **Addendum 2026-12-13:** Bit equality is achieved (all three films identical, M6). `native` is
+  not yet faster, though (chain ≈ 4–9% slower, up-resampler ≈ 2.8×, M6). `auto` picks the
+  fastest bit-identical backend and therefore stays `reference` until `native` is measurably faster.
+* **Addendum 2026-12-14:** After stage 5 `native` is identical on excerpts, suite and all three
+  films and 7.3× (chain) or 5.5–6.9× (e2e against FFmpeg) faster (M7). The CLI therefore picks `native` with `auto`
+  (default); `reference` remains selectable. The library (`Backend::default()`) stays
+  `Reference` until its own selection logic (stage 9) decides there.
+* `native-cref` (Cargo feature `cref`) is diagnostics only: Rust loudnorm on top of FFmpeg's compiled
+  ebur128, conversion through libavfilter. With it, integration errors can be separated from port errors.
 
-## D12 – Pass 2 spielt die Eingangsmessung von Pass 1 ab (2026-12-14)
-* Ist Pass 2 dynamisch, sieht loudnorms `r128_in` exakt dieselbe Eingabe wie in Pass 1 (gleicher
-  Decoder, gleiche Aufwärtskonvertierung, gleiche Chunks, gleiche `r128_in`-Konfiguration). Pass 1
-  zeichnet darum jede `InMeasure` und die vier Eingangsergebnisse von `uninit()` auf (`InTrace`,
-  mit Schlüssel aus Kanalzahl, Layout, Rate, `dual_mono`, dynamischem Start); Pass 2 spielt sie ab
-  (`InSource::Replay`): keine `InMeter`-Stufe, keine ebur128-Arbeit auf der Eingangsseite. Es
-  wird nichts neu gerechnet, nur Werte übernommen, die Pass 1 mit derselben Operationsfolge
-  berechnet hat.
-* Absicherung: jeder dekodierte Frame wird vor der Kette gehasht (FNV-1a über u64-Wörter, 4 Bahnen;
-  Sample-Anzahl, Format, Kanäle, Rate, Rohbytes). Pass 2 vergleicht Frame für Frame; Abweichung,
-  andere Frame-Zahl, andere Chunk-Zahl/-Größe in loudnorm oder fehlende Chunks ergeben
-  `Error::ReplayMismatch`, `normalize()` (und `pcm --two-pass` in eine Datei) loggt eine Warnung
-  und wiederholt Pass 2 ohne Replay.
-* Nicht abgespielt wird bei linearem Start von Pass 2, bei abweichendem Schlüssel, beim
-  Referenz-Backend, in Einzel-Pass-Läufen und bei `pcm` nach stdout (ein Fallback könnte
-  Geschriebenes nicht zurücknehmen). `FASTLOUD_REPLAY=0` schaltet es ab.
-  `FASTLOUD_TEST_CORRUPT_REPLAY=1` (nur Test) erzwingt eine Abweichung beim 3. Frame.
+## D12 – Pass 2 replays the input measurement of pass 1 (2026-12-14)
+* If pass 2 is dynamic, loudnorm's `r128_in` sees exactly the same input as in pass 1 (same
+  decoder, same up-conversion, same chunks, same `r128_in` configuration). Pass 1 therefore
+  records every `InMeasure` and the four input results of `uninit()` (`InTrace`,
+  keyed by channel count, layout, rate, `dual_mono`, dynamic start); pass 2 replays them
+  (`InSource::Replay`): no `InMeter` stage, no ebur128 work on the input side. Nothing is
+  recomputed, only values are taken over that pass 1 computed with the same sequence of operations.
+* Safeguard: every decoded frame is hashed before the chain (FNV-1a over u64 words, 4 lanes;
+  sample count, format, channels, rate, raw bytes). Pass 2 compares frame by frame; a deviation,
+  a different frame count, a different chunk count/size in loudnorm or missing chunks result in
+  `Error::ReplayMismatch`, `normalize()` (and `pcm --two-pass` into a file) logs a warning
+  and repeats pass 2 without replay.
+* Replay is not used with a linear start of pass 2, with a differing key, with the reference
+  backend, in single-pass runs and with `pcm` to stdout (a fallback could not
+  take back what has been written). `FASTLOUD_REPLAY=0` switches it off.
+  `FASTLOUD_TEST_CORRUPT_REPLAY=1` (test only) forces a deviation at the 3rd frame.
 
-## D13 – Mehrere Audiospuren nacheinander als Standard (2026-12-14)
-* Entscheidung des Auftraggebers nach M9: Spur für Spur braucht ~22–27 % weniger CPU-Zeit bei
-  12–22 % mehr Wandzeit. `--tracks sequential` ist Standard, `--tracks parallel` bleibt wählbar
-  (`normalize` und `analyze`; Bibliothek: `CommonOptions::tracks`).
-* Ablauf bei n > 1 gewählten Spuren: Pass 1 läuft je Spur einzeln (der Demuxer verwirft alle anderen
-  Streams). Pass 2 kodiert die Spuren 1 … n−1 je in einen Paket-Spool (`spool.rs`) und lässt den
-  Ausgabe-Container nur planen, nicht schreiben; der letzte Lauf kodiert Spur n und muxt die
-  gespoolten Pakete im Gleichschritt mit dem Demuxer (Zeitstempelvergleich), dazu Video, Untertitel
-  usw. wie bisher. Bei einer Spur ändert sich nichts (kein Spool).
-* Der Spool speichert jedes Paket so, wie der Encoder es geliefert hat: Nutzdaten, pts/dts, Dauer,
-  Flags, Zeitbasis und alle Seitendaten (z. B. FLAC-`NEW_EXTRADATA` mit STREAMINFO/MD5 im letzten
-  Paket). Codec-Parameter und Zeitbasis bleiben im Speicher. Ablage neben der Ausgabedatei
-  (`.<name>.fastloud-<pid>-<n>.spool`, gleiches Dateisystem), Löschen beim Verlassen in jedem Fall.
-  Platzbedarf = kodierte Größe der Spuren 1 … n−1 (AC3 384 kbit/s: ~170 MB je Stunde und Spur).
-* Ergebnis gleich dem parallelen Modus: Pakete, Reihenfolge im Container, Zeitstempel,
-  Stream-Header; die Matroska-Datei unterscheidet sich nur in den zufälligen UIDs (die unterscheiden
-  sich auch zwischen zwei parallelen Läufen).
-* D12 je Spur: eine Abweichung beim Abspielen wiederholt nur den betroffenen Lauf.
-* Nebenbei behoben: bei `--audio` mit absteigender Reihenfolge (z. B. `1,0`) gingen die Pakete im
-  parallelen Pass 2 an den falschen Worker.
+## D13 – Multiple audio tracks one after another as default (2026-12-14)
+* Decision of the project owner after M9: track by track needs ~22–27% less CPU time at
+  12–22% more wall time. `--tracks sequential` is the default, `--tracks parallel` remains selectable
+  (`normalize` and `analyze`; library: `CommonOptions::tracks`).
+* Flow with n > 1 selected tracks: pass 1 runs per track individually (the demuxer discards all other
+  streams). Pass 2 encodes tracks 1 … n−1 each into a packet spool (`spool.rs`) and lets the
+  output container only plan, not write; the last run encodes track n and muxes the
+  spooled packets in lockstep with the demuxer (timestamp comparison), plus video, subtitles
+  etc. as before. With one track nothing changes (no spool).
+* The spool stores every packet as the encoder delivered it: payload, pts/dts, duration,
+  flags, time base and all side data (e.g. FLAC `NEW_EXTRADATA` with STREAMINFO/MD5 in the last
+  packet). Codec parameters and time base stay in memory. Placed next to the output file
+  (`.<name>.fastloud-<pid>-<n>.spool`, same file system), deleted on exit in every case.
+  Space requirement = encoded size of tracks 1 … n−1 (AC3 384 kbit/s: ~170 MB per hour and track).
+* Result equal to parallel mode: packets, order in the container, timestamps,
+  stream headers; the Matroska file differs only in the random UIDs (which
+  also differ between two parallel runs).
+* D12 per track: a deviation during replay repeats only the affected run.
+* Fixed on the side: with `--audio` in descending order (e.g. `1,0`) the packets went
+  to the wrong worker in parallel pass 2.
 
-## D14 – Kein GPU-Teil im Standardpfad (Stufe 7) (2026-12-15)
-* Machbarkeitstest nach A1b (Entscheidung 2026-12-14), gemessen in M11 (Feature `gpu-probe`,
-  `native/resample/gpu_probe.rs`, Metal). Im strikten Pfad kommt nur der Aufwärts-Resampler
-  48 → 192 kHz in Frage: FFmpeg rechnet ihn in float32, alles andere (K-Filter, Summen, loudnorm,
-  Limiter, Abwärts-Resampler) in double, und Apple-GPUs haben kein FP64.
-* Ergebnis Resampler: auf echtem Audio bitgleich; Metal setzt fp32-Subnormale auf 0, also nur mit
-  Eingangsprüfung und Rückfall auf die CPU einsetzbar. Der Kern ist 12× schneller als ein NEON-Thread,
-  aber ein Dispatch je Frame kostet 215–224 µs und ist damit langsamer als die CPU; schneller erst ab
-  ~8 Frames (0,26 s Audio) je Dispatch, gut ab 64 (2 s). Das verlängert Pufferung und Latenz der
-  Pipeline wie A1b.
-* Gewicht: Der Resampler-Thread ist zu 82 % belegt, der kritische Pfad ist der loudnorm-Thread
-  (99,6 %, M11). Eine GPU würde die Wandzeit darum nicht verkürzen; sie spart höchstens die CPU-Zeit
-  des Aufwärts-Resamplers (je Spur in beiden Pässen, 0,50 s je 120 s; ~15 % der e2e-CPU-Zeit), abzüglich
-  Kopien und Prüfung, und bindet Metal-Code nur für macOS.
-* Peak-Suche (`detect_peak`, 31 % des loudnorm-Threads) ist ordnungsunabhängig, aber mit dem
-  Limiter-Zustand verzahnt und je 100-ms-Frame aufgerufen; nicht auf der GPU gemessen. Zuerst der
-  SIMD-Vorfilter auf der CPU (Plan #7, Klasse A ohne Rückfallpfad).
-* Frage (b), nicht-strikter float32-Pfad: nicht gebaut. Er wiche von FFmpeg ab und gehört zu Klasse C
-  (Plan §5); erst bei einem nicht-strikten Modus wieder.
-* Entscheidung: kein GPU-Teil im Standard- und strikten Pfad. Die Probe bleibt als Feature `gpu-probe`
-  (macOS, nicht im Standard-Build, ignorierter Test) zum Wiederholen. Wiedervorlage, wenn der
-  Aufwärts-Resampler zum kritischen Pfad wird: dann zuerst die CPU-Variante (Plan #6, Kanäle auf zwei
-  Threads, bitgleich ohne Prüfung) messen, danach GPU mit Stapeln ≥ 64 Frames und Subnormal-Prüfung.
-  Stufe 7 ist damit abgeschlossen.
+## D14 – No GPU part in the default path (stage 7) (2026-12-15)
+* Feasibility test after A1b (decision 2026-12-14), measured in M11 (feature `gpu-probe`,
+  `native/resample/gpu_probe.rs`, Metal). In the strict path only the up-resampler
+  48 → 192 kHz is a candidate: FFmpeg computes it in float32, everything else (K filter, sums, loudnorm,
+  limiter, down-resampler) in double, and Apple GPUs have no FP64.
+* Resampler result: bit-identical on real audio; Metal flushes fp32 subnormals to 0, so it is only
+  usable with an input check and fallback to the CPU. The kernel is 12× faster than one NEON thread,
+  but a dispatch per frame costs 215–224 µs and is thus slower than the CPU; faster only from
+  ~8 frames (0.26 s of audio) per dispatch, good from 64 (2 s). This lengthens buffering and latency of the
+  pipeline like A1b.
+* Weight: the resampler thread is 82% busy, the critical path is the loudnorm thread
+  (99.6%, M11). A GPU would therefore not shorten the wall time; at most it saves the CPU time
+  of the up-resampler (per track in both passes, 0.50 s per 120 s; ~15% of the e2e CPU time), minus
+  copies and checking, and it ties in Metal code for macOS only.
+* Peak search (`detect_peak`, 31% of the loudnorm thread) is order-independent, but interlocked with
+  the limiter state and called per 100 ms frame; not measured on the GPU. First the
+  SIMD prefilter on the CPU (plan #7, class A without fallback path).
+* Question (b), non-strict float32 path: not built. It would deviate from FFmpeg and belongs to class C
+  (plan §5); only again with a non-strict mode.
+* Decision: no GPU part in the default and strict path. The probe stays as feature `gpu-probe`
+  (macOS, not in the default build, ignored test) for repetition. Revisit when the
+  up-resampler becomes the critical path: then first measure the CPU variant (plan #6, channels on two
+  threads, bit-identical without checking), afterwards GPU with batches ≥ 64 frames and subnormal check.
+  Stage 7 is thereby closed.
 
-## D15 – Schubweise Stufen: Warteschlange nach Samples, Rückhalt im Muxer (2026-12-15)
-* Mit A1b gibt der Eingangsmesser seine Frames schubweise frei (je Ringumlauf, ~3 s Audio). Hinter
-  der Warteschlange von 4 Frames wartete er nach jedem Schub auf loudnorm, die Stufen liefen
-  abwechselnd statt nebeneinander: A1b sparte 10–12 % CPU-Zeit, kostete aber 6–9 % Wandzeit (M11).
-* Eine Stufe kann statt einer Frame- eine Sample-Grenze für ihre Ausgangswarteschlange verlangen
-  (`Stage::out_budget`, `chain/pipe.rs`). Ein Frame passt immer in eine leere Warteschlange; ein
-  wartender Sender wird frei, sobald der Empfänger weg ist. Der verzögerte Eingangsmesser nutzt
-  720 000 Samples (ein Ringumlauf bei 192 kHz plus ein Viertel). Nur Ablaufsteuerung, keine Rechnung
-  geändert.
-* Folge: Das Live-Audio hinkte dem Demuxer nun bis ~13 s hinterher (vorher ~9 s). libavformat
-  (`av_interleaved_write_frame`) wartet auf ein Paket jedes Streams nur, bis die gepufferten Pakete
-  `max_interleave_delta` (10 s) überspannen, und schreibt dann das älteste trotzdem. Die Reihenfolge
-  der Pakete im Container hing damit vom Timing ab (2 Ausschnitt-Prüfungen MISMATCH, Reihenfolge von
-  Lauf zu Lauf verschieden; PCM und Paketdaten gleich).
-* Darum hält der Mux-Thread kopierte und gespoolte Pakete zurück (`Holdback`, `pipeline.rs`), bis
-  jede in diesem Lauf kodierte Spur ihren Zeitpunkt erreicht hat (dts, sonst pts, `av_compare_ts`)
-  oder fertig ist. libavformat bekommt so jedes Mal die reine dts-Reihenfolge wie bei der FFmpeg-CLI,
-  deren Audio deutlich weniger als 10 s hinterherhinkt. Geprüft: 4 Läufe mit gleicher
-  Paketreihenfolge, gleich dem Stand vor A1b und der FFmpeg-CLI (Abnahme `b8c481d`).
-* Kosten: Speicher für bis zu einen Ringumlauf 192-kHz-Frames je Spur und für die zurückgehaltenen
-  Video-/Untertitelpakete der Verzögerung (M11).
+## D15 – Burst-wise stages: queue by samples, hold-back in the muxer (2026-12-15)
+* With A1b the input meter releases its frames in bursts (per ring revolution, ~3 s of audio). Behind
+  the queue of 4 frames it waited for loudnorm after every burst, the stages ran
+  alternately instead of side by side: A1b saved 10–12% CPU time, but cost 6–9% wall time (M11).
+* A stage can demand a sample limit instead of a frame limit for its output queue
+  (`Stage::out_budget`, `chain/pipe.rs`). One frame always fits into an empty queue; a
+  waiting sender is released as soon as the receiver is gone. The delayed input meter uses
+  720,000 samples (one ring revolution at 192 kHz plus a quarter). Flow control only, no computation
+  changed.
+* Consequence: the live audio now lagged behind the demuxer by up to ~13 s (before ~9 s). libavformat
+  (`av_interleaved_write_frame`) waits for a packet of each stream only until the buffered packets
+  span `max_interleave_delta` (10 s), and then writes the oldest anyway. The order
+  of the packets in the container thus depended on timing (2 excerpt checks MISMATCH, order
+  different from run to run; PCM and packet data equal).
+* Therefore the mux thread holds back copied and spooled packets (`Holdback`, `pipeline.rs`) until
+  every track encoded in this run has reached their point in time (dts, otherwise pts, `av_compare_ts`)
+  or is finished. libavformat thus gets the pure dts order every time, as with the FFmpeg CLI,
+  whose audio lags behind by far less than 10 s. Verified: 4 runs with the same
+  packet order, equal to the state before A1b and the FFmpeg CLI (acceptance `b8c481d`).
+* Cost: memory for up to one ring revolution of 192 kHz frames per track and for the held-back
+  video/subtitle packets of the delay (M11).
 
-## D16 – Aufwärts-Resampler nur in der Analyse auf zwei Threads (2026-12-15)
-* #6 teilt die Kanäle der Aufwärtswandlung (48 → 192 kHz) auf zwei Resampler in zwei Threads auf.
-  Bitgleich ohne Prüfung: Der Zustand eines Resamplers hängt nur von den Framegrößen ab, jeder Kanal
-  wird für sich gerechnet (M13).
-* Gewinn und Kosten (M13): Die Stufe wird 1,6–1,7× schneller, e2e aber nur 6 % bei 8–11 % mehr
-  CPU-Zeit. Die Mehrkosten sinken nur mit dem Gewinn (gebündelte Aufträge); vermutlich mehr Arbeit
-  auf den Effizienzkernen.
-* Entscheidung des Auftraggebers: Aufteilung nur, wenn hinter loudnorm keine Abwärtswandlung folgt,
-  also in der Analyse (Pass 1, `analyze`). In Pass 2 und im einstufigen Lauf begrenzen Encoder und
-  Abwärts-Resampler, dort bliebe nur die CPU-Zeit. Ergebnis: −4–5 % Wandzeit für +5 % CPU-Zeit
-  (gegen −6 % / +10 % in beiden Pässen). Maßstab wie D13: CPU-Zeit zählt mit.
-* `FASTLOUD_UP_SPLIT=0` schaltet die Aufteilung ganz ab; seriell (`FASTLOUD_THREADS=0`) ist sie aus.
-* Wiedervorlage: Abwärts-Resampler aufteilen erst, wenn der Encoder nicht mehr begrenzt; Pass 1 der
-  nächsten Spur neben Pass 2 der vorigen (Encoder-gebunden) statt mehr Threads je Stufe.
+## D16 – Up-resampler on two threads only in the analysis (2026-12-15)
+* #6 splits the channels of the up-conversion (48 → 192 kHz) across two resamplers in two threads.
+  Bit-identical without checking: the state of a resampler depends only on the frame sizes, every channel
+  is computed on its own (M13).
+* Gain and cost (M13): the stage becomes 1.6–1.7× faster, but e2e only 6% at 8–11% more
+  CPU time. The extra cost shrinks only with the gain (bundled jobs); presumably more work
+  on the efficiency cores.
+* Decision of the project owner: split only if no down-conversion follows behind loudnorm,
+  i.e. in the analysis (pass 1, `analyze`). In pass 2 and in the single-pass run encoder and
+  down-resampler are the limit, there only the CPU time would remain. Result: −4–5% wall time for +5% CPU time
+  (versus −6% / +10% in both passes). Yardstick as in D13: CPU time counts too.
+* `FASTLOUD_UP_SPLIT=0` switches the split off entirely; serial (`FASTLOUD_THREADS=0`) it is off.
+* Revisit: split the down-resampler only when the encoder is no longer the limit; pass 1 of the
+  next track alongside pass 2 of the previous one (encoder-bound) instead of more threads per stage.
+
+## D17 – Output rule: AC3 fallback and downmix before loudnorm (2026-12-15)
+* Without `--codec` the codec of the source stays (bitrate and rate of the source). FFmpeg decodes
+  TrueHD and DTS (also DTS-HD MA; DTS:X and Atmos objects are dropped in the process), but has only
+  experimental encoders for them, which the ffmpeg CLI refuses without `-strict experimental`. FastLoud
+  writes such tracks as AC3 at 640 kbit/s (maximum rate of AC3) instead of aborting.
+* If the chosen encoder cannot store the layout (7.1 or 6.1 in AC3/E-AC3), the signal is downmixed to 5.1(side) before
+  loudnorm, in both passes. This way loudnorm measures and limits the channels that are delivered.
+  The ffmpeg CLI, by contrast, with `-ac 6` / `-channel_layout` downmixes only after loudnorm (in the
+  down-resampler); then the 5.1 would no longer meet loudness and true peak.
+  The reference is therefore `-af aresample=ochl=5.1(side),loudnorm=...`. Matrix of libswresample:
+  SL = SL + 0.7071·BL, SR = SR + 0.7071·BR; the side channels of the 7.1 remain the surround channels.
+* If the encoder does not accept the source rate (96 kHz in AC3), the nearest one is taken, as the
+  ffmpeg CLI chooses without `-ar` (for 88.2–192 kHz: 48 kHz). A layout known only via the channel count
+  (PCM in Matroska) is guessed as in the ffmpeg CLI (8 channels → 7.1).
+* `--codec` and `--bitrate` take precedence, e.g. `--codec flac` or `--codec aac`, to keep 7.1.
+* Implementation: the native path leaves a downmix to libswresample, in one step with the
+  up-conversion like the `aresample` of the reference (anyway the route for s16/s32 sources such as
+  DTS-HD MA and TrueHD). No own rematrix port.
+* Decision of the project owner: AC3 at 640 kbit/s as the fallback, 7.1 mixed down to 5.1 before loudnorm.

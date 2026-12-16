@@ -3,8 +3,10 @@
 //! libavfilter, with the same chain the ffmpeg CLI builds:
 //!
 //! ```text
-//! abuffer -> loudnorm -> aformat(constraints) -> abuffersink
+//! abuffer -> [aresample=ochl=L] -> loudnorm -> aformat(constraints) -> abuffersink
 //! ```
+//!
+//! (the explicit `aresample` only for a downmix, [`SinkSpec::downmix`]).
 //!
 //! Format conversions (e.g. 48 kHz fltp -> 192 kHz dbl for dynamic mode and
 //! back) are inserted automatically by libavfilter's format negotiation with
@@ -27,6 +29,10 @@ pub struct SinkSpec {
     pub sample_rate: Option<i32>,
     /// Required channel layout (FFmpeg description); `None` = unchanged.
     pub ch_layout: Option<String>,
+    /// Mix down to this layout (FFmpeg description) before loudnorm, like
+    /// the CLI's `-af aresample=ochl=<layout>,loudnorm=...` (D17). Only
+    /// graphs with loudnorm look at it.
+    pub downmix: Option<String>,
 }
 
 /// Negotiated format at the graph output.
@@ -193,9 +199,27 @@ impl LoudnormGraph {
 
             match ln {
                 Some(ln) => {
-                    check(ff::avfilter_link(src, 0, ln, 0), || {
-                        "link abuffer->loudnorm".into()
-                    })?;
+                    match &sink_spec.downmix {
+                        Some(l) => {
+                            // an explicit filter, as parsed from the CLI's -af
+                            let ar = alloc_filter(graph, "aresample", "downmix")?;
+                            set_opt(ar as _, "ochl", l, "aresample")?;
+                            check(ff::avfilter_init_str(ar, ptr::null()), || {
+                                "aresample init".into()
+                            })?;
+                            check(ff::avfilter_link(src, 0, ar, 0), || {
+                                "link abuffer->aresample".into()
+                            })?;
+                            check(ff::avfilter_link(ar, 0, ln, 0), || {
+                                "link aresample->loudnorm".into()
+                            })?;
+                        }
+                        None => {
+                            check(ff::avfilter_link(src, 0, ln, 0), || {
+                                "link abuffer->loudnorm".into()
+                            })?;
+                        }
+                    }
                     check(ff::avfilter_link(ln, 0, fmt, 0), || {
                         "link loudnorm->aformat".into()
                     })?;

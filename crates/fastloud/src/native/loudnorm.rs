@@ -2451,6 +2451,7 @@ mod tests {
                 sample_fmts: Some(vec![ff::AV_SAMPLE_FMT_DBL]),
                 sample_rate: Some(rate),
                 ch_layout: None,
+                downmix: None,
             },
             Some(&path),
         )
@@ -3310,6 +3311,7 @@ mod tests {
                             sample_fmts: Some(vec![ff::AV_SAMPLE_FMT_DBL]),
                             sample_rate: Some(self.rate),
                             ch_layout: None,
+                            downmix: None,
                         },
                     )
                     .unwrap(),

@@ -4,7 +4,8 @@
 sources) into work/synth/ and run scripts/ffref.py on each of them.
 
 Cases cover channel layouts / sample rates, codecs (ac3, eac3, aac, flac,
-pcm, opus, mp4/aac), digital silence, very short files around loudnorm's 3 s
+pcm, opus, mp4/aac, and DTS / TrueHD with the AC3 fallback and downmix of
+D17), digital silence, very short files around loudnorm's 3 s
 lookahead, clipped / very quiet signals, a multi-stream file (video, 2 audio,
 SRT, chapters) and a signal that ends up in loudnorm's LINEAR mode.
 
@@ -129,6 +130,27 @@ case("linear_pink_pcm24", "linear_pink_pcm24.mkv",
      noise(48000, 12, 0.1) + ["-af", "aformat=channel_layouts=stereo", "-c:a", "pcm_s24le"], [("lin", 2)])
 case("linear_pink_aac", "linear_pink_aac.mkv",
      noise(48000, 12, 0.1) + ["-af", "aformat=channel_layouts=stereo", "-c:a", "aac", "-b:a", "128k"], [("lin", 2)])
+
+# --- output rule (D17): no stable encoder -> AC3 640k; layouts the encoder
+# cannot store are mixed down to 5.1(side) before loudnorm -----------------
+EXP = ["-strict", "experimental"]
+case("dts_5.1", "dts_51.mkv", src("5.1(side)", 6, 48000, 6) + ["-c:a", "dca", *EXP], ALL1)
+case("dts_stereo", "dts_stereo.mkv", src("stereo", 2, 48000) + ["-c:a", "dca", *EXP], ALL)
+case("truehd_5.1", "truehd_51.mkv", src("5.1(side)", 6, 48000, 6) + ["-c:a", "truehd", *EXP], ALL1)
+case("truehd_stereo", "truehd_stereo.mkv", src("stereo", 2, 48000) + ["-c:a", "truehd", *EXP], ALL)
+case("truehd_5.1_96k", "truehd_51_96k.mkv", src("5.1(side)", 6, 96000, 6) + ["-c:a", "truehd", *EXP], ALL)
+PARAMS["ac3"] = PARAMS["t16"] + ["--codec", "ac3"]
+PARAMS["eac3"] = PARAMS["t16"] + ["--codec", "eac3", "--bitrate", "768k"]
+PARAMS["linac3"] = ["--lufs", "-24", "--lra", "20", "--tp", "-2", "--codec", "ac3"]
+case("flac_7.1_to_ac3", "flac_71.mkv", src("7.1", 8, 48000, 6) + ["-c:a", "flac"], [("ac3", 2), ("ac3", 1)])
+case("pcm24_7.1_to_eac3", "pcm24_71.mkv", src("7.1", 8, 48000, 6) + ["-c:a", "pcm_s24le"], [("eac3", 2)])
+case("aac_7.1_to_ac3", "aac_71.mkv", src("7.1", 8, 48000, 6) + ["-c:a", "aac", "-b:a", "512k"], [("ac3", 2), ("ac3", 1)])
+case("flac_6.1_to_ac3", "flac_61.mkv", src("6.1", 7, 48000, 6) + ["-c:a", "flac"], [("ac3", 2)])
+case("flac_7.1_96k_to_ac3", "flac_71_96k.mkv", src("7.1", 8, 96000, 6) + ["-c:a", "flac", "-sample_fmt", "s32"],
+     [("ac3", 2)])
+case("linear_noise_7.1_to_ac3", "linear_noise_71.mkv",
+     ["-f", "lavfi", "-i", "aevalsrc=" + "|".join(f"0.1*(random({c})-0.5)" for c in range(8)) + ":c=7.1:s=48000:d=12",
+      "-c:a", "flac"], [("linac3", 2)])
 
 # --- multi-stream: video + 2 audio + srt + chapters -------------------------
 META = OUT / "chapters.ffmeta"
