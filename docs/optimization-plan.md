@@ -36,8 +36,8 @@ expressions). The own engine must reproduce:
 * the swresample kernels: 48 → 192 kHz in float with NEON lane order, 192 → 48 kHz in double with
   two 66-term chains; coefficients as constants dumped from the reference build.
 
-On x86/Linux the reference itself is different (different contraction, AVX kernel, glibc libm) and needs
-its own reference set (later).
+On x86_64 the reference itself is different (no contraction, SSE/AVX/FMA3 kernels by CPU, glibc libm on Linux);
+the port reproduces the x86_64 build there (D20).
 
 ## 3. Stage 4 – own bit-identical engine (`--backend native`)
 

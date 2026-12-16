@@ -462,7 +462,7 @@ The M4 statement that r128_out is queried every frame should read "while `above_
 ### 5.4 Compiler contraction is part of the spec (arm64/clang)
 The fused operations listed in 2.4, 2.6, 3.3, 1.2/1.4 come from clang's default `-ffp-contract=on` (within one expression) and apply to the arm64 Homebrew binary [asm]. A GCC build, an x86-64 baseline build (no FMA instructions), or an `-ffp-contract=off` build gives **different bits**
 (`channel_sum += a*a` unfused, etc.). Also `-fno-signed-zeros` is in the FFmpeg flags: signed-zero distinctions are not guaranteed.
-=> "Bit-identical to FFmpeg 9.0.2" must be defined as "bit-identical to the Homebrew arm64 build"; an x86 reference would be a different, separately generated golden output. In Rust use explicit `f64::mul_add`/`f32::mul_add` (or SIMD fma intrinsics) at exactly the places above,
+=> "Bit-identical to FFmpeg 9.0.2" must be defined as "bit-identical to the build for this platform": the Homebrew arm64 build, or on x86_64 the build there on the same CPU (D20). In Rust use an explicit multiply-add at exactly the places above (`native::madd::Madd`: fused on arm64, separate on x86_64; SIMD fma intrinsics in NEON code),
 and never let the Rust compiler contract/reassociate (it does not by default).
 
 ### 5.5 Other state-dependent subtleties
@@ -472,7 +472,7 @@ and never let the Rust compiler contract/reassociate (it does not by default).
 
 ### 5.6 Open items to verify before relying on this document
 * Resolved by the stage-4 ports (differential tests against the project's `-Os` build, which is bit-identical to Homebrew, D9; plus whole-file comparisons against the Homebrew ffmpeg CLI): the design code (`ebur128_init_filter`, `build_filter`, `av_bessel_i0`), the gated-loudness (fused) and LRA (unfused) loops, the NEON stage-1 kernel and the C stage-2 kernel. Clang folded several `pow` calls of the design code into constants (`pow(10, G/20)`, `pow(Vh, ...)`, `RELATIVE_GATE_FACTOR`, `MINUS_20DB`); the port uses those bit patterns. `init_gaussian_filter` is constant-folded too (`x*x`, `c2 = 24.5`).
-* x86 reference behaviour (padless=7, AVX/FMA3 reduction) is **[infer]** only.
+* x86 reference behaviour (padless=7, SSE/AVX/FMA3 reduction): resolved by the x86_64 port (D20), verified bit for bit against an x86_64 build under Rosetta (docs/development.md, "x86_64").
 * The EOF tail of swr (`reflection` count) depends on `in_buffer_count` at flush; verified only as "4x input length" by the earlier md5 test.
 
 ---------------------------------------------------------------------------------------------------
@@ -504,7 +504,7 @@ B2. **Phase-0 copies in stage 1:** exact if the input is finite and you accept `
 B3. **Approximate-then-certify for the boolean `shortterm_out >= target_i`** (A4b alternative): compute the window energy with any fast method (prefix sums, running sums) and a rigorous error bound (`n*eps` relative ~6.4e-11 -> 2.8e-10 dB); decide immediately when `|loudness_approx - target_i| > 1e-7`, otherwise compute the exact chain. The decision is then identical to the reference. Only the boolean is needed from r128_out in the control loop.
 B4. **Denormal flush** (2.4 step 3) can be performed lazily only if the audio data are provably not in the denormal range (energies are unaffected either way, see 2.4); keep it for strict mode.
 B5. **GPU/other precision:** only valid where the reference arithmetic is reproducible: IEEE double with explicit fma (f64 on GPU, fixed lane order) for A1-A3/A6; float32 stage 1 needs the exact NEON lane order; GPUs usually lack the required controllable fma/latency behaviour in f64 on Apple (Metal has no f64), so GPU offload is limited to non-strict mode.
-B6. **Platform:** all of the above assume the arm64 reference. On x86 the reference output itself changes (no FMA in generic builds, AVX/FMA3 resampler summation, different libm), so a bit-exact claim needs a platform-specific golden set (5.4).
+B6. **Platform:** all of the above assume the arm64 reference. On x86 the reference output itself changes (no FMA in generic builds, AVX/FMA3 resampler summation, different libm), so a bit-exact claim needs a platform-specific reference (5.4; for x86_64 see D20).
 
 **Class C: only for a non-strict mode**
 C1. Running/prefix sums or sliding-window updates for all window energies (O(1) per frame instead of O(576000)): reorders/rounds differently (energies differ by ~1e-10 relative -> tiny loudness differences -> different `pow` argument -> different gains in the last bits). Largest speedup (r128 windows -> ~0).

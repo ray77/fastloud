@@ -10,7 +10,7 @@ Measurements: [`measurements.md`](measurements.md). CLI reference analysis: [`ff
 | 1. Basic program with original loudnorm | **done** – reference backend via libavfilter; verified bit-identical to the CLI (whole film, 3 excerpts, 39 synthetic cases) |
 | 2. Reference tests and benchmark tools | **done** – `scripts/ffref.py`, `scripts/synth.py`, `pcmdiff`, `fastloud benchmark`, `scripts/bench.py`, `scripts/profile.py`, `scripts/build-ffmpeg.sh` |
 | 3. Bottleneck analysis | **done** – profile with symbols (M5), computation model `docs/loudnorm-algorithm.md`, research `docs/prior-art.md`, plan `docs/optimization-plan.md` |
-| 4. Own bit-identical engine | **done** – `--backend native` (D11): Rust ports of ebur128, loudnorm (+ libavfilter framing) and aresample/swresample; 78 differential tests against the C code; ffref identical on 3 excerpts (dynamic, linear, 1 pass), all 39 synthetic cases and all three whole films (M6) |
+| 4. Own bit-identical engine | **done** – `--backend native` (D11): Rust ports of ebur128, loudnorm (+ libavfilter framing) and aresample/swresample; 78 differential tests against the C code; ffref identical on 3 excerpts (dynamic, linear, 1 pass), all 39 synthetic cases and all three whole films (M6). On x86_64 bit-identical to FFmpeg's x86_64 build (D20) |
 | 5. Optimizations | **first round done** – NEON resampler, ebur128 with channel lanes and 3-s prefix cache, thread pipeline with `r128_out` worker; bit-identical on excerpts, suite and whole films; chain 7.3× faster than `reference`, e2e 5.5–6.9× faster than the FFmpeg CLI (M7). `auto` = `native` (D11). Then `r128_in` as its own stage (A1) and pass-2 replay of the input measurement (D12): chain 9.8× faster than `reference`, e2e 6.9–10.6× faster than the FFmpeg CLI (M8). Copies and buffer switches reduced (B1): chain 10.7–11.5× faster than `reference`, e2e 7.5–11.5× faster than the FFmpeg CLI (M9). Track by track as default (D13, M10). Delayed, interleaved window queries (A1b), running 400-ms chains, queue by samples and hold-back in the muxer (D15): chain 15.8–16.0× faster than `reference`, e2e 7.9–13.6× faster than the FFmpeg CLI at 4.1–4.3× less CPU time (M11). Gain ramp, peak prefilter and limiter clamp with NEON (#7): loudnorm stage 1.45–1.51× faster, e2e −16–17% CPU time (M12). Up-resampler on two threads in the analysis (#6, D16): e2e −4–5% wall time at +5% CPU time (M13) |
 | 7. GPU | **examined** – feasibility test measured (M11): no GPU part in the default path (D14); probe as feature `gpu-probe` (macOS) |
 | 6., 8.–10. | open – remaining SIMD work, backend selection, builds, docs |
@@ -257,64 +257,51 @@ Short test excerpts without re-encoding: `ffmpeg -ss 600 -t 120 -i Samples/X.mkv
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push (and on pull requests from forks) on two fixed images:
-
-| Job | Gate | Reported, not gating |
-|---|---|---|
-| macOS arm64 (`macos-26`) | fmt, clippy `-D warnings`, `cargo test --release --workspace`, synthetic suite with the default backend (`native`) | – |
-| Linux x86_64 (`ubuntu-24.04`) | fmt, clippy `-D warnings`, all tests except `native::*`, synthetic suite with `--backend reference` | `native::*` tests and synthetic suite with `--backend native` (see below) |
+macOS arm64 (`macos-26`) and Linux x86_64 (`ubuntu-24.04`). Every step is a gate on both: fmt, clippy
+`-D warnings`, `cargo test --release --workspace` and the synthetic suite with `--backend native`. Linux also
+runs the suite with `--backend reference`, which tells a deviation of the native engine from one of the
+platform. Another step checks that the reference objects call the same function for `pow(10, x)` as
+`native/libm.rs` (`__exp10` on macOS, `pow` on Linux).
 
 Both jobs build FFmpeg from the pinned submodule with `scripts/build-ffmpeg.sh` (plus libopus for the
 Opus case) and never use a packaged FFmpeg: package managers move on (Homebrew is at 9.1), and only
-9.0.2 is the reference (D2). The install prefix and the oracle object `ebur128.o` are cached under the
+9.0.2 is the reference (D2). The install prefix and the objects `ebur128.o` (oracle) and `af_loudnorm.o` are cached under the
 pinned commit, the runner image and the hash of the build script, the cargo target directory under the
 Rust version and `Cargo.lock`. The images and the Rust version are pinned on purpose: compiler and libm
 decide the bits (D9). The real test films are not available in CI; tests that need them skip themselves.
 
-### x86_64: the native engine is not bit-identical
+### x86_64
 
-Checked on 2026-12-16 with FFmpeg n9.0.2 built for `x86_64-apple-darwin` (clang, `-Os`, with nasm),
-under Rosetta on an Apple M1. FFmpeg selects its resampler kernels by CPU, so every suite ran twice:
-as a CPU without AVX (SSE kernels) and, with `ROSETTA_ADVERTISE_AVX=1`, as one with AVX2 and FMA3.
-Each suite has 147 runs; XFAIL are the runs the FFmpeg CLI itself rejects.
+The native engine is bit-identical to the x86_64 build of FFmpeg n9.0.2 on the same CPU (D20). Checked on
+2026-12-16 with FFmpeg built for `x86_64-apple-darwin` (clang, `-Os`, with nasm), under Rosetta on an Apple
+M1. FFmpeg selects its resampler kernels by CPU, so the suite ran once per kernel family. Each suite has
+147 runs; XFAIL are the runs the FFmpeg CLI itself rejects.
 
-| Synthetic suite on x86_64 | PASS | XFAIL | MISMATCH | ERROR |
-|---|---:|---:|---:|---:|
-| `reference`, SSE | 141 | 6 | 0 | 0 |
-| `reference`, AVX2/FMA3 | 141 | 6 | 0 | 0 |
-| `native`, SSE | 73 | 6 | 68 | 0 |
-| `native`, AVX2/FMA3 | 79 | 6 | 62 | 0 |
+| Synthetic suite on x86_64, `native` | PASS | XFAIL | MISMATCH | ERROR | before the port |
+|---|---:|---:|---:|---:|---:|
+| SSE (CPU without AVX) | 141 | 6 | 0 | 0 | 68 MISMATCH |
+| AVX without FMA3 | 141 | 6 | 0 | 0 | not run |
+| AVX2 and FMA3 | 141 | 6 | 0 | 0 | 62 MISMATCH |
 
-* The pipeline (decoding, encoding, mux, timestamps, tags) is identical on x86_64: `reference` has no
-  deviation, and outside `native::*` every test passes.
-* `native` deviates wherever samples go through the 192 kHz path (dynamic mode, files shorter than 3 s).
-  A few of these runs pass all the same: silence, or rounding to the output format hides the difference.
-  Linear mode at the source rate passes, and the printed statistics agree in every run.
-* The largest deviation in six cases measured (f64 PCM) is 1.5e-7, about -137 dBFS, for a float source (f32);
-  AC3 5.1 reaches 1.8e-8, FLAC sources stay below 3e-12. Inaudible, but not bit-identical.
-* 64 of the 94 `native::*` tests that ran fail (run as a CPU without AVX).
-* `auto` selects `native` on every platform, so on x86_64 `--backend reference` is needed for output
-  that is bit-identical to FFmpeg.
+`cargo test --release --workspace` passes as a CPU without AVX and as one with AVX2 and FMA3. In the second
+case the resampler tests also run with the CPU flags limited to AVX and to SSE
+(`native::resample::tests::kernel_families`), so one run on a current CPU covers all three families.
+Three real excerpts (testmovie1, 3 and 5; 120 s, 2 passes) are identical in `ffref.py` with the SSE and the
+FMA3 kernels.
 
-Causes. It is not the missing SIMD: the scalar kernels that run instead of NEON compute exactly what the
-NEON kernels compute, and that is the arm64 reference.
+What differs between the two references:
 
-| Where | arm64 reference = port | FFmpeg on x86_64 |
+| Where | arm64 | x86_64 |
 |---|---|---|
-| `a*b + c` in `ebur128.c`, `af_loudnorm.c`, filter design in `resample.c` | fused by clang (one rounding, `mul_add`) | no FMA in the x86-64 baseline: product and sum rounded separately |
+| `a*b + c` in `ebur128.c`, `af_loudnorm.c`, `af_aresample.c`, filter design in `resample.c` | fused by clang (one rounding) | no FMA in the x86-64 baseline: product and sum rounded separately |
 | `resample_common`, float | 4 lanes, fused, `(a0+a1)+(a2+a3)` | `x86/resample.asm`: SSE 4 lanes, AVX and FMA3 8 lanes folded to 4; fused only with FMA3; `(a0+a2)+(a1+a3)` |
 | `resample_common`, double | 2 chains, fused | SSE2 2 lanes; AVX and FMA3 4 lanes folded to 2; fused only with FMA3 |
 | `resample_linear` | one chain per filter row, interpolated in double | same lanes as above, interpolated per lane in the sample type before the horizontal sum |
-| `pow(10, x)` | `__exp10` (clang for Apple targets) | macOS: the same; Linux: Apple clang 21 targeting Linux keeps `pow`, the port calls `exp10` (effect not tested) |
+| Samples behind the filter window | not read | read up to the next full vector (`padless = 7`), in linear mode partly with a tap that is not zero |
+| `pow(10, x)` | `__exp10` (clang for Apple targets) | macOS: the same; Linux: `pow` (clang 21 checked by cross-compiling) |
 
-There is therefore no single x86_64 reference: FFmpeg's own output differs between CPUs with and
-without AVX/FMA3.
-
-That this list is complete on macOS x86_64 was checked with a throwaway prototype (not merged): product and
-sum rounded separately in place of `mul_add`, plus a scalar model of the three `resample.asm` variants chosen
-by `av_get_cpu_flags()`. With it `native` reaches 141 PASS, 6 XFAIL and no MISMATCH at both CPU levels. Of the
-differential tests, eight (SSE) and eleven (FMA3) still fail: the kernel tests, which expect the arm64 summation
-order, and five resampler tests whose first difference is the sign of a NaN. An x86_64 port also needs SIMD
-kernels of its own, a run with AVX but without FMA3, and a check on Linux (glibc, `pow`); until then the CI job gates on `reference` there.
+Not checked: a physical x86_64 CPU and Linux (glibc). The first CI run on Linux covers both. FMA4 (AMD
+Bulldozer family) is implemented after the assembly but cannot be compared without such a CPU.
 
 To repeat the check (needs `nasm`, and an x86_64 libopus for the Opus case):
 
@@ -329,7 +316,9 @@ cargo build --release --target x86_64-apple-darwin
 python3 -I scripts/synth.py --fastloud target/x86_64-apple-darwin/release/fastloud --backend native
 ```
 
-Set `ROSETTA_ADVERTISE_AVX=1` for the AVX2/FMA3 runs.
+Set `ROSETTA_ADVERTISE_AVX=1` for the AVX2/FMA3 runs. For the suite with AVX but without FMA3, load a small
+library into `ffmpeg` and `fastloud` (`DYLD_INSERT_LIBRARIES`) whose constructor calls
+`av_force_cpu_flags(av_get_cpu_flags() & ~(AV_CPU_FLAG_FMA3 | AV_CPU_FLAG_AVX2))`.
 
 ## Benchmarks
 
