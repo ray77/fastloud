@@ -204,6 +204,18 @@ and limited ones; a sample rate it does not take (96 kHz into AC3) becomes the c
 `--codec` and `--bitrate` override this (e.g. `--codec flac` keeps 7.1). The bit-identical reference
 for such a track is `ffmpeg ... -af aresample=ochl=5.1(side),loudnorm=... -c:a ac3 -b:a 640k`.
 
+Batch mode normalizes many files with the same options. Folders contribute their media files
+(`-r` also searches sub-folders, which are mirrored below the output folder):
+
+```bash
+fastloud batch /media/films /media/extra.mkv --out-dir /media/normalized -r --suffix -loudnorm
+```
+
+Several files run at the same time (`--jobs`, default one per four cores). Each output is written
+under a hidden temporary name and renamed when it is complete; an existing output is skipped
+(`-y` overwrites), so an interrupted run resumes where it stopped. No output may replace an input
+file. `--dry-run` lists the planned files, `--json` prints a report per file.
+
 Further functions:
 
 ```bash
