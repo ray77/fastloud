@@ -53,6 +53,26 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// The fastest backend whose output is bit-identical to FFmpeg's
+    /// loudnorm (D11): what the CLI runs with `--backend auto`. Programs
+    /// should use this; `Backend::default()` is the much slower reference.
+    pub fn auto() -> Self {
+        Backend::Native
+    }
+
+    /// A backend by its [`name`](Self::name), or `auto` for [`Backend::auto`].
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "auto" => Ok(Backend::auto()),
+            "reference" => Ok(Backend::Reference),
+            "native" => Ok(Backend::Native),
+            "native-cref" => Ok(Backend::NativeCRef),
+            _ => invalid(format!(
+                "invalid backend '{s}' (auto, reference, native or native-cref)"
+            )),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Backend::Reference => "reference",
@@ -1376,6 +1396,17 @@ mod tests {
             dual_mono: true,
             ..dynamic()
         }
+    }
+
+    #[test]
+    fn backends_by_name() {
+        for b in [Backend::Reference, Backend::Native, Backend::NativeCRef] {
+            assert_eq!(Backend::parse(b.name()).unwrap(), b);
+        }
+        assert_eq!(Backend::parse("auto").unwrap(), Backend::auto());
+        assert!(Backend::parse("fast").is_err());
+        // the library default stays the reference (D11)
+        assert_eq!(Backend::default(), Backend::Reference);
     }
 
     #[test]

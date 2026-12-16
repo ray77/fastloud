@@ -50,6 +50,10 @@ same sample rate as the source. Decision of the project owner.
   (`BPS`, `DURATION`, `NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES`, `_STATISTICS_*`) – the CLI copies them
   unchecked even though they are wrong after re-encoding. Tag `encoder` = `FastLoud <ver> (lavc <encoder>)`.
 * Unknown/non-muxable streams (e.g. data) are dropped with a warning.
+  * **Addendum 2026-12-16:** `avformat_query_codec` alone does not decide this for Matroska. It answers "no" for
+    every attachment (subtitle fonts) and for video codecs stored by FOURCC (PNG cover pictures), so FastLoud
+    dropped both, with a warning, although the ffmpeg CLI copies them. Now they are copied; a cover picture becomes
+    a video track, as with the CLI. Found and checked with `scripts/passthrough.py`.
 * Matroska files are never byte-identical (random UIDs, date) – what is compared are packet data,
   timestamps, parameters, tags and chapters (`scripts/ffref.py`).
 
@@ -301,3 +305,29 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   only, so a film whose two subtitle streams were both non-default differed in that flag (audio
   PCM, packet data and timestamps were identical). The muxer now applies the same rule before
   writing the header; a clip with the flags cleared reproduces the old difference and passes now.
+
+## D21 – Library interface for programs: cancelling, overall progress, backend choice (2026-12-16)
+(D20 is the x86_64 engine, decided in parallel.)
+* Cancelling: `CommonOptions::cancel` holds a `CancelToken` (a shared flag). Every stage that loops over
+  packets or frames checks it once per round; the demuxer also passes it to libav* as the interrupt callback, because
+  a single `av_read_frame` can read the rest of the file when the only wanted track ended early. No
+  stage is woken up separately: the pipeline always moves, so each one reaches its next check soon
+  (6–80 ms in the tests). What counts is the moment of the final rename: cancelled before it, the run
+  returns `Error::Cancelled` and leaves no trace; afterwards it has succeeded.
+* `Error::Cancelled` used to mean "another stage failed" and could reach the caller. That case is now
+  `Error::StageFailed`, so a program that treats `Cancelled` as "the user wanted it" cannot hide a failure.
+* Overall fraction: equal shares for every run (pass, in sequential mode pass and track). Measured on
+  testmovie1–5 the passes take 1 : 0.9–1.4. Weights per track would need the decoding cost (TrueHD 7.1 against AC3), which
+  is not known beforehand. Within a run the fraction is the demuxer's position minus the audio not yet
+  delivered by the last stage (encoder, or loudnorm in the analysis), divided by the duration. The demuxer alone
+  reported 100 % while up to 13 s of audio were still in the pipeline; for a short file that was nearly all the work.
+* After the end of the input the demuxer thread keeps reporting (phase `finishing`) until the last
+  thread has ended. 1 % is kept back for the completion of the file: the fraction is 1 only in the last
+  report (phase `done`), after the rename.
+* A rerun without replay (D12) starts at the fraction the failed attempt had reached and spreads the rest of
+  that run's share over the whole rerun. It neither goes back nor stands still, it only gets slower.
+* `Backend::auto()` holds the choice the CLI made by itself so far. `Backend::default()` stays
+  `Reference` (D11); changing it is up to the project owner.
+* CLI: `--progress json` writes JSON lines to stderr, so stdout keeps the report of `--json` alone. An
+  own file descriptor or file would keep messages and progress apart, but is harder to set up for the
+  starting program than skipping lines without `{`.

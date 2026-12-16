@@ -8,6 +8,7 @@
 
 pub mod av;
 pub mod bench;
+pub mod cancel;
 pub mod chain;
 pub mod error;
 pub mod graph;
@@ -17,18 +18,21 @@ mod os;
 pub mod params;
 pub mod pipeline;
 pub mod probe;
+pub mod progress;
 pub mod spool;
 pub mod stats;
 pub mod timing;
 
+pub use cancel::CancelToken;
 pub use chain::Backend;
 pub use error::{Error, Result};
 pub use params::{LoudnormParams, Measured};
 pub use pipeline::{
     AddedTrack, AudioSelection, AudioTrack, CommonOptions, EncodeOptions, PassReport, PassTrace,
-    Progress, StreamResult, TrackMode, analyze, analyze_traced, normalize, render_pcm,
-    render_pcm_traced, replay_enabled,
+    StreamResult, TrackMode, analyze, analyze_traced, normalize, render_pcm, render_pcm_traced,
+    replay_enabled,
 };
+pub use progress::{Phase, Progress, ProgressFn};
 pub use stats::LoudnormStats;
 
 /// Sets libav*'s global log level (`AV_LOG_*`).

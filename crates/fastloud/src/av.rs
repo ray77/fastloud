@@ -7,12 +7,14 @@
 //! must merely never be used from two threads at the same time, which the
 //! ownership model guarantees.
 
+use crate::cancel::CancelToken;
 use crate::error::{Result, check, invalid};
 use fastloud_ffi as ff;
 use std::ffi::{CStr, CString};
-use std::os::raw::c_int;
+use std::os::raw::{c_int, c_void};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) fn cstring(s: &str) -> Result<CString> {
     CString::new(s).or_else(|_| invalid(format!("string contains NUL byte: {s:?}")))
@@ -597,22 +599,56 @@ impl Drop for CodecParams {
 
 pub struct InputFile {
     ctx: *mut ff::AVFormatContext,
+    /// Keeps the flag alive that `ctx`'s interrupt callback reads.
+    _cancel: CancelToken,
 }
 unsafe impl Send for InputFile {}
 
+/// libav* asks this before every read of the input file.
+unsafe extern "C" fn interrupt(flag: *mut c_void) -> c_int {
+    // SAFETY: `flag` is the token's flag, which `InputFile` keeps alive.
+    c_int::from(unsafe { &*(flag as *const AtomicBool) }.load(Ordering::Relaxed))
+}
+
 impl InputFile {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_cancellable(path, &CancelToken::new())
+    }
+
+    /// Reads from this input fail once `cancel` is cancelled. That matters
+    /// where one libav* call reads a lot: opening a file, or looking for the
+    /// next packet of a stream that ended long before the others.
+    pub fn open_cancellable(path: &Path, cancel: &CancelToken) -> Result<Self> {
+        let failed = |e| match cancel.check() {
+            Ok(()) => e,
+            Err(cancelled) => cancelled,
+        };
         let c = path_cstring(path)?;
-        let mut ctx: *mut ff::AVFormatContext = ptr::null_mut();
+        let mut ctx = unsafe { ff::avformat_alloc_context() };
+        if ctx.is_null() {
+            return invalid("avformat_alloc_context failed");
+        }
+        unsafe {
+            (*ctx).interrupt_callback = ff::AVIOInterruptCB {
+                callback: Some(interrupt),
+                opaque: cancel.as_ptr() as *mut c_void,
+            };
+        }
+        // frees `ctx` on failure
         check(
             unsafe { ff::avformat_open_input(&mut ctx, c.as_ptr(), ptr::null(), ptr::null_mut()) },
             || format!("cannot open {}", path.display()),
-        )?;
-        let me = InputFile { ctx };
+        )
+        .map_err(failed)?;
+        let me = InputFile {
+            ctx,
+            _cancel: cancel.clone(),
+        };
         check(
             unsafe { ff::avformat_find_stream_info(ctx, ptr::null_mut()) },
             || format!("cannot read stream info of {}", path.display()),
-        )?;
+        )
+        .map_err(failed)?;
         Ok(me)
     }
     pub fn as_ptr(&self) -> *mut ff::AVFormatContext {

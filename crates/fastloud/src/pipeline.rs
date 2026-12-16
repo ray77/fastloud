@@ -22,16 +22,19 @@ use crate::av::{
     self, CodecParams, Decoder, Encoder, EncoderSetup, Frame, InputFile, Packet, Recv, codec_name,
     encoder_name, rescale,
 };
+use crate::cancel::CancelToken;
 use crate::chain::{Backend, Chain, InTraceMode};
 use crate::error::{Error, Result, invalid};
 use crate::graph::SinkSpec;
 use crate::mux::OutputFile;
 use crate::native::loudnorm::InTrace;
 use crate::params::{LoudnormParams, Measured};
+use crate::progress::{Clock, Overall, Prog, REPORT_EVERY};
+pub use crate::progress::{Phase, Progress, ProgressFn};
 use crate::spool::{SpoolFile, SpoolReader, SpoolWriter};
 use crate::stats::LoudnormStats;
 use crate::timing::{AudioTs, Slicer};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use fastloud_ffi as ff;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -40,7 +43,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Packets queued per audio worker (~1.5 s of AC3 at 32 ms per packet).
 const WORKER_QUEUE: usize = 48;
@@ -321,63 +324,6 @@ impl TrackMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct Progress {
-    pub pass: u32,
-    pub passes: u32,
-    /// Audio stream run (1-based) of `tracks` in sequential mode; 1 of 1 otherwise.
-    pub track: u32,
-    pub tracks: u32,
-    /// Media position reached by the demuxer, seconds.
-    pub position: f64,
-    pub duration: Option<f64>,
-    pub elapsed: f64,
-}
-
-pub type ProgressFn = dyn Fn(&Progress) + Sync;
-
-/// Progress callback of one run with the numbers it reports.
-#[derive(Clone, Copy)]
-struct Prog<'a> {
-    f: &'a ProgressFn,
-    pass: u32,
-    passes: u32,
-    track: u32,
-    tracks: u32,
-}
-
-impl<'a> Prog<'a> {
-    fn new(p: Option<(&'a ProgressFn, u32, u32)>) -> Option<Self> {
-        p.map(|(f, pass, passes)| Prog {
-            f,
-            pass,
-            passes,
-            track: 1,
-            tracks: 1,
-        })
-    }
-
-    fn track(self, track: u32, tracks: u32) -> Self {
-        Prog {
-            track,
-            tracks,
-            ..self
-        }
-    }
-
-    fn report(&self, position: f64, duration: Option<f64>, elapsed: f64) {
-        (self.f)(&Progress {
-            pass: self.pass,
-            passes: self.passes,
-            track: self.track,
-            tracks: self.tracks,
-            position,
-            duration,
-            elapsed,
-        });
-    }
-}
-
 /// Settings shared by all passes.
 #[derive(Clone, Debug, Default)]
 pub struct CommonOptions {
@@ -390,6 +336,8 @@ pub struct CommonOptions {
     pub hash_pcm: bool,
     /// Write that PCM (packed little-endian) to this directory.
     pub dump_pcm: Option<PathBuf>,
+    /// Stops the call from another thread ([`Error::Cancelled`]).
+    pub cancel: CancelToken,
 }
 
 // ---------------------------------------------------- measure replay (D12) ---
@@ -548,6 +496,9 @@ unsafe impl Send for Sink {}
 
 struct Worker {
     backend: Backend,
+    cancel: CancelToken,
+    /// How far the last stage of this stream got (progress).
+    clock: Clock,
     input_index: usize,
     audio_index: usize,
     params: LoudnormParams,
@@ -568,6 +519,8 @@ struct Worker {
     // per-stream bookkeeping
     in_fmt: Option<(ff::AVSampleFormat, i32, usize)>,
     ts: AudioTs,
+    /// Time base of the frames leaving the graph.
+    out_tb: ff::AVRational,
     samples_in: u64,
     samples_out: u64,
     decode_errors: u64,
@@ -622,7 +575,7 @@ impl Worker {
                     Ok(r)
                 }
                 // The worker only saw the closed queue: report the cause.
-                (Err(Error::Cancelled), Err(e)) => Err(e),
+                (Err(Error::StageFailed), Err(e)) => Err(e),
                 (Err(e), _) | (Ok(_), Err(e)) => Err(e),
             }
         })
@@ -630,6 +583,7 @@ impl Worker {
 
     fn run_stream(&mut self, rx: Receiver<Packet>) -> Result<StreamResult> {
         for pkt in rx.iter() {
+            self.cancel.check()?;
             let r = self.decoder.send(Some(&pkt));
             drop(pkt);
             if r < 0 && r != ff::averror_eagain() {
@@ -855,6 +809,7 @@ impl Worker {
             sf.sample_rate
         ));
 
+        self.out_tb = sf.time_base;
         if let Sink::Encode { tb, sink_tb, .. } = &mut self.sink {
             *sink_tb = sf.time_base;
             *tb = ff::av_make_q(1, sf.sample_rate);
@@ -865,6 +820,7 @@ impl Worker {
 
     fn drain_graph(&mut self) -> Result<()> {
         loop {
+            self.cancel.check()?;
             let mut out = std::mem::take(&mut self.out);
             let r = self.graph.as_mut().unwrap().pull(&mut out);
             let res = match r? {
@@ -895,7 +851,15 @@ impl Worker {
             }
         }
         match &mut self.sink {
-            Sink::Discard => Ok(()),
+            Sink::Discard => {
+                let dur = rescale(
+                    out.nb_samples() as i64,
+                    ff::av_make_q(1, out.sample_rate()),
+                    self.out_tb,
+                );
+                self.clock.set(out.pts(), dur, self.out_tb);
+                Ok(())
+            }
             Sink::Pcm { out: w, .. } => Ok(w.write_all(&self.pcm_buf)?),
             Sink::Encode { .. } => self.encode_frame(out),
         }
@@ -933,7 +897,7 @@ impl Worker {
             .as_ref()
             .expect("encoder queue")
             .send((out.take(), dec_bprs))
-            .map_err(|_| Error::Cancelled)
+            .map_err(|_| Error::StageFailed)
     }
 
     fn flush_sink(&mut self) -> Result<()> {
@@ -954,16 +918,21 @@ fn drain_encoder(
     pkt: &mut Packet,
     tx: &Sender<MuxMsg>,
     out_index: usize,
+    clock: &Clock,
 ) -> Result<()> {
     loop {
         match enc.receive(pkt)? {
-            Recv::Got => tx
-                .send(MuxMsg::Packet {
+            Recv::Got => {
+                let time_base = enc.time_base();
+                let (ts, dur) = (packet_ts(pkt), pkt.duration());
+                tx.send(MuxMsg::Packet {
                     out_index,
                     pkt: pkt.take(),
-                    time_base: enc.time_base(),
+                    time_base,
                 })
-                .map_err(|_| Error::Cancelled)?,
+                .map_err(|_| Error::StageFailed)?;
+                clock.set(ts, dur, time_base);
+            }
             Recv::Again | Recv::Eof => return Ok(()),
         }
     }
@@ -982,6 +951,8 @@ struct EncodeStage {
     encoder: Option<Encoder>,
     slicer: Option<Slicer>,
     pkt: Packet,
+    cancel: CancelToken,
+    clock: Clock,
 }
 unsafe impl Send for EncodeStage {}
 
@@ -992,6 +963,7 @@ impl EncodeStage {
         global_header: bool,
         out_index: usize,
         tx: Sender<MuxMsg>,
+        cancel: CancelToken,
     ) -> Self {
         EncodeStage {
             codec,
@@ -1002,12 +974,15 @@ impl EncodeStage {
             encoder: None,
             slicer: None,
             pkt: Packet::new(),
+            cancel,
+            clock: Clock::default(),
         }
     }
 
     /// Returns the encoder name and bit rate.
     fn run(mut self, rx: Receiver<(Frame, i32)>) -> Result<(Option<String>, Option<i64>)> {
         for (f, dec_bprs) in rx.iter() {
+            self.cancel.check()?;
             self.frame(f, dec_bprs)?;
         }
         self.flush()?;
@@ -1048,7 +1023,7 @@ impl EncodeStage {
                     time_base: enc.time_base(),
                     live: true,
                 })
-                .map_err(|_| Error::Cancelled)?;
+                .map_err(|_| Error::StageFailed)?;
             self.encoder = Some(enc);
         }
         let enc = self.encoder.as_mut().unwrap();
@@ -1057,13 +1032,13 @@ impl EncodeStage {
                 sl.push(f);
                 while let Some(f) = sl.pop(false)? {
                     enc.send(Some(&f))?;
-                    drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index)?;
+                    drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index, &self.clock)?;
                 }
                 Ok(())
             }
             None => {
                 enc.send(Some(&f))?;
-                drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index)
+                drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index, &self.clock)
             }
         }
     }
@@ -1074,12 +1049,13 @@ impl EncodeStage {
         };
         if let Some(sl) = &mut self.slicer {
             while let Some(f) = sl.pop(true)? {
+                self.cancel.check()?;
                 enc.send(Some(&f))?;
-                drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index)?;
+                drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index, &self.clock)?;
             }
         }
         enc.send(None)?;
-        drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index)
+        drain_encoder(enc, &mut self.pkt, &self.tx, self.out_index, &self.clock)
     }
 }
 
@@ -1127,15 +1103,25 @@ fn make_worker(
         }
         None => None,
     };
+    let mut sink = spec.sink;
+    let clock = Clock::default();
+    if let Sink::Encode {
+        stage: Some(stage), ..
+    } = &mut sink
+    {
+        stage.clock = clock.clone();
+    }
     Ok(Worker {
         backend: common.backend,
+        cancel: common.cancel.clone(),
+        clock,
         input_index: spec.input_index,
         audio_index: spec.audio_index,
         params: spec.params,
         downmix: spec.downmix,
         decoder,
         pkt_tb,
-        sink: spec.sink,
+        sink,
         graph: None,
         stats_path: stats_tmp_path(spec.input_index),
         record: spec.record,
@@ -1149,6 +1135,7 @@ fn make_worker(
         replayed: false,
         in_fmt: None,
         ts: AudioTs::default(),
+        out_tb: ff::av_make_q(1, 1),
         samples_in: 0,
         samples_out: 0,
         decode_errors: 0,
@@ -1264,37 +1251,53 @@ fn run_demux(
     mux_tx: Option<Sender<MuxMsg>>,
     mut feeds: Vec<SpoolFeed>,
     ts_offset: i64,
+    cancel: &CancelToken,
     progress: Option<Prog>,
 ) -> Result<(Vec<StreamResult>, Option<SpoolOut>)> {
-    let duration = input.duration_secs();
-    let start = Instant::now();
-    let mut last_report = Instant::now();
+    let mut progress = progress.map(|p| {
+        let clocks = workers.iter().map(|w| w.clock.clone()).collect();
+        p.run(input.duration_secs(), clocks)
+    });
 
     std::thread::scope(|s| {
+        // Every thread holds a sender; the channel closes when all have ended.
+        let (running, ended) = bounded::<()>(0);
         let mut worker_tx = Vec::new();
         let mut worker_handles = Vec::new();
         for w in workers {
             let (tx, rx) = bounded::<Packet>(WORKER_QUEUE);
             worker_tx.push(tx);
             let name = format!("audio-{}", w.input_index);
-            worker_handles.push(
-                std::thread::Builder::new()
-                    .name(name)
-                    .spawn_scoped(s, move || w.run(rx))?,
-            );
+            let running = running.clone();
+            worker_handles.push(std::thread::Builder::new().name(name).spawn_scoped(
+                s,
+                move || {
+                    let _running = running;
+                    w.run(rx)
+                },
+            )?);
         }
         let mux_handle = match mux {
-            Some(MuxTarget::File { out, pending, rx }) => Some(
-                std::thread::Builder::new()
-                    .name("mux".into())
-                    .spawn_scoped(s, move || run_mux(out, pending, rx).map(|()| None))?,
-            ),
-            Some(MuxTarget::Spool { writer, rx }) => Some(
-                std::thread::Builder::new()
-                    .name("spool".into())
-                    .spawn_scoped(s, move || run_spool(writer, rx).map(Some))?,
-            ),
-            None => None,
+            Some(target) => {
+                let name = match target {
+                    MuxTarget::File { .. } => "mux",
+                    MuxTarget::Spool { .. } => "spool",
+                };
+                let builder = std::thread::Builder::new().name(name.into());
+                Some(builder.spawn_scoped(s, move || {
+                    let _running = running;
+                    match target {
+                        MuxTarget::File { out, pending, rx } => {
+                            run_mux(out, pending, rx, cancel).map(|()| None)
+                        }
+                        MuxTarget::Spool { writer, rx } => run_spool(writer, rx, cancel).map(Some),
+                    }
+                })?)
+            }
+            None => {
+                drop(running);
+                None
+            }
         };
         let mut demux_err = None;
         for f in &mut feeds {
@@ -1328,6 +1331,9 @@ fn run_demux(
                     break;
                 }
             }
+            if cancel.is_cancelled() {
+                break;
+            }
             let si = pkt.stream_index();
             if si >= routes.len() {
                 pkt.unref();
@@ -1335,11 +1341,7 @@ fn run_demux(
             }
             pkt.shift_ts(offsets[si]);
             if !feeds.is_empty() {
-                let ts = if pkt.dts() != ff::AV_NOPTS_VALUE {
-                    pkt.dts()
-                } else {
-                    pkt.pts()
-                };
+                let ts = packet_ts(&pkt);
                 if ts != ff::AV_NOPTS_VALUE {
                     let tx = mux_tx.as_ref().expect("spool feed without muxer");
                     for f in &mut feeds {
@@ -1354,18 +1356,15 @@ fn run_demux(
                     }
                 }
             }
-            if let Some(prog) = progress
-                && last_report.elapsed() >= Duration::from_millis(200)
-            {
-                last_report = Instant::now();
-                let ts = if pkt.dts() != ff::AV_NOPTS_VALUE {
-                    pkt.dts()
-                } else {
-                    pkt.pts()
-                };
+            if let Some(prog) = &mut progress {
+                let ts = packet_ts(&pkt);
                 if ts != ff::AV_NOPTS_VALUE {
-                    let position = ts as f64 * ff::av_q2d(input.stream_time_base(si));
-                    prog.report(position, duration, start.elapsed().as_secs_f64());
+                    let worker = match routes[si] {
+                        Route::Audio(w) | Route::Both { worker: w, .. } => Some(w),
+                        Route::Drop | Route::Copy(_) => None,
+                    };
+                    prog.demuxed(ts as f64 * ff::av_q2d(input.stream_time_base(si)), worker);
+                    prog.tick();
                 }
             }
             let ok = match routes[si] {
@@ -1422,10 +1421,19 @@ fn run_demux(
         drop(feeds);
         drop(worker_tx);
         drop(mux_tx);
+        if complete
+            && demux_err.is_none()
+            && let Some(prog) = &mut progress
+        {
+            prog.finishing();
+            while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(REPORT_EVERY) {
+                prog.report();
+            }
+        }
 
         let mut first_err: Option<Error> = demux_err;
         let mut note = |e: Error| match (&first_err, &e) {
-            (None, _) | (Some(Error::Cancelled), _) => first_err = Some(e),
+            (None, _) | (Some(Error::StageFailed), _) => first_err = Some(e),
             _ => {}
         };
         let mut results = Vec::new();
@@ -1444,24 +1452,27 @@ fn run_demux(
                 Err(_) => note(Error::Panic),
             }
         }
-        if let Some(prog) = progress {
-            prog.report(
-                duration.unwrap_or(0.0),
-                duration,
-                start.elapsed().as_secs_f64(),
-            );
+        // whatever the stages made of it: the run was asked to stop
+        cancel.check()?;
+        if let Some(e) = first_err {
+            return Err(e);
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok((results, spooled)),
+        if let Some(prog) = progress.take() {
+            prog.end();
         }
+        Ok((results, spooled))
     })
 }
 
 /// The muxer of a spool pass: stores the packets of its one encoded stream.
-fn run_spool(mut writer: SpoolWriter, rx: Receiver<MuxMsg>) -> Result<SpoolOut> {
+fn run_spool(
+    mut writer: SpoolWriter,
+    rx: Receiver<MuxMsg>,
+    cancel: &CancelToken,
+) -> Result<SpoolOut> {
     let mut out: Option<SpoolOut> = None;
     for msg in rx.iter() {
+        cancel.check()?;
         match msg {
             MuxMsg::Ready { par, time_base, .. } => {
                 if out.is_some() {
@@ -1483,8 +1494,8 @@ fn run_spool(mut writer: SpoolWriter, rx: Receiver<MuxMsg>) -> Result<SpoolOut> 
     }
     writer.finish()?;
     // no parameters: the encoder never got a frame; the parallel muxer
-    // reports that as a cancelled run (header never written) too
-    out.ok_or(Error::Cancelled)
+    // reports that (header never written) as a failed stage too
+    out.ok_or(Error::StageFailed)
 }
 
 /// Packets the muxer has but does not pass on yet: those of the copied and
@@ -1698,7 +1709,12 @@ mod holdback_tests {
     }
 }
 
-fn run_mux(mut out: OutputFile, mut pending: usize, rx: Receiver<MuxMsg>) -> Result<()> {
+fn run_mux(
+    mut out: OutputFile,
+    mut pending: usize,
+    rx: Receiver<MuxMsg>,
+    cancel: &CancelToken,
+) -> Result<()> {
     let mut buffered: Vec<MuxMsg> = Vec::new();
     let mut buffered_bytes = 0usize;
     let mut hb = Holdback::new(Vec::new());
@@ -1727,6 +1743,7 @@ fn run_mux(mut out: OutputFile, mut pending: usize, rx: Receiver<MuxMsg>) -> Res
         Ok(())
     };
     for msg in rx.iter() {
+        cancel.check()?;
         if let MuxMsg::Ready {
             out_index,
             par,
@@ -1763,10 +1780,11 @@ fn run_mux(mut out: OutputFile, mut pending: usize, rx: Receiver<MuxMsg>) -> Res
         }
     }
     if pending > 0 {
-        return Err(Error::Cancelled);
+        return Err(Error::StageFailed);
     }
     // the input ended: what is still held goes out in arrival order
     for (i, p, tb) in std::mem::take(&mut hb.held) {
+        cancel.check()?;
         out.write(i, p, tb)?;
     }
     out.finish()
@@ -1785,7 +1803,13 @@ pub fn analyze(
     common: &CommonOptions,
     progress: Option<(&ProgressFn, u32, u32)>,
 ) -> Result<PassReport> {
-    analyze_impl(input_path, params, common, Prog::new(progress), false, None)
+    let overall = Overall::default();
+    let prog = Prog::new(progress, &overall);
+    let r = analyze_impl(input_path, params, common, prog, false, None)?;
+    if let Some(prog) = prog {
+        prog.done();
+    }
+    Ok(r)
 }
 
 /// [`analyze`] that also records what the second pass of a two-pass run can
@@ -1796,7 +1820,13 @@ pub fn analyze_traced(
     common: &CommonOptions,
     progress: Option<(&ProgressFn, u32, u32)>,
 ) -> Result<(PassReport, PassTrace)> {
-    analyze_traced_for(input_path, params, common, progress, None)
+    let overall = Overall::default();
+    let prog = Prog::new(progress, &overall);
+    let r = analyze_traced_for(input_path, params, common, prog, None)?;
+    if let Some(prog) = prog {
+        prog.done();
+    }
+    Ok(r)
 }
 
 /// [`analyze_traced`] that measures every stream as `enc` will encode it:
@@ -1805,14 +1835,14 @@ fn analyze_traced_for(
     input_path: &Path,
     params: &LoudnormParams,
     common: &CommonOptions,
-    progress: Option<(&ProgressFn, u32, u32)>,
+    progress: Option<Prog>,
     enc: Option<&EncodeOptions>,
 ) -> Result<(PassReport, PassTrace)> {
     let mut r = analyze_impl(
         input_path,
         params,
         common,
-        Prog::new(progress),
+        progress,
         common.backend != Backend::Reference,
         enc,
     )?;
@@ -1840,7 +1870,7 @@ fn analyze_impl(
 ) -> Result<PassReport> {
     params.validate()?;
     let t0 = Instant::now();
-    let mut input = InputFile::open(input_path)?;
+    let mut input = InputFile::open_cancellable(input_path, &common.cancel)?;
     let selected = common.audio.resolve(&input)?;
     let audio_all: Vec<usize> = (0..input.nb_streams())
         .filter(|&i| input.stream_type(i) == ff::AVMEDIA_TYPE_AUDIO)
@@ -1898,7 +1928,17 @@ fn analyze_impl(
         )?);
     }
     let ts = ts_offset_of(&input);
-    let (streams, _) = run_demux(input, routes, workers, None, None, Vec::new(), ts, progress)?;
+    let (streams, _) = run_demux(
+        input,
+        routes,
+        workers,
+        None,
+        None,
+        Vec::new(),
+        ts,
+        &common.cancel,
+        progress,
+    )?;
     Ok(PassReport {
         pass: 1,
         kind: "analyze",
@@ -2059,18 +2099,23 @@ pub fn normalize_pass(
     replay: Option<&PassTrace>,
 ) -> Result<PassReport> {
     let target = PassTarget::Output { spooled: &[] };
-    normalize_pass_ex(
+    let overall = Overall::default();
+    let prog = Prog::new(progress, &overall);
+    let (r, _) = normalize_pass_ex(
         input_path,
         output_path,
         per_stream,
         enc,
         common,
         pass,
-        Prog::new(progress),
+        prog,
         replay,
         &target,
-    )
-    .map(|(r, _)| r)
+    )?;
+    if let Some(prog) = prog {
+        prog.done();
+    }
+    Ok(r)
 }
 
 /// What one normalization run produces.
@@ -2105,7 +2150,7 @@ fn normalize_pass_ex(
     target: &PassTarget,
 ) -> Result<(PassReport, Option<SpoolOut>)> {
     let t0 = Instant::now();
-    let mut input = InputFile::open(input_path)?;
+    let mut input = InputFile::open_cancellable(input_path, &common.cancel)?;
     let selected = common.audio.resolve(&input)?;
     if let PassTarget::Spool { w, .. } = target {
         input.discard_all_except(&[selected[*w]]);
@@ -2201,6 +2246,7 @@ fn normalize_pass_ex(
                             global_header,
                             out_index,
                             mux_tx.clone(),
+                            common.cancel.clone(),
                         )),
                         to_enc: None,
                         next_pts: 0,
@@ -2216,14 +2262,7 @@ fn normalize_pass_ex(
             )?);
         } else {
             let id = unsafe { (*(*st).codecpar).codec_id };
-            let copyable = matches!(
-                ty,
-                ff::AVMEDIA_TYPE_VIDEO
-                    | ff::AVMEDIA_TYPE_AUDIO
-                    | ff::AVMEDIA_TYPE_SUBTITLE
-                    | ff::AVMEDIA_TYPE_ATTACHMENT
-            ) && out.supports_codec(id);
-            if copyable {
+            if out.can_copy(ty, id) {
                 let out_index = out.add_copy_stream(st)?;
                 if clear_default && ty == ff::AVMEDIA_TYPE_AUDIO {
                     out.clear_default(out_index);
@@ -2264,6 +2303,7 @@ fn normalize_pass_ex(
         Some(mux_tx),
         feeds,
         ts,
+        &common.cancel,
         progress,
     )?;
     Ok((
@@ -2299,6 +2339,11 @@ fn with_replay_fallback<T>(
 /// Two passes replay pass 1's loudness measurements in pass 2 when that is
 /// provably equivalent (D12), unless `FASTLOUD_REPLAY=0`; should pass 2 turn
 /// out to see different input, it is logged and rerun without replay.
+///
+/// Blocks until the output is complete; `progress` is called on this thread.
+/// The output appears under its final name only at the very end, so a failed
+/// or cancelled run ([`CommonOptions::cancel`], [`Error::Cancelled`]) leaves
+/// an existing file there untouched and no temporary files behind.
 pub fn normalize(
     input: &Path,
     output: &Path,
@@ -2342,6 +2387,9 @@ pub(crate) fn normalize_with(
         return invalid("passes must be 1 or 2");
     }
     check_distinct(input, output)?;
+    common.cancel.check()?;
+    let overall = Overall::default();
+    let prog = |pass: u32| Prog::new(progress.map(|f| (f, pass, passes)), &overall);
     // Written under a hidden name and renamed when complete: an interrupted
     // run leaves no partial file, and `output` itself is never opened for
     // writing, so a link to the input (or the input) cannot be truncated.
@@ -2358,13 +2406,11 @@ pub(crate) fn normalize_with(
             ..common.clone()
         };
         let a = if replay {
-            let (a, t) =
-                analyze_traced_for(input, params, &c, progress.map(|p| (p, 1, 2)), Some(enc))?;
+            let (a, t) = analyze_traced_for(input, params, &c, prog(1), Some(enc))?;
             trace = Some(tweak(t));
             a
         } else {
-            let prog = Prog::new(progress.map(|p| (p, 1, 2)));
-            analyze_impl(input, params, &c, prog, false, Some(enc))?
+            analyze_impl(input, params, &c, prog(1), false, Some(enc))?
         };
         for s in &a.streams {
             let mut p = params.clone();
@@ -2381,10 +2427,14 @@ pub(crate) fn normalize_with(
     }
     let per_stream = |w: usize| per.get(w).cloned().unwrap_or_else(|| params.clone());
     let pass = passes;
-    let n = common.audio.resolve(&InputFile::open(input)?)?.len();
+    let probe = InputFile::open_cancellable(input, &common.cancel)?;
+    let n = common.audio.resolve(&probe)?.len();
+    drop(probe);
+    let one_by_one = common.tracks == TrackMode::Sequential && n > 1;
+    let runs = if one_by_one { n as u32 } else { 1 };
     let mut fell_back = false;
     let run = |target: &PassTarget, track: u32, fell_back: &mut bool| {
-        let prog = Prog::new(progress.map(|f| (f, pass, passes))).map(|p| p.track(track, n as u32));
+        let prog = prog(pass).map(|p| p.track(track, runs));
         with_replay_fallback(trace.as_ref(), fell_back, |t| {
             normalize_pass_ex(
                 input,
@@ -2399,7 +2449,7 @@ pub(crate) fn normalize_with(
             )
         })
     };
-    let report = if common.tracks == TrackMode::Sequential && n > 1 {
+    let report = if one_by_one {
         // every stream but the last into a spool, then the last one muxed
         // together with the spooled ones
         let t0 = Instant::now();
@@ -2412,7 +2462,7 @@ pub(crate) fn normalize_with(
             };
             let (mut r, sp) = run(&target, w as u32 + 1, &mut fell_back)?;
             let (Some(sp), Some(result)) = (sp, r.streams.pop()) else {
-                return Err(Error::Cancelled);
+                return Err(Error::StageFailed);
             };
             spooled.push(SpooledStream {
                 w,
@@ -2437,7 +2487,12 @@ pub(crate) fn normalize_with(
         run(&PassTarget::Output { spooled: &[] }, 1, &mut fell_back)?.0
     };
     reports.push(report);
+    // from here on the output is complete and the run counts as done
+    common.cancel.check()?;
     part.commit(final_output)?;
+    if let Some(prog) = prog(pass) {
+        prog.done();
+    }
     Ok((reports, fell_back))
 }
 
@@ -2480,7 +2535,7 @@ pub fn render_pcm_traced(
 ) -> Result<PassReport> {
     params.validate()?;
     let t0 = Instant::now();
-    let mut input = InputFile::open(input_path)?;
+    let mut input = InputFile::open_cancellable(input_path, &common.cancel)?;
     let si = AudioSelection::Indices(vec![audio_index]).resolve(&input)?[0];
     input.discard_all_except(&[si]);
     let mut routes: Vec<Route> = (0..input.nb_streams()).map(|_| Route::Drop).collect();
@@ -2505,7 +2560,17 @@ pub fn render_pcm_traced(
         1,
     )?;
     let ts = ts_offset_of(&input);
-    let (streams, _) = run_demux(input, routes, vec![w], None, None, Vec::new(), ts, None)?;
+    let (streams, _) = run_demux(
+        input,
+        routes,
+        vec![w],
+        None,
+        None,
+        Vec::new(),
+        ts,
+        &common.cancel,
+        None,
+    )?;
     Ok(PassReport {
         pass: 1,
         kind: "render",
@@ -2946,6 +3011,61 @@ mod tests {
         );
     }
 
+    /// Attachments have no packets: their data is in the stream header.
+    #[test]
+    fn attachments_are_copied() {
+        let dir = test_dir("attachments");
+        let w = dir.join("t.wav");
+        write_wav(&w, 2, 48000, 3.5, 8);
+        let input = dir.join("in.mkv");
+        let files: [(&str, &str, &[u8]); 2] = [
+            ("a font.ttf", "application/x-truetype-font", &[7; 5000]),
+            ("note.txt", "text/plain", b"hello"),
+        ];
+        {
+            let mut wav = InputFile::open(&w).unwrap();
+            let mut o = OutputFile::create(&input, None).unwrap();
+            o.add_copy_stream(wav.stream(0)).unwrap();
+            for (name, mime, data) in files {
+                o.add_attachment(name, mime, data);
+            }
+            o.write_header().unwrap();
+            let mut pkt = Packet::new();
+            while wav.read(&mut pkt).unwrap() {
+                o.write(0, pkt.take(), wav.stream_time_base(0)).unwrap();
+            }
+            o.finish().unwrap();
+        }
+        let attachments = |path: &Path| -> Vec<(String, String, Vec<u8>)> {
+            let inp = InputFile::open(path).unwrap();
+            let head = headers(path);
+            (0..inp.nb_streams())
+                .filter(|&i| inp.stream_type(i) == ff::AVMEDIA_TYPE_ATTACHMENT)
+                .map(|i| {
+                    let tags = unsafe { av::dict_entries((*inp.stream(i)).metadata) };
+                    let tag = |key: &str| {
+                        let t = tags.iter().find(|(k, _)| k == key);
+                        t.map(|(_, v)| v.clone()).unwrap_or_default()
+                    };
+                    (tag("filename"), tag("mimetype"), head[i].3.clone())
+                })
+                .collect()
+        };
+        let want: Vec<_> = files
+            .map(|(n, m, d)| (n.to_string(), m.to_string(), d.to_vec()))
+            .into();
+        assert_eq!(attachments(&input), want);
+        let (p, enc) = (params(false, false), EncodeOptions::default());
+        let out = dir.join("out.mkv");
+        normalize_with(&input, &out, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
+        assert_eq!(attachments(&out), want);
+        // a container that has none drops them and keeps the rest
+        let wav = dir.join("out.wav");
+        normalize_with(&input, &wav, &p, 1, &enc, &common(), None, true, |t| t).unwrap();
+        assert_eq!(headers(&wav).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn never_writes_into_the_input() {
         let dir = test_dir("samefile");
@@ -3224,6 +3344,255 @@ mod tests {
         assert_eq!(essence(&ra), essence(&rb));
         assert!(packets(&a) == packets(&b));
         assert!(spools_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs `normalize_with` and returns every progress report with it.
+    /// `on` sees each report as it comes in.
+    fn watched(
+        input: &Path,
+        output: &Path,
+        passes: u32,
+        c: &CommonOptions,
+        tweak: impl FnOnce(PassTrace) -> PassTrace,
+        on: impl Fn(&Progress) + Sync + 'static,
+    ) -> (Result<(Vec<PassReport>, bool)>, Vec<Progress>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let cb = move |p: &Progress| {
+            sink.lock().unwrap().push(*p);
+            on(p);
+        };
+        let r = normalize_with(
+            input,
+            output,
+            &params(false, false),
+            passes,
+            &EncodeOptions::default(),
+            c,
+            Some(&cb),
+            true,
+            tweak,
+        );
+        let v = seen.lock().unwrap().clone();
+        (r, v)
+    }
+
+    /// `n` six-channel tracks of `secs` seconds in one Matroska file.
+    fn long_input(dir: &Path, n: usize, secs: f64) -> PathBuf {
+        let wavs: Vec<PathBuf> = (0..n)
+            .map(|k| {
+                let w = dir.join(format!("t{k}.wav"));
+                write_wav(&w, 6, 48000, secs + k as f64 * 0.4, 70 + k as u64);
+                w
+            })
+            .collect();
+        let input = dir.join("in.mkv");
+        mux_tracks(&wavs, &input);
+        for w in wavs {
+            std::fs::remove_file(w).unwrap();
+        }
+        input
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn overall_fraction_rises_to_one() {
+        let dir = test_dir("fraction");
+        let input = long_input(&dir, 3, 6.0);
+        use TrackMode::*;
+        // (track mode, passes, corrupt frame, runs)
+        for (tracks, passes, corrupt, runs) in [
+            (Sequential, 2, None, 6),
+            (Parallel, 2, None, 2),
+            (Sequential, 1, None, 3),
+            (Parallel, 1, None, 1),
+            // every run of pass 2 fails at that frame and is repeated (D12)
+            (Sequential, 2, Some(40), 6),
+            (Parallel, 2, Some(40), 2),
+        ] {
+            let what = format!("{tracks:?}, {passes} passes, corrupt {corrupt:?}");
+            let out = dir.join("out.mkv");
+            let _ = std::fs::remove_file(&out);
+            let target = out.clone();
+            let (r, seen) = watched(
+                &input,
+                &out,
+                passes,
+                &CommonOptions { tracks, ..common() },
+                |t| match corrupt {
+                    Some(f) => t.with_corrupt_frame(f),
+                    None => t,
+                },
+                // the output file appears together with the last report
+                move |p| assert_eq!(target.exists(), p.phase == Phase::Done, "{p:?}"),
+            );
+            assert_eq!(r.unwrap().1, corrupt.is_some(), "{what}");
+            assert!(
+                seen.windows(2).all(|w| w[0].fraction <= w[1].fraction),
+                "{what}: {seen:#?}"
+            );
+            let (last, before) = seen.split_last().unwrap();
+            assert_eq!((last.phase, last.fraction), (Phase::Done, 1.0), "{what}");
+            assert_eq!((last.pass, last.track), (passes, last.tracks), "{what}");
+            assert!(
+                before
+                    .iter()
+                    .all(|p| p.phase != Phase::Done && p.fraction < 0.995),
+                "{what}"
+            );
+            // every run makes its finishing phase visible and ends at its share
+            let mut ends: Vec<f64> = Vec::new();
+            for p in before.iter().filter(|p| p.phase == Phase::Finishing) {
+                let run = (p.pass - 1) * p.tracks + p.track;
+                ends.resize(ends.len().max(run as usize), -1.0);
+                ends[run as usize - 1] = p.fraction;
+                assert!(p.tracks * passes == runs, "{what}");
+            }
+            assert_eq!(ends.len(), runs as usize, "{what}");
+            for (k, e) in ends.iter().enumerate() {
+                let want = 0.99 * (k + 1) as f64 / f64::from(runs);
+                assert!((e - want).abs() < 1e-9, "{what}: run {k} ends at {e}");
+            }
+        }
+        // an analysis alone reaches 1, as the first of two passes it does not
+        for (pass, passes) in [(1, 1), (1, 2)] {
+            let end = Arc::new(std::sync::Mutex::new(None));
+            let sink = end.clone();
+            let cb = move |p: &Progress| *sink.lock().unwrap() = Some((p.phase, p.fraction));
+            let p = params(false, false);
+            analyze(&input, &p, &common(), Some((&cb, pass, passes))).unwrap();
+            let want = if passes == 1 {
+                (Phase::Done, 1.0)
+            } else {
+                (Phase::Finishing, 0.99 / 2.0)
+            };
+            assert_eq!(*end.lock().unwrap(), Some(want));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_stops_every_run_and_keeps_the_target() {
+        let dir = test_dir("cancel");
+        let input = long_input(&dir, 2, 20.0);
+        let out = dir.join("out.mkv");
+        std::fs::write(&out, b"an older file").unwrap();
+        let before = files_in(&dir);
+        let source = std::fs::read(&input).unwrap();
+        use TrackMode::*;
+        // cancelled at the first report of (pass, track) in this phase
+        let cases = [
+            (Sequential, 1, 1, Phase::Processing),
+            (Sequential, 1, 2, Phase::Finishing),
+            (Sequential, 2, 1, Phase::Processing),
+            (Sequential, 2, 1, Phase::Finishing),
+            (Sequential, 2, 2, Phase::Finishing),
+            (Parallel, 1, 1, Phase::Processing),
+            (Parallel, 1, 1, Phase::Finishing),
+            (Parallel, 2, 1, Phase::Processing),
+            (Parallel, 2, 1, Phase::Finishing),
+        ];
+        // the reference backend is slow, and only its loudnorm stage differs
+        for (backend, cases) in [
+            (Backend::Native, &cases[..]),
+            (Backend::Reference, &cases[..1]),
+        ] {
+            for &(tracks, pass, track, phase) in cases {
+                let what = format!("{backend:?} {tracks:?} pass {pass} track {track} {phase:?}");
+                let c = CommonOptions {
+                    tracks,
+                    backend,
+                    cancel: CancelToken::new(),
+                    ..common()
+                };
+                let (token, at) = (c.cancel.clone(), Arc::new(std::sync::Mutex::new(None)));
+                let asked = at.clone();
+                let (r, seen) = watched(
+                    &input,
+                    &out,
+                    2,
+                    &c,
+                    |t| t,
+                    move |p| {
+                        // on a fast machine a run may be read before the
+                        // first report of its processing phase is due
+                        let there = p.phase == phase || p.phase == Phase::Finishing;
+                        if (p.pass, p.track) == (pass, track) && there && !token.is_cancelled() {
+                            // from another thread, as a GUI does
+                            let t = token.clone();
+                            std::thread::spawn(move || t.cancel()).join().unwrap();
+                            *asked.lock().unwrap() = Some(Instant::now());
+                        }
+                    },
+                );
+                let took = at.lock().unwrap().expect("cancelled").elapsed();
+                assert!(
+                    matches!(r, Err(Error::Cancelled)),
+                    "{what}: {:?}",
+                    r.map(|_| ())
+                );
+                assert!(took.as_secs_f64() < 3.0, "{what}: stopped after {took:?}");
+                assert_eq!(
+                    (seen.last().unwrap().pass, seen.last().unwrap().track),
+                    (pass, track)
+                );
+                assert!(seen.iter().all(|p| p.phase != Phase::Done), "{what}");
+                assert_eq!(files_in(&dir), before, "{what}: files left behind");
+                assert_eq!(std::fs::read(&out).unwrap(), b"an older file", "{what}");
+            }
+        }
+        assert!(std::fs::read(&input).unwrap() == source, "input changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_before_the_start() {
+        let dir = test_dir("cancel-before");
+        let input = dir.join("in.wav");
+        write_wav(&input, 2, 48000, 1.0, 5);
+        let c = common();
+        c.cancel.cancel();
+        let out = dir.join("out.wav");
+        let (r, seen) = watched(&input, &out, 2, &c, |t| t, |_| {});
+        assert!(matches!(r, Err(Error::Cancelled)) && seen.is_empty());
+        let p = params(false, false);
+        assert!(matches!(
+            analyze(&input, &p, &c, None),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(files_in(&dir), ["in.wav"]);
+        // one libav* call may read much of a file: the reads themselves stop
+        let long = dir.join("long.wav");
+        write_wav(&long, 2, 48000, 30.0, 5);
+        let cancel = CancelToken::new();
+        let mut open = InputFile::open_cancellable(&long, &cancel).unwrap();
+        let mut pkt = Packet::new();
+        assert!(open.read(&mut pkt).unwrap());
+        cancel.cancel();
+        let total = std::fs::metadata(&long).unwrap().len();
+        let mut read = 0;
+        while let Ok(true) = open.read(&mut pkt) {
+            read += pkt.size() as u64;
+        }
+        assert!(read < total / 2, "{read} of {total} bytes read");
+        assert!(matches!(
+            InputFile::open_cancellable(&long, &cancel),
+            Err(Error::Cancelled)
+        ));
+        std::fs::remove_file(&long).unwrap();
+        // a fresh token runs again
+        let (r, _) = watched(&input, &out, 2, &common(), |t| t, |_| {});
+        r.unwrap();
+        assert!(out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
