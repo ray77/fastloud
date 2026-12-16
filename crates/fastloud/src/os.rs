@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! What the standard library does not offer portably: CPU time and memory of
-//! this process, host information, the identity of a file.
+//! this process, host information, the identity of a file, replacing a file.
 
 use std::io;
 use std::path::Path;
@@ -13,7 +13,9 @@ pub(crate) struct FileId {
     pub file: u128,
 }
 
-pub(crate) use sys::{cpu_brand, cpu_times, file_id, load_average, peak_rss};
+pub(crate) use sys::{
+    check_replaceable, cpu_brand, cpu_times, file_id, load_average, peak_rss, replace,
+};
 
 #[cfg(unix)]
 mod sys {
@@ -81,16 +83,30 @@ mod sys {
             file: m.ino().into(),
         })
     }
+
+    /// Renaming succeeds whoever has the old file open.
+    pub(crate) fn check_replaceable(_: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Renames `from` to `to`, replacing an existing file.
+    pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
 }
 
 #[cfg(windows)]
 mod sys {
     use super::*;
+    use std::fs::{File, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::FILETIME;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, FILETIME,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
     };
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -146,12 +162,8 @@ mod sys {
     }
 
     pub(crate) fn file_id(p: &Path) -> io::Result<FileId> {
-        // No access rights requested: works for files another program holds
-        // open exclusively. The flag makes it work for folders.
-        let f = std::fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(p)?;
+        // no access rights: works for files another program opened exclusively
+        let f = open(p, 0)?;
         let mut id = FILE_ID_INFO::default();
         let ok = unsafe {
             GetFileInformationByHandleEx(
@@ -168,6 +180,53 @@ mod sys {
             volume: id.VolumeSerialNumber,
             file: u128::from_le_bytes(id.FileId.Identifier),
         })
+    }
+
+    /// Opens an existing file or folder and shares it with everyone.
+    fn open(p: &Path, access: u32) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS) // needed for folders
+            .open(p)
+    }
+
+    /// Whether [`replace`] could replace `p` now: no other program has it open
+    /// without sharing it for deletion, and it is not read-only. A file that
+    /// does not exist is fine.
+    pub(crate) fn check_replaceable(p: &Path) -> io::Result<()> {
+        match open(p, DELETE) {
+            Ok(f) if f.metadata()?.permissions().readonly() => {
+                Err(io::Error::other("the file is read-only"))
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Renames `from` to `to`, replacing an existing file. Virus scanners and
+    /// the search index open fresh files for a moment, which makes a rename
+    /// fail: it is tried again for about a second.
+    pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
+        let busy = |e: &io::Error| {
+            e.raw_os_error().is_some_and(|c| {
+                [
+                    ERROR_ACCESS_DENIED,
+                    ERROR_SHARING_VIOLATION,
+                    ERROR_LOCK_VIOLATION,
+                ]
+                .contains(&(c as u32))
+            })
+        };
+        let mut wait = Duration::from_millis(10);
+        loop {
+            match std::fs::rename(from, to) {
+                Err(e) if busy(&e) && wait < Duration::from_secs(1) => {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                r => return r,
+            }
+        }
     }
 }
 
@@ -202,6 +261,48 @@ mod tests {
         assert_eq!(id(&a).volume, id(&b).volume);
         assert!(file_id(&dir).is_ok());
         assert!(file_id(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replacing() {
+        let dir = std::env::temp_dir().join(format!("fastloud-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, old) = (dir.join("new"), dir.join("old"));
+        let write = || {
+            std::fs::write(&new, b"new").unwrap();
+            std::fs::write(&old, b"old").unwrap();
+        };
+        check_replaceable(&old).unwrap(); // does not exist yet
+        write();
+        check_replaceable(&old).unwrap();
+        replace(&new, &old).unwrap();
+        assert!(!new.exists());
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            write();
+            // like a player: shared for reading only
+            let hold = || {
+                let mut o = std::fs::OpenOptions::new();
+                o.read(true).share_mode(1).open(&old).unwrap()
+            };
+            let player = hold();
+            assert!(check_replaceable(&old).is_err());
+            assert!(replace(&new, &old).is_err());
+            assert!(file_id(&old).is_ok());
+            drop(player);
+            // like a virus scanner: gone after a moment
+            let scanner = hold();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(scanner);
+            });
+            replace(&new, &old).unwrap();
+            t.join().unwrap();
+            assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

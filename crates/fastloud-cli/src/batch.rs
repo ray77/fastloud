@@ -343,7 +343,13 @@ fn plan_jobs(a: &BatchArgs) -> Result<Vec<Job>> {
                 j.output.display()
             );
         }
-        if let Some(prev) = seen.insert(out, &j.input) {
+        // Windows does not distinguish upper and lower case in names
+        let key = if cfg!(windows) {
+            PathBuf::from(out.to_string_lossy().to_lowercase())
+        } else {
+            out
+        };
+        if let Some(prev) = seen.insert(key, &j.input) {
             bail!(
                 "{} and {} would both be written to {}",
                 prev.display(),

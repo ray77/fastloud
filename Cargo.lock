@@ -293,6 +293,10 @@ dependencies = [
 [[package]]
 name = "fastloud-cref"
 version = "0.1.0"
+dependencies = [
+ "cc",
+ "fastloud-ffi",
+]
 
 [[package]]
 name = "fastloud-ffi"

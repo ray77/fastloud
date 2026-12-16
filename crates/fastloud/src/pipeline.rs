@@ -28,6 +28,7 @@ use crate::error::{Error, Result, invalid};
 use crate::graph::SinkSpec;
 use crate::mux::OutputFile;
 use crate::native::loudnorm::InTrace;
+use crate::os;
 use crate::params::{LoudnormParams, Measured};
 use crate::progress::{Clock, Overall, Prog, REPORT_EVERY};
 pub use crate::progress::{Phase, Progress, ProgressFn};
@@ -2387,6 +2388,9 @@ pub(crate) fn normalize_with(
         return invalid("passes must be 1 or 2");
     }
     check_distinct(input, output)?;
+    if let Err(e) = os::check_replaceable(output) {
+        return invalid(format!("cannot replace {}: {e}", output.display()));
+    }
     common.cancel.check()?;
     let overall = Overall::default();
     let prog = |pass: u32| Prog::new(progress.map(|f| (f, pass, passes)), &overall);
@@ -2579,27 +2583,24 @@ pub fn render_pcm_traced(
     })
 }
 
-/// What makes an existing file the same file under another name: device and
-/// inode on Unix (so hard links count), the resolved path elsewhere.
+/// What makes an existing file the same file under another name: volume and
+/// file number (device and inode on Unix), so hard links count, or the
+/// resolved path where the file system has no file numbers (FAT on Windows).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FileIdentity {
-    Inode(u64, u64),
+    Id { volume: u64, file: u128 },
     Path(PathBuf),
 }
 
 /// The identity of an existing file, `None` if it does not exist.
 pub fn file_identity(p: &Path) -> Option<FileIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(p)
-            .ok()
-            .map(|m| FileIdentity::Inode(m.dev(), m.ino()))
+    if let Ok(id) = os::file_id(p) {
+        return Some(FileIdentity::Id {
+            volume: id.volume,
+            file: id.file,
+        });
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::canonicalize(p).ok().map(FileIdentity::Path)
-    }
+    std::fs::canonicalize(p).ok().map(FileIdentity::Path)
 }
 
 /// Whether `a` and `b` name the same existing file (through symbolic or hard links too).
@@ -2643,7 +2644,7 @@ impl PartFile {
         }
     }
     fn commit(mut self, output: &Path) -> Result<()> {
-        std::fs::rename(&self.path, output)?;
+        os::replace(&self.path, output)?;
         self.done = true;
         Ok(())
     }
@@ -3089,10 +3090,55 @@ mod tests {
         let out = dir.join("out.mkv");
         normalize_with(&input, &out, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
         assert!(out.exists() && !part_path(&out).exists());
+        // ... also when the output exists already
+        std::fs::write(&out, b"old").unwrap();
+        normalize_with(&input, &out, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
+        assert!(std::fs::metadata(&out).unwrap().len() > 1000 && !part_path(&out).exists());
         assert_eq!(
             part_path(Path::new("o/ep.mkv")),
             Path::new("o/.ep.fastloud-part.mkv")
         );
+    }
+
+    /// Names beyond the ANSI code page and paths beyond Windows' 260 characters,
+    /// for everything that is opened: input, part file, spool, output.
+    #[test]
+    fn unicode_and_long_paths() {
+        let mut dir = test_dir("paths");
+        while dir.as_os_str().len() < 300 {
+            dir.push("Größe 漢字 🎧 и так далее");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = dir.join("töne.wav");
+        write_wav(&w, 2, 48000, 3.5, 7);
+        let input = dir.join("ein 漢字.mkv");
+        mux_tracks(&[w.clone(), w], &input);
+        for backend in [Backend::Reference, Backend::Native] {
+            let out = dir.join(format!("aus 漢字 {}.mkv", backend.name()));
+            let c = CommonOptions {
+                backend,
+                ..common()
+            };
+            let (r, _) = normalize_with(
+                &input,
+                &out,
+                &params(false, false),
+                2,
+                &EncodeOptions::default(),
+                &c,
+                None,
+                true,
+                |t| t,
+            )
+            .unwrap();
+            assert_eq!(r[1].streams.len(), 2);
+            assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+            assert!(same_file(
+                &out,
+                &dir.join(".").join(out.file_name().unwrap())
+            ));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
     }
 
     #[test]

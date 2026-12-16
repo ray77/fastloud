@@ -8,3 +8,9 @@ publish = false
 build = "build.rs"
 
 [dependencies]
+
+[target.'cfg(windows)'.dependencies]
+fastloud-ffi = { path = "../fastloud-ffi" } # links libavutil
+
+[build-dependencies]
+cc = "1"

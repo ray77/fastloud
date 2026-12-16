@@ -4,6 +4,9 @@
 //!
 //! Only for tests and analysis tools; FastLoud itself never links this.
 
+#[cfg(windows)]
+use fastloud_ffi as _;
+
 /// `true` if the reference objects were found and linked.
 pub const AVAILABLE: bool = cfg!(cref);
 

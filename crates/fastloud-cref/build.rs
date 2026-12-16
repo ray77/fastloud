@@ -13,7 +13,6 @@
 //! then skip themselves).
 
 use std::path::PathBuf;
-use std::process::Command;
 
 fn main() {
     let ws = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
@@ -34,9 +33,11 @@ fn main() {
         println!("cargo:rerun-if-changed={}", p.display());
     }
     let libdir = prefix.join("lib");
-    if !paths.iter().all(|p| p.exists())
-        || !libdir.join("libavutil.dylib").exists() && !libdir.join("libavutil.so").exists()
-    {
+    // On Windows FFmpeg is static and libavutil comes with `fastloud-ffi`.
+    let windows = std::env::var_os("CARGO_CFG_WINDOWS").is_some();
+    let avutil_found =
+        windows || libdir.join("libavutil.dylib").exists() || libdir.join("libavutil.so").exists();
+    if !paths.iter().all(|p| p.exists()) || !avutil_found {
         let msg = format!(
             "fastloud-cref: FFmpeg reference build not found (objects in {}, libraries in {}). \
              Run scripts/build-ffmpeg.sh, or set FASTLOUD_FFMPEG_BUILD/FASTLOUD_FFMPEG_PREFIX \
@@ -50,19 +51,14 @@ fn main() {
         }
         panic!("{msg}");
     }
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let lib = out.join("libfastloud_cref_objs.a");
-    let _ = std::fs::remove_file(&lib);
-    let st = Command::new("ar")
-        .arg("rcs")
-        .arg(&lib)
-        .args(&paths)
-        .status()
-        .expect("running ar");
-    assert!(st.success(), "ar failed");
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=fastloud_cref_objs");
-    println!("cargo:rustc-link-search=native={}", libdir.display());
-    println!("cargo:rustc-link-lib=dylib=avutil");
+    let mut lib = cc::Build::new();
+    for p in &paths {
+        lib.object(p);
+    }
+    lib.compile("fastloud_cref_objs");
+    if !windows {
+        println!("cargo:rustc-link-search=native={}", libdir.display());
+        println!("cargo:rustc-link-lib=dylib=avutil");
+    }
     println!("cargo:rustc-cfg=cref");
 }
