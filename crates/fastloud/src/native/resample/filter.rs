@@ -3,11 +3,12 @@
 //! libswresample/resample_template.c (`resample_one/common/linear`, compiled
 //! by clang with contraction) and libswresample/aarch64/resample_init.c +
 //! resample.S (the NEON float kernel replacing `resample_common_float`).
+//! On x86_64 the kernels of `x86.rs` replace all four of them.
 //!
 //! Only what `aresample` with default options needs: Kaiser window, FLTP and
 //! DBLP internal formats, no compensation. Fusion decisions are taken from the
-//! disassembly of the reference objects (`resample.o`, `resample_dsp.o`,
-//! `aarch64/resample.o`), see the comments at every `mul_add`.
+//! disassembly of the arm64 reference objects (`resample.o`, `resample_dsp.o`,
+//! `aarch64/resample.o`), see the comments at every `madd`/`mul_add`.
 //!
 //! Independence (for later parallelization): all channels of one
 //! `resample_common/linear` call use the same `index`/`frac` sequence and are
@@ -16,6 +17,7 @@
 
 use super::util::av_reduce;
 use crate::native::libm;
+use crate::native::madd::Madd;
 use std::f64::consts::PI;
 
 /// Element type of the internal format: `f32` (FLTP) or `f64` (DBLP).
@@ -82,6 +84,9 @@ pub struct ResampleContext<T: Sample> {
     pub phase_count: i32,
     pub linear: bool,
     pub factor: f64,
+    /// `c->dsp`: the kernels `swri_resample_dsp_x86_init` picks for this CPU.
+    #[cfg(target_arch = "x86_64")]
+    pub isa: super::x86::Isa,
 }
 
 /// `eval_poly` (libavutil/mathematics.c:217). Compiled as separate `fmul` and
@@ -163,7 +168,7 @@ pub fn av_bessel_i0(x: f64) -> f64 {
 /// `build_filter` (resample.c:41) for the Kaiser window and FLTP/DBLP.
 /// `filter` holds `(phase_count + 1) * alloc` elements.
 ///
-/// Fusion in the reference binary [asm resample.o `_build_filter`]:
+/// Fusion in the arm64 reference binary [asm resample.o `_build_filter`]:
 /// `1 - w*w` is a single `fnmadd` (fused); everything else (`x`, `y`, `w`,
 /// `norm`, the final `tab[i] * scale / norm`) is unfused.
 #[allow(clippy::too_many_arguments)]
@@ -213,8 +218,8 @@ fn build_filter<T: Sample>(
             };
             // SWR_FILTER_TYPE_KAISER
             let w = 2.0 * x / (factor * tap_count as f64 * PI);
-            // FFMAX(1-w*w, 0): `1-w*w` fused (fnmadd).
-            let arg = (-w).mul_add(w, 1.0).max(0.0);
+            // FFMAX(1-w*w, 0): `1-w*w` fused on arm64 (fnmadd).
+            let arg = (-w).madd(w, 1.0).max(0.0);
             y *= av_bessel_i0(kaiser_beta * arg.sqrt());
 
             tab[i as usize] = y;
@@ -317,10 +322,16 @@ pub fn resample_init<T: Sample>(out_rate: i32, in_rate: i32) -> Option<ResampleC
         phase_count,
         linear: LINEAR_INTERP,
         factor,
+        #[cfg(target_arch = "x86_64")]
+        isa: super::x86::Isa::select(size_of::<T>() == 4),
     })
 }
 
 // --------------------------------------------------------------- kernels ---
+//
+// The kernels in this file are the ones of the arm64 reference (fused, summed
+// in NEON order). They are the model for `neon.rs` and the fallback on targets
+// without a port of their own; x86_64 uses `x86.rs` instead.
 
 /// Common loop skeleton of `resample_common`/`resample_linear`
 /// (resample_template.c:101-147, aarch64/resample_init.c:55-87): walks `index`
@@ -369,7 +380,7 @@ pub(super) fn walk<T: Sample>(
 /// `ff_resample_common_apply_filter_x4_float_neon` (aarch64/resample.S:23) [asm verified].
 /// Lane `l` accumulates taps `l, l+4, ...` with fused multiply-adds, then
 /// `faddp; faddp` = `(a0 + a1) + (a2 + a3)`.
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", all(not(test), target_arch = "aarch64"))))]
 fn apply_filter_x4_float(src: &[f32], filter: &[f32], length: usize) -> f32 {
     let mut acc = [0.0f32; 4];
     let mut k = 0;
@@ -387,7 +398,7 @@ fn apply_filter_x4_float(src: &[f32], filter: &[f32], length: usize) -> f32 {
 
 /// `ff_resample_common_apply_filter_x8_float_neon` (aarch64/resample.S:36):
 /// two `fmla` per iteration into the same accumulator, taps 0-3 then 4-7.
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", all(not(test), target_arch = "aarch64"))))]
 fn apply_filter_x8_float(src: &[f32], filter: &[f32], length: usize) -> f32 {
     let mut acc = [0.0f32; 4];
     let mut k = 0;
@@ -407,7 +418,7 @@ fn apply_filter_x8_float(src: &[f32], filter: &[f32], length: usize) -> f32 {
 }
 
 /// `ff_resample_common_float_neon` (aarch64/resample_init.c:43, `DECLARE_RESAMPLE_COMMON_TEMPLATE(float, ...)`).
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", all(not(test), target_arch = "aarch64"))))]
 pub(super) fn resample_common_float_scalar(
     c: &mut ResampleContext<f32>,
     dst: &mut [f32],
@@ -442,7 +453,7 @@ pub(super) fn resample_common_float_scalar(
 /// `resample_common_double` (resample_template.c:94, `TEMPLATE_RESAMPLE_DBL`)
 /// as clang compiled it: two accumulators (even/odd taps) of fused
 /// multiply-adds, then `val + val2` [asm resample_dsp.o].
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", all(not(test), target_arch = "aarch64"))))]
 pub(super) fn resample_common_double_scalar(
     c: &mut ResampleContext<f64>,
     dst: &mut [f64],
@@ -473,6 +484,7 @@ pub(super) fn resample_common_double_scalar(
 /// [asm resample_dsp.o]: one fused chain per phase row in float, then
 /// `val += (v2 - val) * inv_src_incr * frac` evaluated in double
 /// (`fmul`, then `fmadd`), narrowed to float.
+#[cfg(not(target_arch = "x86_64"))]
 fn resample_linear_float(
     c: &mut ResampleContext<f32>,
     dst: &mut [f32],
@@ -499,6 +511,7 @@ fn resample_linear_float(
 }
 
 /// `resample_linear_double` (`TEMPLATE_RESAMPLE_DBL`) [asm resample_dsp.o].
+#[cfg(not(target_arch = "x86_64"))]
 fn resample_linear_double(
     c: &mut ResampleContext<f64>,
     dst: &mut [f64],
@@ -523,7 +536,8 @@ fn resample_linear_double(
     })
 }
 
-/// Dispatch: NEON kernel on aarch64 (bit-identical to the scalar one), scalar elsewhere.
+/// Dispatch: NEON kernel on aarch64 (bit-identical to the scalar one), the
+/// kernel FFmpeg picks for the CPU on x86_64, scalar elsewhere.
 #[inline]
 pub(super) fn resample_common_float(
     c: &mut ResampleContext<f32>,
@@ -536,7 +550,11 @@ pub(super) fn resample_common_float(
     {
         super::neon::resample_common_float_multi(c, &mut [dst], &[src], n, update_ctx)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::x86::common_float(c, &mut [dst], &[src], n, update_ctx)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         resample_common_float_scalar(c, dst, src, n, update_ctx)
     }
@@ -555,7 +573,11 @@ pub(super) fn resample_common_double(
     {
         super::neon::resample_common_double_multi(c, &mut [dst], &[src], n, update_ctx)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::x86::common_double(c, &mut [dst], &[src], n, update_ctx)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         resample_common_double_scalar(c, dst, src, n, update_ctx)
     }
@@ -607,7 +629,11 @@ impl Sample for f32 {
         {
             super::neon::resample_common_float_multi(c, dsts, srcs, n, u)
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::x86::common_float(c, dsts, srcs, n, u)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let nch = dsts.len();
             let mut r = 0;
@@ -624,7 +650,14 @@ impl Sample for f32 {
         n: usize,
         u: bool,
     ) -> usize {
-        resample_linear_float(c, dst, src, n, u)
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::x86::linear_float(c, dst, src, n, u)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            resample_linear_float(c, dst, src, n, u)
+        }
     }
 }
 
@@ -661,7 +694,11 @@ impl Sample for f64 {
         {
             super::neon::resample_common_double_multi(c, dsts, srcs, n, u)
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::x86::common_double(c, dsts, srcs, n, u)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let nch = dsts.len();
             let mut r = 0;
@@ -678,6 +715,13 @@ impl Sample for f64 {
         n: usize,
         u: bool,
     ) -> usize {
-        resample_linear_double(c, dst, src, n, u)
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::x86::linear_double(c, dst, src, n, u)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            resample_linear_double(c, dst, src, n, u)
+        }
     }
 }

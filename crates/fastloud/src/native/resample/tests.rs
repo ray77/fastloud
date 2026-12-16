@@ -298,6 +298,8 @@ struct Run<'a> {
 
 impl<'a> Run<'a> {
     fn new(ctx: &'a str, cfg: Config, first: &Frame) -> Run<'a> {
+        #[cfg(target_arch = "x86_64")]
+        kernel_families::limit_cpu_flags();
         let spec = SinkSpec {
             sample_fmts: Some(vec![av_fmt(cfg.out_fmt)]),
             sample_rate: Some(cfg.out_rate),
@@ -747,6 +749,102 @@ fn format_pairs() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Rates whose reduced ratio has more than 1024 phases (`resample_linear`), with
+/// filter lengths that are not a multiple of 4 or 8: there the x86 kernels
+/// multiply samples behind the filter window with a tap that is not zero.
+#[test]
+fn odd_rates_linear() {
+    use SampleFormat::*;
+    for (ir, or, fl) in [
+        (96000, 48001, 66),
+        (192000, 47441, 134),
+        (192000, 44101, 144),
+        (48000, 44101, 36),
+        (37801, 192000, 32),
+    ] {
+        let c = filter::resample_init::<f64>(or, ir).unwrap();
+        assert!(c.filter_length == fl && c.dst_incr_mod != 0, "{ir} -> {or}");
+        for (inf, outf) in [(Fltp, Dbl), (Dbl, Dbl), (Dbl, Fltp)] {
+            for ch in [1usize, 3] {
+                for sizes in [&[1536usize, 777, 4096][..], &[1, 7, 9, 40, 333], &[19200]] {
+                    run_stream(
+                        &format!("linear sizes={sizes:?}"),
+                        Config::new(ch, inf, ir, outf, or),
+                        ir as usize / 2,
+                        sizes,
+                        Signal::Noise,
+                        PtsMode::Contiguous(0),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// FFmpeg picks the x86 kernels by CPU, and each family gives other bits. The
+/// tests above cover the family of this machine; here they run again, in child
+/// processes, with libavutil's CPU flags (seen by both sides) limited to the
+/// lower ones.
+#[cfg(target_arch = "x86_64")]
+mod kernel_families {
+    use super::super::x86::Isa;
+    use super::ff;
+
+    const VAR: &str = "FASTLOUD_TEST_KERNELS";
+
+    /// Called before the first use of FFmpeg's resampler or the port's.
+    pub(super) fn limit_cpu_flags() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let Ok(family) = std::env::var(VAR) else {
+                return;
+            };
+            let above_avx = ff::AV_CPU_FLAG_XOP
+                | ff::AV_CPU_FLAG_FMA4
+                | ff::AV_CPU_FLAG_FMA3
+                | ff::AV_CPU_FLAG_AVX2
+                | ff::AV_CPU_FLAG_AVX512
+                | ff::AV_CPU_FLAG_AVX512ICL;
+            let (off, isa) = match family.as_str() {
+                "avx" => (above_avx, Isa::Avx),
+                "sse" => (above_avx | ff::AV_CPU_FLAG_AVX, Isa::Sse),
+                f => panic!("{VAR}={f}"),
+            };
+            // SAFETY: only clears flags, before any other use in this process.
+            unsafe { ff::av_force_cpu_flags(ff::av_get_cpu_flags() & !(off as i32)) };
+            assert_eq!((Isa::select(true), Isa::select(false)), (isa, isa));
+        });
+    }
+
+    #[test]
+    fn lower_families_match() {
+        for (family, isa) in [("avx", Isa::Avx), ("sse", Isa::Sse)] {
+            if isa == Isa::select(true) || !isa.has_simd() {
+                eprintln!("{family}: native family of this CPU or not available, skipping");
+                continue;
+            }
+            let tests = [
+                "matrix_",
+                "all_signals",
+                "format_pairs",
+                "odd_",
+                "tiny_streams",
+                "real_audio_chain",
+            ]
+            .map(|t| format!("native::resample::tests::{t}"));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(&tests)
+                .env(VAR, family)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{family} kernels:\n{log}");
+            let passed = log.matches("... ok").count();
+            assert!(passed >= 2 * super::RATES.len() + 5, "{family}:\n{log}");
         }
     }
 }

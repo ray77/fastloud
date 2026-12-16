@@ -7,14 +7,9 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use super::filter::{ResampleContext, Sample, walk};
+use super::block::{dispatch, drive};
+use super::filter::ResampleContext;
 use std::arch::aarch64::*;
-
-/// Output samples per block (independent accumulator chains per channel).
-const K: usize = 4;
-/// Channels per block: the filter vectors of a row are loaded once and
-/// reused for `G` channels (all channels share the `index`/`frac` sequence).
-const G: usize = 3;
 
 /// Float kernel for `KK` outputs x `GG` channels: `x8` (two `fmla` per
 /// iteration into the same accumulator) / `x4` / scalar tail, as in
@@ -137,82 +132,6 @@ unsafe fn double_block<const KK: usize, const GG: usize>(
     }
 }
 
-/// Walks the `index`/`frac` sequence once; every `K` outputs (and the tail)
-/// are handed to `run(bank, pending, first_output, src_chunk, dst_chunk)`
-/// for each chunk of up to `G` channels.
-#[inline(always)]
-fn drive<T: Sample>(
-    c: &mut ResampleContext<T>,
-    dsts: &mut [&mut [T]],
-    srcs: &[&[T]],
-    n: usize,
-    update_ctx: bool,
-    run: impl Fn(&[T], &[(usize, usize)], usize, &[&[T]], &mut [&mut [T]]),
-) -> usize {
-    let fl = c.filter_length as usize;
-    assert_eq!(dsts.len(), srcs.len());
-    for d in dsts.iter() {
-        assert!(d.len() >= n);
-    }
-    let mut pend = [(0usize, 0usize); K];
-    let mut np = 0usize;
-    let mut next = 0usize;
-    let mut flush = |c: &ResampleContext<T>, pend: &[(usize, usize)], next: usize| {
-        for p in pend {
-            for s in srcs {
-                assert!(p.0 + fl <= s.len());
-            }
-            assert!(p.1 + fl <= c.filter_bank.len());
-        }
-        for (dc, sc) in dsts.chunks_mut(G).zip(srcs.chunks(G)) {
-            run(&c.filter_bank, pend, next, sc, dc);
-        }
-    };
-    let ret = walk(c, n, update_ctx, |c, filter_off, si, _di, _frac| {
-        pend[np] = (si, filter_off);
-        np += 1;
-        if np == K {
-            flush(c, &pend, next);
-            next += K;
-            np = 0;
-        }
-    });
-    if np > 0 {
-        // the walk borrowed `c` mutably; only the filter bank is needed here
-        let pe = pend;
-        for (j, p) in pe[..np].iter().enumerate() {
-            flush(c, std::slice::from_ref(p), next + j);
-        }
-    }
-    ret
-}
-
-/// Dispatch on (outputs in block, channels in chunk) to a monomorphised block.
-macro_rules! dispatch {
-    ($blk:ident, $bank:expr, $pend:expr, $d0:expr, $sc:expr, $dc:expr, $fl:expr, $T:ty) => {{
-        let fb = $bank.as_ptr();
-        macro_rules! go {
-            ($kk:literal, $gg:literal) => {{
-                let sb: [*const $T; $gg] = std::array::from_fn(|g| $sc[g].as_ptr());
-                let ob: [*mut $T; $gg] = std::array::from_fn(|g| $dc[g].as_mut_ptr());
-                let so: [usize; $kk] = std::array::from_fn(|k| $pend[k].0);
-                let fo: [usize; $kk] = std::array::from_fn(|k| $pend[k].1);
-                // SAFETY: bounds asserted in `drive` for every (output, channel).
-                unsafe { $blk::<$kk, $gg>(sb, so, fb, fo, $fl, ob, $d0) }
-            }};
-        }
-        match ($pend.len(), $sc.len()) {
-            (1, 1) => go!(1, 1),
-            (1, 2) => go!(1, 2),
-            (1, 3) => go!(1, 3),
-            (4, 1) => go!(4, 1),
-            (4, 2) => go!(4, 2),
-            (4, 3) => go!(4, 3),
-            _ => unreachable!(),
-        }
-    }};
-}
-
 /// `ff_resample_common_float_neon` for all channels of one call.
 pub(super) fn resample_common_float_multi(
     c: &mut ResampleContext<f32>,
@@ -222,9 +141,15 @@ pub(super) fn resample_common_float_multi(
     update_ctx: bool,
 ) -> usize {
     let fl = c.filter_length as usize;
-    drive(c, dsts, srcs, n, update_ctx, |bank, pend, d0, sc, dc| {
-        dispatch!(float_block, bank, pend, d0, sc, dc, fl, f32)
-    })
+    drive(
+        c,
+        dsts,
+        srcs,
+        n,
+        update_ctx,
+        fl,
+        |bank, pend, d0, sc, dc| dispatch!(float_block, bank, pend, d0, sc, dc, fl, f32),
+    )
 }
 
 /// `resample_common_double` for all channels of one call.
@@ -236,7 +161,13 @@ pub(super) fn resample_common_double_multi(
     update_ctx: bool,
 ) -> usize {
     let fl = c.filter_length as usize;
-    drive(c, dsts, srcs, n, update_ctx, |bank, pend, d0, sc, dc| {
-        dispatch!(double_block, bank, pend, d0, sc, dc, fl, f64)
-    })
+    drive(
+        c,
+        dsts,
+        srcs,
+        n,
+        update_ctx,
+        fl,
+        |bank, pend, d0, sc, dc| dispatch!(double_block, bank, pend, d0, sc, dc, fl, f64),
+    )
 }

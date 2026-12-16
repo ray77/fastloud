@@ -14,6 +14,8 @@
 //! Several groups run in one loop as independent chains, which hides the FMA
 //! latency of the sequential chains.
 
+use crate::native::madd::Madd;
+
 /// One vector of channels, see the module comment.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // read by the NEON kernels only
 #[derive(Clone, Copy, Debug)]
@@ -123,7 +125,7 @@ pub fn accumulate_squares_scalar(
         let mut a = acc[c];
         for i in lo..hi {
             let s = ad[i * ch + c];
-            a = s.mul_add(s, a); // FMA
+            a = s.madd(s, a); // FMA on arm64
         }
         acc[c] = a;
     }

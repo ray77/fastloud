@@ -5,11 +5,13 @@
 //! a NEON version.
 //!
 //! Bit-exactness: every value goes through exactly the operations of the C
-//! code (IEEE double division, fused multiply-add, multiplication,
+//! code (IEEE double division, multiply-add ([`Madd`]), multiplication,
 //! comparison), in the same order; a NEON lane operation rounds like the
 //! scalar one. Only the loop structure differs: the callers hand over
 //! segments of the ring buffers that do not wrap, so the loops carry no index
 //! checks and run over contiguous memory.
+
+use super::madd::Madd;
 
 /// Whether `|x| > ceiling` holds for any value (never for NaN).
 pub fn any_above(v: &[f64], ceiling: f64) -> bool {
@@ -71,7 +73,7 @@ pub fn gain_ramp_scalar(
         .zip(src.chunks_exact(ch))
         .enumerate()
     {
-        let ramp = (((n0 + f) as f64) / nbf).mul_add(d, gain);
+        let ramp = (((n0 + f) as f64) / nbf).madd(d, gain);
         for (o, &i) in o.iter_mut().zip(i) {
             *o = i * ramp * offset;
         }
@@ -289,7 +291,7 @@ mod tests {
                     assert_eq!(bits(&a), bits(&b), "ch {ch} seed {seed}");
                     // against the formula as written in loudnorm.rs
                     for f in 0..frames {
-                        let ramp = (((n0 + f) as f64) / (nb as f64)).mul_add(gn - g, g);
+                        let ramp = (((n0 + f) as f64) / (nb as f64)).madd(gn - g, g);
                         for c in 0..ch {
                             let want = src[f * ch + c] * ramp * off;
                             assert_eq!(b[f * ch + c].to_bits(), want.to_bits());

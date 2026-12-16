@@ -5,16 +5,18 @@
 //! docs/loudnorm-algorithm.md).
 //!
 //! Porting rules (apply to every file in this module):
-//! * Same evaluation order as the C code; fused multiply-adds exactly where
-//!   clang fused them in the reference binary (`f64::mul_add`), nowhere else.
+//! * Same evaluation order as the C code; multiply-adds exactly where clang
+//!   fused them in the arm64 reference binary, through [`madd::Madd`], which
+//!   rounds product and sum separately on x86_64 like the reference there.
 //! * libm only through [`libm`] (the system libm, same functions the C code
-//!   called after clang's rewrites, e.g. `pow(10, x)` -> `__exp10`).
+//!   called after clang's rewrites, e.g. `pow(10, x)` -> `__exp10` on macOS).
 //! * Every piece is verified against the reference before it is optimized.
 
 pub mod ebur128;
 pub mod libm;
 pub mod limiter;
 pub mod loudnorm;
+pub mod madd;
 pub mod resample;
 
 #[cfg(any(test, feature = "cref"))]
