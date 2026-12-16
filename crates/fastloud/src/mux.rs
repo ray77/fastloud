@@ -114,15 +114,22 @@ impl OutputFile {
 
     /// Adds a stream for re-encoded audio replacing `ist`. Codec parameters
     /// are filled in later by [`OutputFile::set_encoded_params`] once the
-    /// encoder has been opened.
+    /// encoder has been opened. With `title`, the stream is an added track
+    /// next to a copy of `ist`: it gets that title and loses the default
+    /// and forced flags.
     pub(crate) fn add_encoded_stream(
         &mut self,
         ist: *const ff::AVStream,
         encoder_tag: &str,
+        title: Option<&str>,
     ) -> Result<usize> {
         unsafe {
             let st = self.new_stream()?;
             (*st).disposition = (*ist).disposition;
+            if title.is_some() {
+                (*st).disposition &=
+                    !((ff::AV_DISPOSITION_DEFAULT | ff::AV_DISPOSITION_FORCED) as i32);
+            }
             for (k, v) in crate::av::dict_entries((*ist).metadata) {
                 if STALE_STAT_TAGS.iter().any(|t| k.starts_with(t)) {
                     continue;
@@ -132,6 +139,10 @@ impl OutputFile {
             }
             let (kc, vc) = (cstring("encoder")?, cstring(encoder_tag)?);
             ff::av_dict_set(&mut (*st).metadata, kc.as_ptr(), vc.as_ptr(), 0);
+            if let Some(t) = title {
+                let (kc, vc) = (cstring("title")?, cstring(t)?);
+                ff::av_dict_set(&mut (*st).metadata, kc.as_ptr(), vc.as_ptr(), 0);
+            }
             Ok((*st).index as usize)
         }
     }
@@ -200,7 +211,37 @@ impl OutputFile {
         Ok(())
     }
 
+    /// The ffmpeg CLI's default-stream rule (fftools `set_dispositions`):
+    /// for each media type with more than one stream, none of them marked
+    /// default, the first stream of that type that is not an attached
+    /// picture becomes the default one.
+    fn mark_default_streams(&mut self) {
+        unsafe {
+            let n = (*self.ctx).nb_streams as usize;
+            let streams: Vec<*mut ff::AVStream> =
+                (0..n).map(|i| *(*self.ctx).streams.add(i)).collect();
+            let ty = |st: *mut ff::AVStream| (*(*st).codecpar).codec_type;
+            let default = ff::AV_DISPOSITION_DEFAULT as i32;
+            let attached = ff::AV_DISPOSITION_ATTACHED_PIC as i32;
+            let mut done: Vec<ff::AVMediaType> = Vec::new();
+            for &st in &streams {
+                let t = ty(st);
+                if done.contains(&t) || (*st).disposition & attached != 0 {
+                    continue;
+                }
+                let same: Vec<_> = streams.iter().filter(|&&o| ty(o) == t).collect();
+                if same.len() < 2 || same.iter().any(|&&o| (*o).disposition & default != 0) {
+                    done.push(t);
+                    continue;
+                }
+                (*st).disposition |= default;
+                done.push(t);
+            }
+        }
+    }
+
     pub fn write_header(&mut self) -> Result<()> {
+        self.mark_default_streams();
         unsafe {
             if (*(*self.ctx).oformat).flags & ff::AVFMT_NOFILE as i32 == 0 {
                 let p = path_cstring(&self.path)?;

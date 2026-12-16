@@ -252,3 +252,46 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   up-conversion like the `aresample` of the reference (anyway the route for s16/s32 sources such as
   DTS-HD MA and TrueHD). No own rematrix port.
 * Decision of the project owner: AC3 at 640 kbit/s as the fallback, 7.1 mixed down to 5.1 before loudnorm.
+
+## D18 – Batch mode and an optional added night track (2026-12-15)
+* `fastloud batch` normalizes files and folders with one set of options into an output folder.
+  `--jobs N` runs N files at the same time; the default is one (`0` = one per four cores).
+  Measured in M14: two jobs save 22% wall time for 21% more CPU time, the trade of D13, where CPU
+  time weighs more. Outputs are written under a hidden temporary name and renamed when complete; an
+  existing output is skipped, so an interrupted run resumes. No output may replace an input file
+  (compared by device and inode, see D19), in line with the rule that source files are never modified.
+* `--add-track` keeps every source audio track unchanged (stream copy) and adds the normalized
+  track after all other streams, titled "Night mode" (or the given text), without the default and
+  forced flags, with the language of its source. Without the option the normalized track replaces
+  the source track as before.
+* The added track is the same track the replace mode writes: no separate night preset. With film
+  material (measured loudness range 11–22 LU on testmovie1–5) loudnorm cannot work linearly at
+  LRA 7 and falls back to its dynamic mode, which narrows the loudness range like a night mode.
+  Verified packet-identical to the replace output (and so to the FFmpeg reference), with the source
+  tracks packet-identical to the input, in sequential and parallel track mode.
+* Decision of the project owner: the night track is optional and carries the normal loudnorm result.
+
+## D19 – Outputs never touch the input; bounded muxer buffers (2026-12-15)
+* A review pointed out two risks; both were confirmed and fixed.
+* Same file: the check compared resolved paths only. An output that was a hard link to the input
+  passed it, and with `-y` the muxer truncated the shared file while it was still being read (a
+  20 s test copy ended up 6 s long). The check now compares device and inode on Unix (the
+  resolved path elsewhere), and every `normalize` run, batch or not, writes to a hidden
+  `.<name>.fastloud-part.<ext>` next to the output and renames it when complete. The output path
+  is never opened for writing, so even an undetected link cannot destroy the input, and an
+  interrupted run leaves no partial file.
+* Muxer: copied streams wait in the muxer until every encoded stream has caught up, so the file
+  gets plain dts order (see `Holdback`). An encoded stream that ended early or has a long gap made
+  this queue grow to the end of the file. Now the oldest held packet goes out anyway once the held
+  packets span more than 30 s or take more than 512 MiB (the ffmpeg CLI's muxer stops waiting
+  after 10 s); the encoded audio normally lags by a few seconds, so regular files keep their
+  order. Before the header is written (an encoded stream has produced no frame yet) the muxer
+  buffers at most 1 GiB and then fails, like the ffmpeg CLI's "Too many packets buffered".
+* Checked with a file whose audio ends after 30 s of 120 s video: stream data identical to the
+  previous build, file decodes cleanly.
+* Default stream (found by the whole-film acceptance of testmovie5): the ffmpeg CLI marks the
+  first stream of a media type as default when the output has several streams of that type and
+  none is marked (fftools `set_dispositions`, attached pictures skipped). FastLoud copied the flags
+  only, so a film whose two subtitle streams were both non-default differed in that flag (audio
+  PCM, packet data and timestamps were identical). The muxer now applies the same rule before
+  writing the header; a clip with the flags cleared reproduces the old difference and passes now.

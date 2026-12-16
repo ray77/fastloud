@@ -4,13 +4,13 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/progress-dark.svg">
-  <img alt="FastLoud vs. FFmpeg loudnorm: 7.9 to 13.6 times faster end to end than the FFmpeg CLI with bit-identical output, speed-up per milestone and status of the development stages" src="docs/img/progress-light.svg" width="100%">
+  <img alt="FastLoud vs. FFmpeg loudnorm: 4.3 to 18.3 times faster end to end than the FFmpeg CLI with bit-identical output, speed-up per milestone and status of the development stages" src="docs/img/progress-light.svg" width="100%">
 </picture>
 
 FastLoud's own engine reproduces FFmpeg loudnorm bit for bit – loudness statistics of both passes,
-PCM SHA-256 of every normalized track, packet data of all output streams – and runs 7.9–13.6× faster
-end to end than the FFmpeg CLI on the test films with 4.1–4.3× less CPU time (Apple M1, two passes
-including re-encoding).
+PCM SHA-256 of every normalized track, packet data of all output streams – and runs 4.3–18.3× faster
+end to end than the FFmpeg CLI on five test films with 4.2–5.3× less CPU time (Apple M1, two passes
+including re-encoding; the slowest case has two TrueHD 7.1 tracks among four).
 Measurements and method: [`docs/measurements.md`](docs/measurements.md); the graphic is
 generated from those numbers by `scripts/progress-graphic.py`.
 
@@ -204,6 +204,12 @@ and limited ones; a sample rate it does not take (96 kHz into AC3) becomes the c
 `--codec` and `--bitrate` override this (e.g. `--codec flac` keeps 7.1). The bit-identical reference
 for such a track is `ffmpeg ... -af aresample=ochl=5.1(side),loudnorm=... -c:a ac3 -b:a 640k`.
 
+`--add-track` keeps the original audio tracks unchanged and adds each normalized track after all
+other streams instead of replacing it. The added track is titled "Night mode" (`--add-track="Night"`
+sets another title), keeps the language of its source and is not the default track. For film
+sound loudnorm narrows the loudness range (dynamic mode), so the added track works as a night
+mode next to the full-range original.
+
 Batch mode normalizes many files with the same options. Folders contribute their media files
 (`-r` also searches sub-folders, which are mirrored below the output folder):
 
@@ -211,10 +217,11 @@ Batch mode normalizes many files with the same options. Folders contribute their
 fastloud batch /media/films /media/extra.mkv --out-dir /media/normalized -r --suffix -loudnorm
 ```
 
-Several files run at the same time (`--jobs`, default one per four cores). Each output is written
-under a hidden temporary name and renamed when it is complete; an existing output is skipped
-(`-y` overwrites), so an interrupted run resumes where it stopped. No output may replace an input
-file. `--dry-run` lists the planned files, `--json` prints a report per file.
+Files run one after another by default; `--jobs N` runs N at the same time (`0` = one per four
+cores), which saves wall time but costs more CPU time. Each output is written under a hidden
+temporary name and renamed when it is complete; an existing output is skipped (`-y` overwrites),
+so an interrupted run resumes where it stopped. No output may replace an input file. `--dry-run`
+lists the planned files, `--json` prints a report per file.
 
 Further functions:
 

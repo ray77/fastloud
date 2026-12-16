@@ -48,6 +48,18 @@ const WORKER_QUEUE: usize = 48;
 const MUX_QUEUE: usize = 256;
 /// Filtered frames queued per encoder thread.
 const ENCODER_QUEUE: usize = 32;
+/// Time span the muxer's held packets may cover before the oldest goes out
+/// without waiting for the encoded audio (seconds). Far above the normal lag
+/// of the encoded audio (decoder, loudnorm look-ahead, encoder: a few
+/// seconds); reached only when an encoded stream has a long gap or ended
+/// before the other streams.
+const HOLD_MAX_SPAN_SECS: i64 = 30;
+/// Bytes the muxer's held packets may take before the oldest goes out anyway.
+const HOLD_MAX_BYTES: usize = 512 << 20;
+/// Bytes the muxer buffers while it still waits for an encoded stream's first
+/// frame (it cannot write the header before); beyond this the run fails, like
+/// the ffmpeg CLI's "Too many packets buffered".
+const PRE_HEADER_MAX_BYTES: usize = 1 << 30;
 
 // ------------------------------------------------------------ public API ---
 
@@ -971,6 +983,11 @@ enum Route {
     Drop,
     Audio(usize),
     Copy(usize),
+    /// To an audio worker and, unchanged, to an output stream (added track).
+    Both {
+        worker: usize,
+        copy: usize,
+    },
 }
 
 /// Where the encoded packets of a pass go.
@@ -1184,6 +1201,24 @@ fn run_demux(
                         time_base: input.stream_time_base(si),
                     })
                     .is_ok(),
+                Route::Both { worker, copy } => match pkt.new_ref() {
+                    Ok(dup) => {
+                        mux_tx
+                            .as_ref()
+                            .expect("copy route without muxer")
+                            .send(MuxMsg::Packet {
+                                out_index: copy,
+                                pkt: dup,
+                                time_base: input.stream_time_base(si),
+                            })
+                            .is_ok()
+                            && worker_tx[worker].send(pkt.take()).is_ok()
+                    }
+                    Err(e) => {
+                        demux_err = Some(e);
+                        break 'demux;
+                    }
+                },
             };
             if !ok {
                 break; // a downstream stage failed; its error is collected below
@@ -1285,6 +1320,12 @@ fn run_spool(mut writer: SpoolWriter, rx: Receiver<MuxMsg>) -> Result<SpoolOut> 
 struct Holdback {
     live: Vec<Live>,
     held: VecDeque<(usize, Packet, ff::AVRational)>,
+    /// Bytes in `held`.
+    bytes: usize,
+    /// Latest time stamp in `held`.
+    newest: Option<(i64, ff::AVRational)>,
+    /// Packets that went out before every live stream had caught up.
+    forced: u64,
 }
 
 /// A stream encoded in this pass, as far as the muxer has seen it.
@@ -1314,6 +1355,16 @@ fn packet_ts(p: &Packet) -> i64 {
 }
 
 impl Holdback {
+    fn new(live: Vec<Live>) -> Self {
+        Holdback {
+            live,
+            held: VecDeque::new(),
+            bytes: 0,
+            newest: None,
+            forced: 0,
+        }
+    }
+
     fn is_live(&self, out_index: usize) -> bool {
         self.live.iter().any(|l| l.out_index == out_index)
     }
@@ -1332,6 +1383,15 @@ impl Holdback {
             }
             return Some((out_index, pkt, tb));
         }
+        let ts = packet_ts(&pkt);
+        if ts != ff::AV_NOPTS_VALUE
+            && self
+                .newest
+                .is_none_or(|(n, ntb)| (unsafe { ff::av_compare_ts(ts, tb, n, ntb) }) > 0)
+        {
+            self.newest = Some((ts, tb));
+        }
+        self.bytes += pkt.size();
         self.held.push_back((out_index, pkt, tb));
         None
     }
@@ -1342,7 +1402,10 @@ impl Holdback {
         }
     }
 
-    /// The next held packet every live stream has caught up with.
+    /// The next held packet every live stream has caught up with, or the
+    /// oldest one when the held packets exceed the span or size limit (an
+    /// encoded stream with a long gap must not make the muxer buffer the
+    /// rest of the file; the ffmpeg CLI's muxer stops waiting after 10 s).
     fn release(&mut self) -> Option<(usize, Packet, ff::AVRational)> {
         let (_, p, tb) = self.held.front()?;
         let ts = packet_ts(p);
@@ -1353,7 +1416,31 @@ impl Holdback {
                         ff::av_compare_ts(lts, ltb, ts, *tb) >= 0
                     })
             });
-        if ready { self.held.pop_front() } else { None }
+        let over = || {
+            self.bytes > HOLD_MAX_BYTES
+                || self.newest.is_some_and(|(n, ntb)| {
+                    let span = rescale(
+                        HOLD_MAX_SPAN_SECS * ff::AV_TIME_BASE as i64,
+                        ff::AV_TIME_BASE_Q,
+                        *tb,
+                    );
+                    (unsafe { ff::av_compare_ts(n, ntb, ts.saturating_add(span), *tb) }) > 0
+                })
+        };
+        if !ready {
+            if !over() {
+                return None;
+            }
+            if self.forced == 0 {
+                log::debug!(
+                    "an encoded stream lags more than {HOLD_MAX_SPAN_SECS} s (gap or early end); writing the other streams without waiting"
+                );
+            }
+            self.forced += 1;
+        }
+        let x = self.held.pop_front()?;
+        self.bytes -= x.1.size();
+        Some(x)
     }
 }
 
@@ -1381,10 +1468,7 @@ mod holdback_tests {
 
     #[test]
     fn held_until_every_live_stream_caught_up() {
-        let mut hb = Holdback {
-            live: vec![Live::new(1), Live::new(2)],
-            held: VecDeque::new(),
-        };
+        let mut hb = Holdback::new(vec![Live::new(1), Live::new(2)]);
         // video (0) runs ahead; no time stamp goes out at once
         assert!(hb.packet(0, pkt(ff::AV_NOPTS_VALUE), MS).is_none());
         assert_eq!(drain(&mut hb), vec![(0, ff::AV_NOPTS_VALUE)]);
@@ -1410,15 +1494,32 @@ mod holdback_tests {
         assert!(drain(&mut hb).is_empty());
         hb.done(2);
         assert_eq!(drain(&mut hb), vec![(0, 260)]);
+        assert_eq!(hb.forced, 0);
+    }
+
+    #[test]
+    fn a_silent_live_stream_holds_back_at_most_the_span_limit() {
+        // stream 1 is encoded but sends nothing (a gap, or it ended early)
+        let mut hb = Holdback::new(vec![Live::new(1)]);
+        let mut out = Vec::new();
+        for s in 0..=40 {
+            assert!(hb.packet(0, pkt(s * 1000), MS).is_none());
+            out.extend(drain(&mut hb));
+        }
+        let expect: Vec<_> = (0..10).map(|s| (0, s * 1000)).collect();
+        assert_eq!(
+            out, expect,
+            "everything older than 30 s before the newest goes out"
+        );
+        assert_eq!(hb.forced, 10);
+        assert_eq!(hb.held.len(), 31);
     }
 }
 
 fn run_mux(mut out: OutputFile, mut pending: usize, rx: Receiver<MuxMsg>) -> Result<()> {
     let mut buffered: Vec<MuxMsg> = Vec::new();
-    let mut hb = Holdback {
-        live: Vec::new(),
-        held: VecDeque::new(),
-    };
+    let mut buffered_bytes = 0usize;
+    let mut hb = Holdback::new(Vec::new());
     if pending == 0 {
         out.write_header()?;
     }
@@ -1465,6 +1566,15 @@ fn run_mux(mut out: OutputFile, mut pending: usize, rx: Receiver<MuxMsg>) -> Res
             continue;
         }
         if pending > 0 {
+            if let MuxMsg::Packet { pkt, .. } = &msg {
+                buffered_bytes += pkt.size();
+                if buffered_bytes > PRE_HEADER_MAX_BYTES {
+                    return invalid(format!(
+                        "an encoded audio stream has no output after {} MiB of other packets (audio starting very late?)",
+                        PRE_HEADER_MAX_BYTES >> 20
+                    ));
+                }
+            }
             buffered.push(msg);
         } else {
             step(&mut out, &mut hb, msg)?;
@@ -1727,6 +1837,11 @@ pub struct EncodeOptions {
     pub sample_rate: Option<i32>,
     /// Container format name (`None` = from output file extension).
     pub format: Option<String>,
+    /// Keep the source audio streams (copied unchanged) and add the
+    /// normalized streams after all other streams, with this title and
+    /// without the default flag. `None` = the normalized streams replace
+    /// the source streams.
+    pub add_track: Option<String>,
 }
 
 /// Normalization pass: writes `output` with the selected audio streams
@@ -1817,11 +1932,22 @@ fn normalize_pass_ex(
     let mut workers = Vec::new();
     let mut feeds = Vec::new();
     let to_file = matches!(target, PassTarget::Output { .. });
-    #[allow(clippy::needless_range_loop)] // `si` is a libav stream index, used beyond `routes`
-    for si in 0..input.nb_streams() {
+    // Output streams in order: (input stream, audio selection slot if it is
+    // encoded). An added track keeps the source stream in place as a copy and
+    // appends the normalized stream after all others.
+    let title = enc.add_track.as_deref();
+    let mut order: Vec<(usize, Option<usize>)> = (0..input.nb_streams())
+        .map(|si| (si, selected.iter().position(|&x| x == si)))
+        .collect();
+    if title.is_some() {
+        let added: Vec<_> = order.iter().filter(|o| o.1.is_some()).copied().collect();
+        order.iter_mut().for_each(|o| o.1 = None);
+        order.extend(added);
+    }
+    for (si, slot) in order {
         let st = input.stream(si);
         let ty = input.stream_type(si);
-        if let Some(w) = selected.iter().position(|&x| x == si) {
+        if let Some(w) = slot {
             let par = unsafe { CodecParams::copy_from((*st).codecpar)? };
             let plan = plan_output(&par, enc)?;
             let codec = plan.codec;
@@ -1839,7 +1965,7 @@ fn normalize_pass_ex(
                 env!("CARGO_PKG_VERSION"),
                 encoder_name(codec)
             );
-            let out_index = out.add_encoded_stream(st, &tag)?;
+            let out_index = out.add_encoded_stream(st, &tag, title)?;
             let live = match target {
                 PassTarget::Output { spooled } => match spooled.iter().find(|s| s.w == w) {
                     Some(sp) => {
@@ -1853,7 +1979,13 @@ fn normalize_pass_ex(
             if !live {
                 continue;
             }
-            routes[si] = Route::Audio(workers.len());
+            routes[si] = match routes[si] {
+                Route::Copy(copy) => Route::Both {
+                    worker: workers.len(),
+                    copy,
+                },
+                _ => Route::Audio(workers.len()),
+            };
             let audio_index = audio_all.iter().position(|&x| x == si).unwrap();
             for note in &plan.notes {
                 log::warn!("a:{audio_index}: {note}");
@@ -2013,6 +2145,12 @@ pub(crate) fn normalize_with(
         return invalid("passes must be 1 or 2");
     }
     check_distinct(input, output)?;
+    // Written under a hidden name and renamed when complete: an interrupted
+    // run leaves no partial file, and `output` itself is never opened for
+    // writing, so a link to the input (or the input) cannot be truncated.
+    let part = PartFile::new(output);
+    let final_output = output;
+    let output = part.path.as_path();
     let mut reports = Vec::new();
     let mut per: Vec<LoudnormParams> = Vec::new();
     let mut trace = None;
@@ -2102,6 +2240,7 @@ pub(crate) fn normalize_with(
         run(&PassTarget::Output { spooled: &[] }, 1, &mut fell_back)?.0
     };
     reports.push(report);
+    part.commit(final_output)?;
     Ok((reports, fell_back))
 }
 
@@ -2178,13 +2317,82 @@ pub fn render_pcm_traced(
     })
 }
 
-fn check_distinct(input: &Path, output: &Path) -> Result<()> {
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output))
-        && a == b
+/// What makes an existing file the same file under another name: device and
+/// inode on Unix (so hard links count), the resolved path elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FileIdentity {
+    Inode(u64, u64),
+    Path(PathBuf),
+}
+
+/// The identity of an existing file, `None` if it does not exist.
+pub fn file_identity(p: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| FileIdentity::Inode(m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(p).ok().map(FileIdentity::Path)
+    }
+}
+
+/// Whether `a` and `b` name the same existing file (through symbolic or hard links too).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((file_identity(a), file_identity(b)), (Some(x), Some(y)) if x == y)
+}
+
+fn check_distinct(input: &Path, output: &Path) -> Result<()> {
+    if same_file(input, output) {
         return invalid("output must not be the input file");
     }
     Ok(())
+}
+
+/// Hidden name an output is written under until it is complete; it keeps the
+/// extension, so the container format is still chosen from it.
+pub fn part_path(output: &Path) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match output.extension() {
+        Some(e) => format!(".{stem}.fastloud-part.{}", e.to_string_lossy()),
+        None => format!(".{stem}.fastloud-part"),
+    };
+    output.with_file_name(name)
+}
+
+/// An output being written under [`part_path`]; removed on drop unless
+/// [`PartFile::commit`] renamed it to its final name.
+struct PartFile {
+    path: PathBuf,
+    done: bool,
+}
+
+impl PartFile {
+    fn new(output: &Path) -> Self {
+        PartFile {
+            path: part_path(output),
+            done: false,
+        }
+    }
+    fn commit(mut self, output: &Path) -> Result<()> {
+        std::fs::rename(&self.path, output)?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2504,6 +2712,125 @@ mod tests {
             .map(|e| e.unwrap().path())
             .filter(|p| p.to_string_lossy().ends_with(".spool"))
             .collect()
+    }
+
+    #[test]
+    fn first_stream_of_a_type_becomes_default() {
+        // like the ffmpeg CLI: several streams of a type, none default
+        let dir = test_dir("default");
+        let wavs: Vec<PathBuf> = (0..2)
+            .map(|k| {
+                let w = dir.join(format!("t{k}.wav"));
+                write_wav(&w, 2, 48000, 1.0, 30 + k as u64);
+                w
+            })
+            .collect();
+        let out = dir.join("two.mkv");
+        mux_tracks(&wavs, &out);
+        let inp = InputFile::open(&out).unwrap();
+        let default =
+            |k: usize| unsafe { (*inp.stream(k)).disposition } & ff::AV_DISPOSITION_DEFAULT as i32 != 0;
+        assert!(default(0) && !default(1));
+        // a single stream of a type keeps its flags
+        let one = dir.join("one.mkv");
+        mux_tracks(&wavs[..1], &one);
+        let inp1 = InputFile::open(&one).unwrap();
+        assert_eq!(
+            unsafe { (*inp1.stream(0)).disposition } & ff::AV_DISPOSITION_DEFAULT as i32,
+            0
+        );
+    }
+
+    #[test]
+    fn never_writes_into_the_input() {
+        let dir = test_dir("samefile");
+        let w = dir.join("t.wav");
+        write_wav(&w, 2, 48000, 3.0, 5);
+        let input = dir.join("in.mkv");
+        mux_tracks(&[w], &input);
+        let before = std::fs::read(&input).unwrap();
+        let p = params(false, false);
+        let enc = EncodeOptions::default();
+        // the input itself and a hard link to it are refused
+        let link = dir.join("link.mkv");
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&input, &link).unwrap();
+        for out in [&input, &link] {
+            let r = normalize_with(&input, out, &p, 2, &enc, &common(), None, true, |t| t);
+            assert!(r.is_err(), "{}", out.display());
+        }
+        assert!(std::fs::read(&input).unwrap() == before, "input changed");
+        // a normal run leaves only the finished output behind
+        let out = dir.join("out.mkv");
+        normalize_with(&input, &out, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
+        assert!(out.exists() && !part_path(&out).exists());
+        assert_eq!(
+            part_path(Path::new("o/ep.mkv")),
+            Path::new("o/.ep.fastloud-part.mkv")
+        );
+    }
+
+    #[test]
+    fn added_tracks_keep_the_sources() {
+        let dir = test_dir("addtrack");
+        let wavs: Vec<PathBuf> = [(2, 48000, 6.2, 21), (6, 48000, 5.5, 22)]
+            .iter()
+            .enumerate()
+            .map(|(k, &(ch, rate, secs, seed))| {
+                let w = dir.join(format!("t{k}.wav"));
+                write_wav(&w, ch, rate, secs, seed);
+                w
+            })
+            .collect();
+        let input = dir.join("in.mkv");
+        mux_tracks(&wavs, &input);
+        let p = params(false, false);
+        let stream = |path: &Path, si: usize| -> Vec<_> {
+            packets(path)
+                .into_iter()
+                .filter(|x| x.0 == si)
+                .map(|mut x| {
+                    x.0 = 0;
+                    x
+                })
+                .collect()
+        };
+        let replace = dir.join("replace.mkv");
+        let enc = EncodeOptions::default();
+        normalize_with(&input, &replace, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
+        let enc = EncodeOptions {
+            add_track: Some("Night".into()),
+            ..Default::default()
+        };
+        for (tracks, name) in [(TrackMode::Sequential, "seq"), (TrackMode::Parallel, "par")] {
+            let out = dir.join(format!("add-{name}.mkv"));
+            let c = CommonOptions { tracks, ..common() };
+            normalize_with(&input, &out, &p, 2, &enc, &c, None, true, |t| t).unwrap();
+            assert_eq!(headers(&out).len(), 4, "{name}");
+            for k in 0..2 {
+                assert!(stream(&out, k) == stream(&input, k), "{name}: source a:{k}");
+                assert!(
+                    stream(&out, 2 + k) == stream(&replace, k),
+                    "{name}: added a:{k}"
+                );
+            }
+            let inp = InputFile::open(&out).unwrap();
+            for k in 0..4 {
+                let st = inp.stream(k);
+                let title = unsafe { av::dict_entries((*st).metadata) }
+                    .into_iter()
+                    .find(|(key, _)| key == "title")
+                    .map(|(_, v)| v);
+                let default = unsafe { (*st).disposition } & ff::AV_DISPOSITION_DEFAULT as i32 != 0;
+                if k < 2 {
+                    assert_ne!(title.as_deref(), Some("Night"), "{name}: a:{k} title");
+                } else {
+                    assert_eq!(title.as_deref(), Some("Night"), "{name}: a:{k} title");
+                    assert!(!default, "{name}: a:{k} must not be the default track");
+                }
+            }
+            assert!(spools_in(&dir).is_empty(), "{name}: spool left behind");
+        }
     }
 
     #[test]
