@@ -250,6 +250,10 @@ fastloud probe input.mkv
 fastloud devices
 ```
 
+Other programs can follow a run with `--progress json` (one JSON object per line on stderr), and Rust
+programs can use the library directly, with progress callback and cancelling:
+[`docs/development.md`](docs/development.md#using-fastloud-from-a-rust-gui).
+
 Implement automatic hardware detection, backend selection, progress display and machine-readable JSON output.
 
 The strict compatibility mode is enabled by default.

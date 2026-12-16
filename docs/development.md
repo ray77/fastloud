@@ -33,7 +33,8 @@ Own FFmpeg instead of system FFmpeg: `PKG_CONFIG_PATH=/path/to/ffmpeg/lib/pkgcon
 
 ```
 crates/fastloud-ffi   bindgen bindings to libavformat/-codec/-util/-filter/swresample
-crates/fastloud       library: pipeline, backends (chain.rs), mux, probe, benchmark
+crates/fastloud       library: pipeline, backends (chain.rs), mux, probe, progress, cancelling, benchmark
+  examples/           gui_worker.rs: how a GUI runs the library
   src/native/         own engine: ebur128, loudnorm (+ libavfilter framing), resample (aresample/swresample)
 crates/fastloud-cref  sub-stage oracle: FFmpeg's compiled ebur128.o from work/ffmpeg (tests/diagnostics only)
 crates/fastloud-cli   program `fastloud`
@@ -75,7 +76,129 @@ Default values of the target parameters = loudnorm defaults (`I=-24`, `LRA=7`, `
 `--json` delivers a machine-readable report (statistics per pass and track, run times, PCM hash).
 `--hash-pcm` computes the SHA-256 of the normalized PCM data, `--dump-pcm DIR` additionally writes it out.
 
+### Progress for other programs
+
+`--progress json` (for `normalize`, `batch` and `analyze`) makes FastLoud write its progress to stderr as
+one JSON object per line, also when stderr is no terminal and with `-q`. Lines that do not start with `{` are
+warnings and errors for people. stdout is left to the result, so `--json` can be used at the same time.
+
+```bash
+fastloud input.mkv output.mkv --lufs -16 --progress json --json 2>progress.jsonl >report.json
+```
+
+```json
+{"type":"progress","input":"input.mkv","fraction":0.4,"phase":"processing","pass":1,"passes":2,"track":2,"tracks":2,"position":73.1,"duration":126.3,"elapsed":0.83}
+```
+
+| Field | Meaning |
+|---|---|
+| `type` | `progress`; in batch runs also `file` (below) |
+| `input` | input file as given on the command line |
+| `file`, `files` | batch only: number of the file (from 1) and how many there are |
+| `fraction` | overall progress of this file, 0 to 1; never goes backwards, 1 only with phase `done` |
+| `phase` | `processing`; `finishing` = the input of this run is read, the remaining stages work off their buffers; `done` = the output file is complete (last line, only on success) |
+| `pass`, `passes`, `track`, `tracks` | the current run: pass, and with `--tracks sequential` the audio track |
+| `position`, `duration` | how far this run has read the input, and its length in seconds (`null` if unknown) |
+| `elapsed` | seconds since this run started |
+
+A line comes at most every 200 ms, plus one at the end of every run. In a batch run every file that is dealt
+with adds a line `{"type":"file","input":…,"output":…,"file":3,"files":10,"finished":4,"status":"ok","seconds":12.3}`
+with `status` `ok`, `skipped` or `failed` (then also `error`); it replaces the result line for people. With
+`--jobs` the lines of several files are interleaved. New fields and types may be added. The exit code is 0
+only if everything succeeded.
+
 Not yet implemented (Readme §6): `demux`, `mux`, GPU backends, non-strict mode.
+
+## Using FastLoud from a Rust GUI
+
+The crate `fastloud` is the whole program without the command line. A complete example with worker thread,
+progress, cancelling and final report is [`gui_worker.rs`](../crates/fastloud/examples/gui_worker.rs):
+
+```bash
+FASTLOUD_NO_ORACLE=1 cargo run --release -p fastloud --example gui_worker -- input.mkv output.mkv
+```
+
+(`FASTLOUD_NO_ORACLE=1` only concerns the repository: examples are built with the test dependencies, which
+otherwise want the reference build. A program that depends on `fastloud` does not need it.)
+
+### Dependency
+
+```toml
+[dependencies]
+fastloud = { path = "../FastLoud/crates/fastloud" }
+# or: fastloud = { git = "https://github.com/ray77/fastloud", rev = "<commit>" }
+
+# The audio engine is far too slow without optimization, also in debug builds of the GUI.
+[profile.dev.package."*"]
+opt-level = 3
+```
+
+Cargo finds the crate in the repository by its name. The crate is not on crates.io, and its API may still
+change, so pin a commit. With `git`, Cargo also fetches the FFmpeg submodule, although the build does not
+use it. The profile settings of this repository do not reach other projects; the output does not depend on them.
+
+### Building against FFmpeg
+
+`fastloud-ffi` generates its bindings at build time. It needs pkg-config, libclang and the FFmpeg 9.0
+libraries with headers, as [above](#prerequisites). `PKG_CONFIG_PATH` selects another FFmpeg; in
+`.cargo/config.toml` of the GUI it also applies when an IDE starts the build:
+
+```toml
+[env]
+PKG_CONFIG_PATH = "/path/to/ffmpeg/lib/pkgconfig"
+```
+
+Built like this, the program loads FFmpeg's shared libraries from where they were at build time. FastLoud's
+output is only checked against FFmpeg 9.0.2 (D2).
+
+### Running
+
+```rust
+use fastloud::{Backend, CancelToken, CommonOptions, EncodeOptions, LoudnormParams, Progress};
+
+let cancel = CancelToken::new();        // keep a clone for the "Cancel" button
+let common = CommonOptions {
+    backend: Backend::auto(),           // not the default, see below
+    cancel: cancel.clone(),
+    ..Default::default()
+};
+let params = LoudnormParams { target_i: -16.0, ..Default::default() };
+std::thread::spawn(move || {
+    let progress = tx.clone();          // std::sync::mpsc::Sender
+    let result = fastloud::normalize(
+        &input, &output, &params, 2, &EncodeOptions::default(), &common,
+        Some(&move |p: &Progress| { let _ = progress.send(Event::Progress(*p)); }),
+    );
+    let _ = tx.send(Event::Ended(result));
+});
+```
+
+* **Backend:** `Backend::auto()` is what the CLI uses: the fastest backend with FFmpeg's exact output.
+  `CommonOptions::default()` selects `Backend::Reference` (D11), FFmpeg's own loudnorm, with the same output
+  at a fraction of the speed.
+* **Threads:** `normalize` and `analyze` block until they are done, so call them on a thread of their own.
+  They start their worker threads themselves (about 4 cores busy) and have ended all of them when they
+  return. Several calls may run at the same time; that saves little time for more CPU time (D18).
+  `probe::probe` only opens the file, but a slow network drive can make that take a while, too.
+* **Progress:** the callback runs on the thread that called `normalize`, at most every 200 ms and once at the
+  end of every run, and the pipeline waits for it: hand the report over and return. It may not borrow local
+  variables, so move clones into it. Use `fraction` for the progress bar; it covers all passes and tracks,
+  never goes backwards and is 1 only when the output file is complete (`Phase::Done`, the last report).
+  `position` is what the demuxer has read in the current run, which is ahead of the result. A remaining time
+  can be estimated as `elapsed_total * (1 - fraction) / fraction`.
+* **Cancelling:** `cancel.cancel()` from any thread, also from the callback. `normalize` then returns
+  `Error::Cancelled`, normally within 0.1 s, and has removed the unfinished output and the packet spools. A file
+  that already existed under the output name is unchanged, because the new one replaces it only at the very end. A
+  token stays cancelled: take a new one for every run. A read from a network drive that does not answer
+  cannot be interrupted.
+* **Errors:** every function returns `fastloud::Error`, whose text is meant for people (`Error::Av`: a libav*
+  call failed; `Error::Invalid`: input or options do not work; `Error::Io`). After any error the output
+  is as with cancelling: no partial file. `normalize` replaces an existing output file without asking,
+  but refuses to write onto its input; asking is up to the GUI.
+* **Messages:** notes such as "FFmpeg has no stable truehd encoder: writing ac3 …" go to the `log` crate at
+  level `warn`; install a logger to show them. FFmpeg writes its own messages to stderr;
+  `fastloud::set_av_log_level(16)` (`AV_LOG_ERROR`) limits them to errors, as the CLI does.
+* **Results:** the reports (`PassReport`, `StreamResult`) and `Progress` implement `serde::Serialize`.
 
 ## Validation
 

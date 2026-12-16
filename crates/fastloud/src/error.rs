@@ -27,7 +27,12 @@ pub enum Error {
     ReplayMismatch(String),
     #[error("a worker thread panicked")]
     Panic,
-    #[error("processing was cancelled because another stage failed")]
+    /// A stage stopped because the next one was gone. Normally the pipeline
+    /// returns that stage's own error instead.
+    #[error("processing stopped because another stage failed")]
+    StageFailed,
+    /// The run was cancelled with its [`CancelToken`](crate::CancelToken).
+    #[error("cancelled")]
     Cancelled,
 }
 

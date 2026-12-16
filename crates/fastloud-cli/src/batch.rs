@@ -6,7 +6,7 @@
 //! an interrupted run leaves no half-written file behind and a rerun skips
 //! the files already done.
 
-use crate::{RunArgs, fmt_time, progress_printer};
+use crate::{Display, ProgressFn, RunArgs, fmt_time, json_line, json_progress, progress_printer};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use fastloud::pipeline::FileIdentity;
@@ -83,7 +83,7 @@ struct Outcome {
     reports: Vec<PassReport>,
 }
 
-pub fn cmd_batch(a: BatchArgs, quiet: bool) -> Result<()> {
+pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
     a.run.check_strict()?;
     let jobs = plan_jobs(&a)?;
     if jobs.is_empty() {
@@ -116,7 +116,7 @@ pub fn cmd_batch(a: BatchArgs, quiet: bool) -> Result<()> {
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let outcomes: Mutex<Vec<Option<Outcome>>> = Mutex::new((0..jobs.len()).map(|_| None).collect());
-    let status = Arc::new(Status::new(quiet, jobs.len(), threads));
+    let status = Arc::new(Status::new(display, jobs.len(), threads));
     std::thread::scope(|s| {
         for slot in 0..threads {
             let (jobs, next, done, outcomes, status) = (&jobs, &next, &done, &outcomes, &status);
@@ -128,14 +128,14 @@ pub fn cmd_batch(a: BatchArgs, quiet: bool) -> Result<()> {
                     let o = if job.output.exists() && !a.overwrite {
                         Outcome::skipped(job)
                     } else {
-                        let progress = status.progress(slot, &job.name);
+                        let progress = status.progress(slot, i, job);
                         crate::set_log_context(Some(job.name.clone()));
                         let o = process(job, params, run.passes, enc, common, progress.as_deref());
                         crate::set_log_context(None);
                         o
                     };
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    status.finished(slot, n, &job.name, &o);
+                    status.finished(slot, i, n, &job.name, &o);
                     outcomes.lock().unwrap()[i] = Some(o);
                 }
             });
@@ -369,10 +369,27 @@ fn absolute(p: &Path) -> PathBuf {
     dir.join(p.file_name().unwrap_or_default())
 }
 
+/// The line of `--progress json` for a file that is dealt with.
+#[derive(Serialize)]
+struct FileLine<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    input: &'a str,
+    output: &'a str,
+    file: usize,
+    files: usize,
+    /// Files dealt with so far, this one included.
+    finished: usize,
+    status: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    seconds: f64,
+}
+
 /// Terminal output of a batch run: one result line per file, plus a live
 /// progress line (the usual one for a single job, a compact one otherwise).
 struct Status {
-    quiet: bool,
+    display: Display,
     total: usize,
     threads: usize,
     /// Per running job: file name and fraction done.
@@ -380,33 +397,31 @@ struct Status {
 }
 
 impl Status {
-    fn new(quiet: bool, total: usize, threads: usize) -> Self {
+    fn new(display: Display, total: usize, threads: usize) -> Self {
         Status {
-            quiet,
+            display,
             total,
             threads,
             slots: Mutex::new(vec![None; threads]),
         }
     }
 
-    fn progress(self: &Arc<Self>, slot: usize, name: &str) -> Option<crate::ProgressFn> {
-        if self.quiet {
-            return None;
+    /// Progress of job number `index` (from 0).
+    fn progress(self: &Arc<Self>, slot: usize, index: usize, job: &Job) -> Option<ProgressFn> {
+        match self.display {
+            Display::None => return None,
+            Display::Json => return Some(json_progress(&job.input, Some((index + 1, self.total)))),
+            Display::Text if self.threads == 1 => {
+                return Some(progress_printer(format!("{} ", job.name)));
+            }
+            Display::Text => {}
         }
-        if self.threads == 1 {
-            return progress_printer(false, format!("{name} "));
-        }
-        self.slots.lock().unwrap()[slot] = Some((name.to_string(), 0.0));
+        self.slots.lock().unwrap()[slot] = Some((job.name.clone(), 0.0));
         let this = Arc::clone(self);
         Some(Box::new(move |p: &Progress| {
-            // Both passes share one bar: pass 1 is the first half (2 passes).
-            let within = p
-                .duration
-                .map_or(0.0, |d| (p.position / d.max(1e-9)).min(1.0));
-            let frac = (f64::from(p.pass - 1) + within) / f64::from(p.passes.max(1));
             let mut slots = this.slots.lock().unwrap();
             if let Some(s) = slots[slot].as_mut() {
-                s.1 = frac;
+                s.1 = p.fraction;
             }
             this.draw(&slots);
         }))
@@ -422,7 +437,21 @@ impl Status {
         let _ = std::io::stderr().flush();
     }
 
-    fn finished(&self, slot: usize, n: usize, name: &str, o: &Outcome) {
+    /// Job number `index` (from 0) ended as the `n`th one.
+    fn finished(&self, slot: usize, index: usize, n: usize, name: &str, o: &Outcome) {
+        if self.display == Display::Json {
+            return json_line(&FileLine {
+                kind: "file",
+                input: &o.input.to_string_lossy(),
+                output: &o.output.to_string_lossy(),
+                file: index + 1,
+                files: self.total,
+                finished: n,
+                status: o.status,
+                error: o.error.as_deref(),
+                seconds: o.seconds,
+            });
+        }
         let mut slots = self.slots.lock().unwrap();
         slots[slot] = None;
         let what = match o.status {
@@ -441,19 +470,20 @@ impl Status {
             ),
         };
         // Result lines go to stderr with the progress so stdout stays clean for --json.
-        let erase = if self.quiet { "" } else { "\r\x1b[2K" };
+        let live = self.display == Display::Text;
+        let erase = if live { "\r\x1b[2K" } else { "" };
         eprintln!(
             "{erase}[{n:>w$}/{}] {what}",
             self.total,
             w = self.total.to_string().len()
         );
-        if !self.quiet && self.threads > 1 && slots.iter().any(Option::is_some) {
+        if live && self.threads > 1 && slots.iter().any(Option::is_some) {
             self.draw(&slots);
         }
     }
 
     fn clear(&self) {
-        if !self.quiet && self.threads > 1 {
+        if self.display == Display::Text && self.threads > 1 {
             eprint!("\r\x1b[2K");
             let _ = std::io::stderr().flush();
         }

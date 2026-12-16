@@ -4,12 +4,13 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use fastloud::pipeline::{
-    self, AddedTrack, AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace,
+    self, AddedTrack, AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace, Phase,
     Progress, TrackMode,
 };
-use fastloud::{LoudnormParams, Measured};
+use fastloud::{Backend, LoudnormParams, Measured};
+use serde::Serialize;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod batch;
 
@@ -26,8 +27,32 @@ struct Cli {
     /// No progress display.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Progress on stderr: `text` = a line for people, only on a terminal and without `-q`;
+    /// `json` = one JSON object per line for other programs, always.
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value = "text",
+        value_name = "FORMAT"
+    )]
+    progress: ProgressFormat,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ProgressFormat {
+    Text,
+    Json,
+}
+
+/// How progress is shown: [`ProgressFormat`] after `-q` and the terminal check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Display {
+    None,
+    Text,
+    Json,
 }
 
 #[derive(Subcommand)]
@@ -224,7 +249,7 @@ impl RunArgs {
         Ok(CommonOptions {
             audio: AudioSelection::parse(audio)?,
             tracks: TrackMode::parse(&self.tracks)?,
-            backend: parse_backend(&self.backend),
+            backend: Backend::parse(&self.backend)?,
             ..Default::default()
         })
     }
@@ -317,19 +342,10 @@ fn main() {
         .map(|c| c.get_name().to_string())
         .collect();
     known.extend(["help", "-h", "--help", "-V", "--version"].map(String::from));
-    // Skip leading global flags (-q, -v, -vv, --quiet, --verbose).
-    let is_global = |a: &String| {
-        a == "--quiet"
-            || a == "--verbose"
-            || (a.len() > 1
-                && a.starts_with('-')
-                && !a.starts_with("--")
-                && a[1..].chars().all(|c| "qv".contains(c)))
-    };
-    let pos = args.iter().skip(1).position(|a| !is_global(a));
-    if let Some(p) = pos.map(|p| p + 1)
-        && !known.contains(&args[p])
-        && !args[p].starts_with('-')
+    let p = first_after_globals(&args);
+    if let Some(a) = args.get(p)
+        && !known.contains(a)
+        && !a.starts_with('-')
     {
         args.insert(p, "normalize".into());
     }
@@ -339,6 +355,28 @@ fn main() {
         eprintln!("fastloud: error: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// Index of the first argument behind the program name and the leading global
+/// flags (`-q`, `-v`, `-vv`, `--quiet`, `--verbose`, `--progress FORMAT`).
+fn first_after_globals(args: &[String]) -> usize {
+    let mut i = 1;
+    while let Some(a) = args.get(i) {
+        i += match a.as_str() {
+            "--progress" => 2,
+            "--quiet" | "--verbose" => 1,
+            a if a.starts_with("--progress=") => 1,
+            a if a.len() > 1
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].chars().all(|c| "qv".contains(c)) =>
+            {
+                1
+            }
+            _ => break,
+        };
+    }
+    i
 }
 
 fn init_logging(verbose: u8) {
@@ -397,10 +435,15 @@ impl log::Log for StderrLogger {
 
 fn run(cli: Cli) -> Result<()> {
     let quiet = cli.quiet || !std::io::stderr().is_terminal();
+    let display = match cli.progress {
+        ProgressFormat::Json => Display::Json,
+        ProgressFormat::Text if quiet => Display::None,
+        ProgressFormat::Text => Display::Text,
+    };
     match cli.cmd {
-        Cmd::Normalize(a) => cmd_normalize(a, quiet),
-        Cmd::Batch(a) => batch::cmd_batch(a, quiet),
-        Cmd::Analyze(a) => cmd_analyze(a, quiet),
+        Cmd::Normalize(a) => cmd_normalize(a, display),
+        Cmd::Batch(a) => batch::cmd_batch(a, display),
+        Cmd::Analyze(a) => cmd_analyze(a, display),
         Cmd::Probe { input, json } => cmd_probe(input, json),
         Cmd::Pcm(a) => cmd_pcm(a),
         Cmd::Benchmark(a) => cmd_benchmark(a, quiet),
@@ -428,11 +471,59 @@ fn fmt_time(s: f64) -> String {
 
 type ProgressFn = Box<dyn Fn(&Progress) + Sync>;
 
-fn progress_printer(quiet: bool, prefix: String) -> Option<ProgressFn> {
-    if quiet {
-        return None;
+/// One line of `--progress json`.
+#[derive(Serialize)]
+struct ProgressLine<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    input: &'a str,
+    /// Number of the file in a batch run (1-based) and their count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<usize>,
+    #[serde(flatten)]
+    progress: &'a Progress,
+}
+
+/// Writes one JSON object as a line of its own to stderr, in a single write
+/// so that messages of other threads cannot end up inside it.
+fn json_line(v: &impl Serialize) {
+    if let Ok(mut s) = serde_json::to_string(v) {
+        s.push('\n');
+        // a reader that went away must not stop the run
+        let _ = std::io::stderr().write_all(s.as_bytes());
     }
-    Some(Box::new(move |p: &Progress| {
+}
+
+/// Progress of one input file as JSON lines; `of`: its number in a batch run.
+fn json_progress(input: &Path, of: Option<(usize, usize)>) -> ProgressFn {
+    let input = input.to_string_lossy().into_owned();
+    Box::new(move |p: &Progress| {
+        json_line(&ProgressLine {
+            kind: "progress",
+            input: &input,
+            file: of.map(|(n, _)| n),
+            files: of.map(|(_, n)| n),
+            progress: p,
+        });
+    })
+}
+
+/// Progress of a single input file in the chosen form.
+fn progress_for(display: Display, input: &Path) -> Option<ProgressFn> {
+    match display {
+        Display::None => None,
+        Display::Text => Some(progress_printer(String::new())),
+        Display::Json => Some(json_progress(input, None)),
+    }
+}
+
+fn progress_printer(prefix: String) -> ProgressFn {
+    Box::new(move |p: &Progress| {
+        if p.phase == Phase::Done {
+            return; // the last line stays as it is
+        }
         let speed = if p.elapsed > 0.0 {
             p.position / p.elapsed
         } else {
@@ -456,19 +547,24 @@ fn progress_printer(quiet: bool, prefix: String) -> Option<ProgressFn> {
         } else {
             String::new()
         };
+        let finishing = if p.phase == Phase::Finishing {
+            ", finishing"
+        } else {
+            ""
+        };
         eprint!(
-            "\r\x1b[2K{prefix}[pass {}/{} {label}{track}] {}{total}{pct}  {:.1}x realtime",
+            "\r\x1b[2K{prefix}[pass {}/{} {label}{track}{finishing}] {}{total}{pct}  {:.1}x realtime",
             p.pass,
             p.passes,
             fmt_time(p.position),
             speed
         );
         let _ = std::io::stderr().flush();
-    }))
+    })
 }
 
-fn end_progress(quiet: bool) {
-    if !quiet {
+fn end_progress(display: Display) {
+    if display == Display::Text {
         eprintln!();
     }
 }
@@ -525,18 +621,7 @@ fn print_stats_table(reports: &[PassReport], duration: Option<f64>) {
     }
 }
 
-fn parse_backend(s: &str) -> fastloud::Backend {
-    match s {
-        "native" => fastloud::Backend::Native,
-        "native-cref" => fastloud::Backend::NativeCRef,
-        "reference" => fastloud::Backend::Reference,
-        // `auto` = the fastest bit-identical backend (D11): `native` since
-        // stage 5 (verified identical on all test material, measured faster).
-        _ => fastloud::Backend::Native,
-    }
-}
-
-fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
+fn cmd_normalize(a: NormalizeArgs, display: Display) -> Result<()> {
     a.run.check_strict()?;
     if a.output.exists() && !a.overwrite {
         bail!("{} exists (use -y to overwrite)", a.output.display());
@@ -551,7 +636,7 @@ fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
     let duration = fastloud::probe::probe(&a.input)
         .ok()
         .and_then(|m| m.duration);
-    let progress = progress_printer(quiet, String::new());
+    let progress = progress_for(display, &a.input);
     let reports = pipeline::normalize(
         &a.input,
         &a.output,
@@ -561,7 +646,7 @@ fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
         &common,
         progress.as_deref(),
     );
-    end_progress(quiet);
+    end_progress(display);
     let reports = reports?;
     if a.json {
         let j = serde_json::json!({
@@ -578,25 +663,25 @@ fn cmd_normalize(a: NormalizeArgs, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_analyze(a: AnalyzeArgs, quiet: bool) -> Result<()> {
+fn cmd_analyze(a: AnalyzeArgs, display: Display) -> Result<()> {
     let params = a.ln.params();
     let common = CommonOptions {
         audio: AudioSelection::parse(&a.audio)?,
         tracks: TrackMode::parse(&a.tracks)?,
-        backend: parse_backend(&a.backend),
+        backend: Backend::parse(&a.backend)?,
         ..Default::default()
     };
     let duration = fastloud::probe::probe(&a.input)
         .ok()
         .and_then(|m| m.duration);
-    let progress = progress_printer(quiet, String::new());
+    let progress = progress_for(display, &a.input);
     let r = pipeline::analyze(
         &a.input,
         &params,
         &common,
         progress.as_deref().map(|p| (p, 1, 1)),
     );
-    end_progress(quiet);
+    end_progress(display);
     let r = r?;
     if a.json {
         let j = serde_json::json!({ "input": a.input, "params": params, "tracks": common.tracks,
@@ -662,7 +747,7 @@ fn cmd_pcm(a: PcmArgs) -> Result<()> {
         "s32le" => fastloud_ffi::AV_SAMPLE_FMT_S32,
         _ => unreachable!(),
     };
-    let backend = parse_backend(&a.backend);
+    let backend = Backend::parse(&a.backend)?;
     let common = CommonOptions {
         hash_pcm: true,
         backend,
@@ -769,7 +854,7 @@ fn cmd_benchmark(a: BenchArgs, quiet: bool) -> Result<()> {
         },
         passes: a.passes,
         e2e_output,
-        backend: parse_backend(&a.backend),
+        backend: Backend::parse(&a.backend)?,
     };
     let say = |s: &str| eprintln!("benchmark: {s}");
     let r = bench::benchmark(
@@ -863,4 +948,62 @@ fn cmd_devices(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorthand_after_global_flags() {
+        for (line, want) in [
+            ("in out", 1),
+            ("-q in out", 2),
+            ("--progress json -vv in out", 4),
+            ("--progress=json in out", 2),
+            ("--progress json", 3),
+            ("--help", 1),
+        ] {
+            let args: Vec<String> = ["fastloud"]
+                .into_iter()
+                .chain(line.split(' '))
+                .map(String::from)
+                .collect();
+            assert_eq!(first_after_globals(&args), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn progress_lines() {
+        let progress = Progress {
+            fraction: 0.25,
+            phase: Phase::Processing,
+            pass: 1,
+            passes: 2,
+            track: 1,
+            tracks: 1,
+            position: 60.5,
+            duration: None,
+            elapsed: 1.5,
+        };
+        let line = |file| {
+            serde_json::to_string(&ProgressLine {
+                kind: "progress",
+                input: "a \"b\"\n.mkv",
+                file,
+                files: file.map(|_| 3),
+                progress: &progress,
+            })
+            .unwrap()
+        };
+        let rest = r#""fraction":0.25,"phase":"processing","pass":1,"passes":2,"track":1,"tracks":1,"position":60.5,"duration":null,"elapsed":1.5}"#;
+        assert_eq!(
+            line(None),
+            format!(r#"{{"type":"progress","input":"a \"b\"\n.mkv",{rest}"#)
+        );
+        assert_eq!(
+            line(Some(2)),
+            format!(r#"{{"type":"progress","input":"a \"b\"\n.mkv","file":2,"files":3,{rest}"#)
+        );
+    }
 }
