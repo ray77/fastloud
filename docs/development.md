@@ -19,99 +19,76 @@ Measurements: [`measurements.md`](measurements.md). CLI reference analysis: [`ff
 
 * Rust ≥ 1.90 (tested 1.99.1)
 * FFmpeg 9.0.x with shared libraries and pkg-config (macOS: `brew install ffmpeg pkg-config`)
-* libclang for bindgen (macOS: Command Line Tools)
 * Python 3 for the scripts (standard library only)
 
 Windows needs other tools and always a static FFmpeg: see [library.md](library.md#windows).
 
 ```bash
-git clone --recurse-submodules https://github.com/ray77/fastloud.git
+git clone https://github.com/ray77/fastloud.git
 cargo build --release
+```
+
+FFmpeg's source (the submodule) is only needed for `scripts/build-ffmpeg.sh`, i.e. for the reference build, the
+differential tests and the self-contained build. `.gitmodules` says `update = none` so that Cargo does not fetch it for every
+program that uses the library (D24); therefore it has to be asked for explicitly:
+
+```bash
+git submodule update --init --checkout --depth 1 third_party/FFmpeg
 ```
 
 Own FFmpeg instead of system FFmpeg: `PKG_CONFIG_PATH=/path/to/ffmpeg/lib/pkgconfig cargo build --release`.
 
 ## Self-contained build (macOS arm64)
 
-By default `fastloud` loads FFmpeg's shared libraries from where they were at build time, e.g. from Homebrew.
-A program that also runs on a Mac without them contains a static FFmpeg instead (D22):
+`fastloud` with FFmpeg inside, for Macs without an installed FFmpeg (D22):
 
 ```bash
+git submodule update --init --checkout --depth 1 third_party/FFmpeg
 STATIC=1 scripts/build-ffmpeg.sh      # about 2.5 minutes; installs to work/ffmpeg/n9.0.2-static
 FASTLOUD_FFMPEG_STATIC="$PWD/work/ffmpeg/n9.0.2-static" cargo build --release
 otool -L target/release/fastloud      # only /usr/lib and /System
 target/release/fastloud devices       # "FFmpeg license: LGPL version 2.1 or later"
 ```
 
-* This FFmpeg is the pinned source, built with the same compiler settings as the reference (clang, `-Os`, D9), plus
-  zlib, bzip2 (both part of macOS) and libopus, and without any GPL part. The output is the same as with the
-  shared libraries, with one exception: encoders from other external libraries are missing. That concerns
-  **MP3** tracks: without LAME they are written as AC3 at 640 kbit/s (the fallback of D17, with a warning), while
-  Homebrew's FFmpeg keeps them MP3. Network protocols are missing, too.
-* Needed for building only: the submodule `third_party/FFmpeg`, opus with `libopus.a` (Homebrew's `opus` has it) and
-  pkg-config.
-* `FASTLOUD_FFMPEG_STATIC` is an absolute path. Unset it, and the next build is the normal one again.
-  `PKG_CONFIG_ALL_STATIC=1` with `PKG_CONFIG_PATH` on the static FFmpeg works as well, but applies to every crate
-  in the build that uses pkg-config, and with another FFmpeg on the path it fails when linking.
-* **Oldest macOS:** FFmpeg is built for macOS 11.0 (`MACOSX_DEPLOYMENT_TARGET`), as Rust does by default.
-  `libopus.a` is taken from the installed package, and Homebrew builds that for the macOS it is installed on.
-  The linker warns "was built for newer 'macOS' version", and the program is only safe to use from that version on,
-  although its header says 11.0. For older systems build opus yourself with the same
-  `MACOSX_DEPLOYMENT_TARGET` and pass its prefix as `OPUS_PREFIX`.
+* What it needs, what differs (MP3, oldest macOS) and what applies when a binary is given to others:
+  [`library.md`](library.md#ffmpeg-inside-your-program).
+* This FFmpeg is the pinned source with the compiler settings of the reference (clang, `-Os`, D9), plus zlib, bzip2 and
+  libopus, without any GPL part and without network protocols.
+* Unset the variable, and the next build is the normal one again. `PKG_CONFIG_ALL_STATIC=1` with `PKG_CONFIG_PATH` on the
+  static FFmpeg works as well, but applies to every crate in the build that uses pkg-config, and with another
+  FFmpeg on the path it fails when linking.
 * The scripts in [Validation](#validation) take the static program with `--fastloud PATH`; they still need an `ffmpeg` with
   libopus on the `PATH` to compare with. `cargo test` runs with the switch, too.
 * Not covered: Intel Macs, Linux, code signing and notarization. Windows: [library.md](library.md#windows).
 
-### What a release has to contain
+## FFmpeg bindings
 
-Facts for the user to check, not legal advice. FastLoud and this FFmpeg are under the LGPL 2.1 or later; the engine is in
-part a port of FFmpeg code, so FastLoud's own licence cannot simply be changed for a program that uses it.
+`crates/fastloud-ffi/src/bindings.rs` is generated and committed (D23), so that neither FastLoud nor programs that use it need
+bindgen and libclang. After a change of the pinned FFmpeg or of what is bound (`tools/bindings`):
 
-With every binary:
+```bash
+PKG_CONFIG_PATH="$PWD/work/ffmpeg/n9.0.2/lib/pkgconfig" cargo run -p bindings             # write
+PKG_CONFIG_PATH="$PWD/work/ffmpeg/n9.0.2/lib/pkgconfig" cargo run -p bindings -- --check  # compare, as CI does
+```
 
-| Item | Where it comes from |
-|---|---|
-| Notice that the program uses FastLoud and FFmpeg, both under the LGPL 2.1 or later, and that FastLoud modifies FFmpeg code (port to Rust); if the program shows copyright notices while running, FFmpeg's and FastLoud's belong there too | to be written |
-| Text of the LGPL 2.1 | `LICENSE`, `third_party/FFmpeg/COPYING.LGPLv2.1` |
-| Copyright notice and licence of opus (BSD, 3 clauses) | `COPYING` of the opus package |
-| MIT notice of libebur128 (Jan Kokemüller) | head of `third_party/FFmpeg/libavfilter/ebur128.c` |
-| Credit to the Independent JPEG Group: FFmpeg contains files from libjpeg, which asks for it when only executables are distributed | `third_party/FFmpeg/LICENSE.md`, head of `libavcodec/jrevdct.c` |
-| Licences of the Rust crates and the Rust standard library (all MIT, Apache 2.0 or similar) | `cargo tree -e normal -f '{p} {l}'`; tools such as `cargo-about` collect the texts |
-| The complete source that belongs to the binary: FastLoud at the released commit, FFmpeg n9.0.2, and `scripts/build-ffmpeg.sh` with the configure options; next to the download or, under the terms of the LGPL, as a written offer | this repository with its submodule; a link to FFmpeg's site alone is not enough, host the source yourself |
-
-A program that is itself under the LGPL or GPL with published source needs nothing more. For a **closed-source program**,
-e.g. a GUI, section 6 of the LGPL 2.1 adds two things:
-
-* Its licence terms must allow users to modify the program for their own use and to reverse engineer it for
-  debugging such modifications.
-* Users must be able to replace the LGPL parts (FFmpeg *and* FastLoud) with a modified version. The ways to get there:
-
-| Way | What it means |
-|---|---|
-| Start `fastloud` as a separate program | The simplest separation: ship the self-contained CLI inside the app bundle and follow it with `--progress json`. Users can replace that file. The items above are still needed for the CLI |
-| Link everything statically | Also publish the program's own object files and the linker command, so that users can link it again: `cargo rustc --release -- -C save-temps --print link-args` yields both. Rust has no stable ABI, so this only works with the same compiler version and an unchanged interface of `fastloud`. Relinking this way has not been tried |
-| FFmpeg as shared libraries in the app bundle | Needs an LGPL build: Homebrew's FFmpeg is under the GPL 3 (`fastloud devices` shows it), which does not fit a closed-source program. Covers FFmpeg only: the crate `fastloud` is linked statically into a Rust program in any case |
-
-Not decided by the list: code signing can get in the way of replacing a part, and app stores have terms of
-their own. Patents on codecs (e.g. AC3, E-AC3, AAC) are a separate subject that depends on the country.
-
-Binaries contain paths of the machine they were built on, including the user name: from FFmpeg's `--prefix` and
-from Rust's messages. Check with `strings -a target/release/fastloud | grep /Users/`, and build releases under a
-neutral path or on a CI runner.
+This needs libclang (macOS: Command Line Tools) and exactly FFmpeg 9.0.2. Arguments such as `--target=x86_64-unknown-linux-gnu`
+go to clang, to see whether another platform gets the same file.
 
 ## Layout
 
 ```
-crates/fastloud-ffi   bindgen bindings to libavformat/-codec/-util/-filter/swresample
+crates/fastloud-ffi   bindings (generated, committed) to libavformat/-codec/-util/-filter/swresample
 crates/fastloud       library: pipeline, backends (chain.rs), mux, probe, progress, cancelling, benchmark
   examples/           gui_worker.rs: how a GUI runs the library
   src/native/         own engine: ebur128, loudnorm (+ libavfilter framing), resample (aresample/swresample)
 crates/fastloud-cref  sub-stage oracle: FFmpeg's compiled ebur128.o from work/ffmpeg (tests/diagnostics only)
 crates/fastloud-cli   program `fastloud`
+tools/bindings        generates the bindings from the headers of FFmpeg 9.0.2 (needs libclang)
 tools/pcmdiff         bitwise PCM comparison (streaming, SHA-256, localization of deviations)
 scripts/ffref.py      reference comparison FastLoud vs. ffmpeg CLI
 scripts/synth.py      synthetic edge-case suite (calls ffref.py)
 scripts/passthrough.py  streams that are not normalized vs. ffmpeg -c copy (attachments, compressed subtitles, chapters)
+scripts/external.py   builds and runs the example of docs/library.md as a program of its own
 scripts/bench.py      benchmark harness: variants vs. ffmpeg CLI, history
 scripts/profile.py    sampling profile (macOS sample / Linux perf) by library/function
 third_party/FFmpeg    pinned FFmpeg source state n9.0.2 (submodule, reference only)
@@ -180,107 +157,20 @@ only if everything succeeded.
 
 Not yet implemented (Readme §6): `demux`, `mux`, GPU backends, non-strict mode.
 
-## Using FastLoud from a Rust GUI
+## The library
 
-The crate `fastloud` is the whole program without the command line. A complete example with worker thread,
-progress, cancelling and final report is [`gui_worker.rs`](../crates/fastloud/examples/gui_worker.rs):
+The guide for programs that use the crate is [`library.md`](library.md). It stands alone, and its example is compiled by
+`cargo test` (doctest). What is public is what `cargo doc -p fastloud --no-deps --open` shows; modules marked
+`#[doc(hidden)]` are only `pub` for the CLI and the tests. `missing_docs` is on for the rest.
 
 ```bash
-FASTLOUD_NO_ORACLE=1 cargo run --release -p fastloud --example gui_worker -- input.mkv output.mkv
+FASTLOUD_NO_ORACLE=1 cargo run --release -p fastloud --example gui_worker -- input.mkv output.mkv   # example with probe and time left
+python3 -I scripts/external.py                      # builds and runs the guide's example as a separate program
+python3 -I scripts/external.py --git                # same, with the committed state as a git dependency
+python3 -I scripts/external.py --static work/ffmpeg/n9.0.2-static
 ```
 
-(`FASTLOUD_NO_ORACLE=1` only concerns the repository: examples are built with the test dependencies, which
-otherwise want the reference build. A program that depends on `fastloud` does not need it.)
-
-### Dependency
-
-```toml
-[dependencies]
-fastloud = { path = "../FastLoud/crates/fastloud" }
-# or: fastloud = { git = "https://github.com/ray77/fastloud", rev = "<commit>" }
-
-# The audio engine is far too slow without optimization, also in debug builds of the GUI.
-[profile.dev.package."*"]
-opt-level = 3
-```
-
-Cargo finds the crate in the repository by its name. The crate is not on crates.io, and its API may still
-change, so pin a commit. With `git`, Cargo also fetches the FFmpeg submodule, although the build does not
-use it. The profile settings of this repository do not reach other projects; the output does not depend on them.
-
-### Building against FFmpeg
-
-`fastloud-ffi` generates its bindings at build time. It needs pkg-config, libclang and the FFmpeg 9.0
-libraries with headers, as [above](#prerequisites). `PKG_CONFIG_PATH` selects another FFmpeg; in
-`.cargo/config.toml` of the GUI it also applies when an IDE starts the build:
-
-```toml
-[env]
-PKG_CONFIG_PATH = "/path/to/ffmpeg/lib/pkgconfig"
-```
-
-Built like this, the program loads FFmpeg's shared libraries from where they were at build time. FastLoud's
-output is only checked against FFmpeg 9.0.2 (D2).
-
-For a program that brings its FFmpeg along, build the static one as described in
-[Self-contained build](#self-contained-build-macos-arm64) and set instead:
-
-```toml
-[env]
-FASTLOUD_FFMPEG_STATIC = "/path/to/FastLoud/work/ffmpeg/n9.0.2-static"
-```
-
-Nothing else changes: FFmpeg, opus and the system frameworks reach the linker through the crate. What has to
-accompany such a program is listed under [What a release has to contain](#what-a-release-has-to-contain).
-
-### Running
-
-```rust
-use fastloud::{Backend, CancelToken, CommonOptions, EncodeOptions, LoudnormParams, Progress};
-
-let cancel = CancelToken::new();        // keep a clone for the "Cancel" button
-let common = CommonOptions {
-    backend: Backend::auto(),           // not the default, see below
-    cancel: cancel.clone(),
-    ..Default::default()
-};
-let params = LoudnormParams { target_i: -16.0, ..Default::default() };
-std::thread::spawn(move || {
-    let progress = tx.clone();          // std::sync::mpsc::Sender
-    let result = fastloud::normalize(
-        &input, &output, &params, 2, &EncodeOptions::default(), &common,
-        Some(&move |p: &Progress| { let _ = progress.send(Event::Progress(*p)); }),
-    );
-    let _ = tx.send(Event::Ended(result));
-});
-```
-
-* **Backend:** `Backend::auto()` is what the CLI uses: the fastest backend with FFmpeg's exact output.
-  `CommonOptions::default()` selects `Backend::Reference` (D11), FFmpeg's own loudnorm, with the same output
-  at a fraction of the speed.
-* **Threads:** `normalize` and `analyze` block until they are done, so call them on a thread of their own.
-  They start their worker threads themselves (about 4 cores busy) and have ended all of them when they
-  return. Several calls may run at the same time; that saves little time for more CPU time (D18).
-  `probe::probe` only opens the file, but a slow network drive can make that take a while, too.
-* **Progress:** the callback runs on the thread that called `normalize`, at most every 200 ms and once at the
-  end of every run, and the pipeline waits for it: hand the report over and return. It may not borrow local
-  variables, so move clones into it. Use `fraction` for the progress bar; it covers all passes and tracks,
-  never goes backwards and is 1 only when the output file is complete (`Phase::Done`, the last report).
-  `position` is what the demuxer has read in the current run, which is ahead of the result. A remaining time
-  can be estimated as `elapsed_total * (1 - fraction) / fraction`.
-* **Cancelling:** `cancel.cancel()` from any thread, also from the callback. `normalize` then returns
-  `Error::Cancelled`, normally within 0.1 s, and has removed the unfinished output and the packet spools. A file
-  that already existed under the output name is unchanged, because the new one replaces it only at the very end. A
-  token stays cancelled: take a new one for every run. A read from a network drive that does not answer
-  cannot be interrupted.
-* **Errors:** every function returns `fastloud::Error`, whose text is meant for people (`Error::Av`: a libav*
-  call failed; `Error::Invalid`: input or options do not work; `Error::Io`). After any error the output
-  is as with cancelling: no partial file. `normalize` replaces an existing output file without asking,
-  but refuses to write onto its input; asking is up to the GUI.
-* **Messages:** notes such as "FFmpeg has no stable truehd encoder: writing ac3 …" go to the `log` crate at
-  level `warn`; install a logger to show them. FFmpeg writes its own messages to stderr;
-  `fastloud::set_av_log_level(16)` (`AV_LOG_ERROR`) limits them to errors, as the CLI does.
-* **Results:** the reports (`PassReport`, `StreamResult`) and `Progress` implement `serde::Serialize`.
+(`FASTLOUD_NO_ORACLE=1`: examples are built with the test dependencies, which otherwise want the reference build.)
 
 ## Validation
 
@@ -354,8 +244,7 @@ decide the bits (D9). The real test films are not available in CI; tests that ne
 
 The Windows job builds everything static with MSVC as in [library.md](library.md#windows), with zlib, bzip2 and opus from
 the vcpkg of the image. Gates are clippy, all tests except `native::*`, the synthetic suite with
-`--backend reference`, and an external program (the example `gui_worker.rs` as a crate of its own) that runs
-without FFmpeg on the `PATH`. The `native::*` tests and the suite with `--backend native` are reported, not gating,
+`--backend reference`, and `scripts/external.py --static`, whose program runs without FFmpeg on the `PATH`. The `native::*` tests and the suite with `--backend native` are reported, not gating,
 until they have run on Windows once.
 
 ### x86_64

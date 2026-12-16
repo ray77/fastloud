@@ -1,41 +1,102 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! FastLoud — high-performance loudness normalization.
+//! FastLoud: loudness normalization of audio and video files, with the same
+//! result as FFmpeg's `loudnorm` filter, bit by bit, in a fraction of the time.
 //!
-//! Stage 1 ("reference backend"): demuxing, decoding, encoding and muxing via
-//! libav*, normalization by FFmpeg's original `loudnorm` filter through
-//! libavfilter. Every later optimized engine is validated bit-for-bit against
-//! this backend and against the ffmpeg CLI.
+//! [`normalize`] reads a file, normalizes its audio tracks and writes a new
+//! file in which everything else (video, subtitles, chapters, attachments) is
+//! copied. [`analyze`] only measures, and [`probe::probe`] lists the streams.
+//!
+//! ```no_run
+//! use fastloud::{Backend, CommonOptions, EncodeOptions, LoudnormParams};
+//! use std::path::Path;
+//!
+//! fn main() -> fastloud::Result<()> {
+//!     let params = LoudnormParams { target_i: -16.0, ..Default::default() };
+//!     let common = CommonOptions { backend: Backend::auto(), ..Default::default() };
+//!     let reports = fastloud::normalize(
+//!         Path::new("in.mkv"),
+//!         Path::new("out.mkv"),
+//!         &params,
+//!         2, // passes
+//!         &EncodeOptions::default(),
+//!         &common,
+//!         None, // progress callback
+//!     )?;
+//!     println!("{} LUFS", reports.last().unwrap().streams[0].stats.output_i);
+//!     Ok(())
+//! }
+//! ```
+//!
+//! How to build a program with this crate, with progress, cancelling and
+//! FFmpeg inside: `docs/library.md` in the repository.
+//!
+//! # Compatibility
+//!
+//! The API is everything in this documentation. Types that are returned, and
+//! all enums, are `#[non_exhaustive]`: they may gain fields and variants in
+//! any version. The options ([`CommonOptions`], [`EncodeOptions`],
+//! [`LoudnormParams`]) may as well; write them with `..Default::default()`.
+//! Numbers such as "D11" refer to `docs/decisions.md` in the repository.
+//! Public items that are hidden here are for FastLoud's own program and tests
+//! and may change at any time.
 
-pub mod av;
-pub mod bench;
-pub mod cancel;
-pub mod chain;
-pub mod error;
-pub mod graph;
-pub mod mux;
-pub mod native;
+#![warn(missing_docs)]
+
+mod cancel;
+mod error;
 mod os;
-pub mod params;
-pub mod pipeline;
+mod params;
 pub mod probe;
-pub mod progress;
+mod progress;
+mod stats;
+
+// internals, public for the command line program, its benchmarks and tests
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod av;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod bench;
+#[doc(hidden)]
+pub mod chain;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod graph;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod mux;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod native;
+#[doc(hidden)]
+pub mod pipeline;
+#[doc(hidden)]
+#[allow(missing_docs)]
 pub mod spool;
-pub mod stats;
+#[doc(hidden)]
+#[allow(missing_docs)]
 pub mod timing;
+
+// compiles the example of the guide
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/library.md")]
+mod guide {}
 
 pub use cancel::CancelToken;
 pub use chain::Backend;
 pub use error::{Error, Result};
 pub use params::{LoudnormParams, Measured};
 pub use pipeline::{
-    AddedTrack, AudioSelection, AudioTrack, CommonOptions, EncodeOptions, PassReport, PassTrace,
-    StreamResult, TrackMode, analyze, analyze_traced, normalize, render_pcm, render_pcm_traced,
-    replay_enabled,
+    AddedTrack, AudioSelection, AudioTrack, CommonOptions, EncodeOptions, PassReport, StreamResult,
+    TrackMode, analyze, normalize,
 };
+#[doc(hidden)]
+pub use pipeline::{PassTrace, analyze_traced, render_pcm, render_pcm_traced, replay_enabled};
 pub use progress::{Phase, Progress, ProgressFn};
-pub use stats::LoudnormStats;
+pub use stats::{LoudnormStats, StatsValues};
 
-/// Sets libav*'s global log level (`AV_LOG_*`).
+/// Sets how much FFmpeg writes to stderr by itself, for the whole process:
+/// 8 = fatal errors, 16 = errors, 24 = warnings, 32 = info (FFmpeg's default).
 pub fn set_av_log_level(level: i32) {
     unsafe { fastloud_ffi::av_log_set_level(level) }
 }
@@ -46,7 +107,8 @@ pub fn ffmpeg_license() -> String {
     unsafe { av::cstr_opt(fastloud_ffi::avcodec_license()) }.unwrap_or_default()
 }
 
-/// Runtime versions of the linked FFmpeg libraries.
+/// Names and runtime versions of the linked FFmpeg libraries, e.g.
+/// `("avcodec", "63.1.102")`.
 pub fn library_versions() -> Vec<(&'static str, String)> {
     let v = |x: u32| format!("{}.{}.{}", x >> 16, (x >> 8) & 0xff, x & 0xff);
     unsafe {

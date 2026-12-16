@@ -7,30 +7,45 @@ use serde::{Deserialize, Serialize};
 /// The statistics block loudnorm prints in `uninit()`. All values are the
 /// exact strings loudnorm formatted (`%.2f`), so they can be fed back into a
 /// second pass without any re-formatting.
+/// [`values`](Self::values) gives them as numbers.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct LoudnormStats {
+    /// Integrated loudness of the input, LUFS.
     pub input_i: String,
+    /// True peak of the input, dBTP.
     pub input_tp: String,
+    /// Loudness range of the input, LU.
     pub input_lra: String,
+    /// Gating threshold of the input, LUFS.
     pub input_thresh: String,
+    /// Integrated loudness of the output, LUFS.
     pub output_i: String,
+    /// True peak of the output, dBTP.
     pub output_tp: String,
+    /// Loudness range of the output, LU.
     pub output_lra: String,
+    /// Gating threshold of the output, LUFS.
     pub output_thresh: String,
+    /// `linear` (one gain for the whole stream) or `dynamic`.
     pub normalization_type: String,
+    /// What is still missing to the target loudness, LU.
     pub target_offset: String,
     /// What loudnorm's input meter produced (native backend, only when the
     /// run was asked to record it). Never part of the report; the pipeline
     /// moves it out of the statistics.
     #[serde(skip)]
+    #[doc(hidden)]
     pub trace: Option<std::sync::Arc<crate::native::loudnorm::InTrace>>,
 }
 
 impl LoudnormStats {
+    /// Reads the JSON block of FFmpeg's loudnorm (`print_format=json`).
     pub fn parse(json: &str) -> Result<Self> {
         serde_json::from_str(json).map_err(|e| Error::Stats(format!("{e}: {json:?}")))
     }
 
+    /// Whether loudnorm used one gain for the whole stream.
     pub fn is_linear(&self) -> bool {
         self.normalization_type == "linear"
     }
@@ -52,16 +67,27 @@ impl LoudnormStats {
     }
 }
 
+/// [`LoudnormStats`] as numbers.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct StatsValues {
+    /// Integrated loudness of the input, LUFS.
     pub input_i: f64,
+    /// True peak of the input, dBTP.
     pub input_tp: f64,
+    /// Loudness range of the input, LU.
     pub input_lra: f64,
+    /// Gating threshold of the input, LUFS.
     pub input_thresh: f64,
+    /// Integrated loudness of the output, LUFS.
     pub output_i: f64,
+    /// True peak of the output, dBTP.
     pub output_tp: f64,
+    /// Loudness range of the output, LU.
     pub output_lra: f64,
+    /// Gating threshold of the output, LUFS.
     pub output_thresh: f64,
+    /// What is still missing to the target loudness, LU.
     pub target_offset: f64,
 }
 

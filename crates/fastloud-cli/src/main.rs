@@ -983,17 +983,14 @@ mod tests {
 
     #[test]
     fn progress_lines() {
-        let progress = Progress {
-            fraction: 0.25,
-            phase: Phase::Processing,
-            pass: 1,
-            passes: 2,
-            track: 1,
-            tracks: 1,
-            position: 60.5,
-            duration: None,
-            elapsed: 1.5,
-        };
+        let mut progress = Progress::default();
+        progress.fraction = 0.25;
+        progress.pass = 1;
+        progress.passes = 2;
+        progress.track = 1;
+        progress.tracks = 1;
+        progress.position = 60.5;
+        progress.elapsed = 1.5;
         let line = |file| {
             serde_json::to_string(&ProgressLine {
                 kind: "progress",

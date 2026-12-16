@@ -156,6 +156,10 @@ jobs:
       - name: FFmpeg bindings are up to date
         run: cargo run -p bindings -- --check
 
+      # Own Cargo.lock, no bindgen, no submodule; example of docs/library.md.
+      - name: Library as a git dependency of another program
+        run: python3 -I scripts/external.py --git
+
       - name: Tests
         run: cargo test --release --workspace
 
@@ -286,6 +290,14 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # FFmpeg and the native engine choose their resampler kernels by CPU (D20).
+      - name: Show the CPU
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $simd = 'Avx', 'Avx2', 'Fma' | Where-Object { ([type]"System.Runtime.Intrinsics.X86.$_")::IsSupported }
+          "CPU: $((Get-CimInstance Win32_Processor)[0].Name) ($($simd -join ' '))" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+
       - name: Tests without the native engine
         run: |
           cargo test --release --workspace -- --skip native::
@@ -296,18 +308,8 @@ jobs:
           echo "Windows x86_64, reference: $(tail -n 1 synth-reference.log)" >> "$GITHUB_STEP_SUMMARY"
 
       # A program of its own that depends on the crate, as docs/library.md has it.
-      - name: External program
-        run: |
-          dir="$RUNNER_TEMP/external"
-          mkdir -p "$dir/src"
-          cp crates/fastloud/examples/gui_worker.rs "$dir/src/main.rs"
-          printf '%s\n' '[package]' 'name = "external"' 'version = "0.0.0"' 'edition = "2024"' \
-            '[dependencies]' "fastloud = { path = \"$(cygpath -m "$PWD")/crates/fastloud\" }" > "$dir/Cargo.toml"
-          cargo build --release --manifest-path "$dir/Cargo.toml" --target-dir "$dir/target"
-          # without FFmpeg and the other tools on the PATH
-          PATH=/c/Windows/System32:/usr/bin "$dir/target/release/external.exe" \
-            work/synth/multi.mkv "$(cygpath -m "$RUNNER_TEMP")/Größe 漢字.mkv"
-          ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$(cygpath -m "$RUNNER_TEMP")/Größe 漢字.mkv"
+      - name: Library as a git dependency of another program
+        run: python -I scripts/external.py --git --static "$FASTLOUD_FFMPEG_STATIC"
 
       - name: Native engine (reported, not gating yet)
         continue-on-error: true
