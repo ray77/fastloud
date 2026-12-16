@@ -255,8 +255,9 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
 
 ## D18 – Batch mode and an optional added night track (2026-12-15)
 * `fastloud batch` normalizes files and folders with one set of options into an output folder.
-  Several files run at the same time (`--jobs`, default one per four cores, to be confirmed by
-  measurement). Outputs are written under a hidden temporary name and renamed when complete; an
+  `--jobs N` runs N files at the same time; the default is one (`0` = one per four cores).
+  Measured in M14: two jobs save 22% wall time for 21% more CPU time, the trade of D13, where CPU
+  time weighs more. Outputs are written under a hidden temporary name and renamed when complete; an
   existing output is skipped, so an interrupted run resumes. No output may replace an input file
   (compared by device and inode, see D19), in line with the rule that source files are never modified.
 * `--add-track` keeps every source audio track unchanged (stream copy) and adds the normalized

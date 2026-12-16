@@ -37,8 +37,8 @@ pub struct BatchArgs {
     /// Output file extension (container), e.g. `mkv`. Default: the input's.
     #[arg(long)]
     ext: Option<String>,
-    /// Files processed at the same time. 0 = automatic (one per four cores).
-    #[arg(short = 'j', long, default_value_t = 0)]
+    /// Files processed at the same time (each already uses several cores). 0 = one per four cores.
+    #[arg(short = 'j', long, default_value_t = 1)]
     jobs: usize,
     #[command(flatten)]
     run: RunArgs,

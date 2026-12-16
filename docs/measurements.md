@@ -745,3 +745,83 @@ comparison within the run counts:
 
 −1 / −9 / −4% wall time at +9 / +2 / +4% CPU time; the calmer counter-measurement above (−4–5% for +5%)
 remains the basis of D16.
+
+## M14 – Output rule (D17), batch mode and night track (D18), safe outputs (D19) (2026-12-15/16)
+Binaries: `work/verify/fastloud-dcbce5c` (D17), `fastloud-d01b5b2` (final state with D18/D19; the
+batch default below was changed after this measurement and does not affect any output). Two new
+films with 120 s clips like the others: testmovie4 (HEVC, 2× TrueHD Atmos 7.1, 2× AC3 5.1,
+5,245.5 s) and testmovie5 (H.264, 2× DTS-HD MA 5.1, 4,091.2 s). FastLoud and the FFmpeg CLI write
+TrueHD and DTS as AC3 640 kbit/s, 7.1 downmixed to 5.1 before loudnorm (D17). Logs
+`work/verify/{synth,m14,films-final}-d01b5b2.log`, raw data `work/bench/20261215-225528-m14`.
+
+### Bit comparison
+| Check | Result |
+|---|---|
+| workspace tests (`d01b5b2`) | 125 passed, 5 ignored; clippy clean |
+| synthetic suite (`dcbce5c`, `d01b5b2`) | 141 identical, 6 XFAIL, 0 errors (each) |
+| 14 clip cases: testmovie1–5 with the default targets, extreme targets (`-24/25/-2`, `-14/5/-1` 1 pass), replay off, testmovie4 `--tracks parallel`, `--backend reference`, `FASTLOUD_THREADS=0`, single tracks, `--codec eac3 --bitrate 768k`, testmovie5 track 2 `--backend reference` | identical (`dcbce5c`, `0950995`, `d01b5b2`) |
+| testmovie5 clip with the film's flags (no default subtitle stream) | `dcbce5c`: one flag differs; `d01b5b2`: identical |
+| whole films testmovie1–4 (`dcbce5c`) | identical |
+| whole film testmovie5 | `dcbce5c`: packet data identical, one flag differs (below); `d01b5b2`: identical incl. dispositions |
+| whole films testmovie1–4 (`d01b5b2`, FastLoud only, against the stored FFmpeg packet hashes and the FFmpeg CLI's dispositions) | identical |
+
+The whole-film runs of `dcbce5c` ran five films at once next to the FFmpeg references (load up to
+97), so their times are no speed comparison: FastLoud 323 / 505 / 444 / 2,695 / 545 s for
+testmovie1–5. The `d01b5b2` whole-film runs are not timed either: the machine slept for most of
+them (power log: sleep after "Dark Wake Thermal Emergency", `caffeinate -i` did not prevent it).
+
+### Default flag of copied streams
+testmovie5 has two subtitle streams, neither marked default. The FFmpeg CLI marks the first stream
+of a media type as default when the output has at least two streams of that type and none is
+marked (`set_dispositions` in `fftools/ffmpeg_mux_init.c`; skipped with a manual `-disposition`);
+FastLoud copied the flags unchanged. The whole-film output therefore differed in the default flag
+of stream 3, with audio PCM, packet data and timestamps identical. The 120 s clips could not show
+it: they had been cut with the FFmpeg CLI, which had already set the flag. The muxer now applies the
+same rule (D19); a clip with the film's flags reproduces the difference with `dcbce5c` and passes
+with `d01b5b2`.
+
+### Batch mode and night track (D18)
+* `batch -j 2` over four clips: packet hashes of every output equal to single `normalize` runs; a
+  rerun skips the existing outputs; `--dry-run` lists them; outputs that would replace an input
+  (same path, symbolic link, hard link) are refused before anything runs.
+* `--add-track` on testmovie2 (2× AC3) and testmovie4 (TrueHD → AC3), `--tracks sequential` and
+  `parallel`: every source audio track packet-identical to the input, every added track
+  packet-identical to the track the replace mode writes; title "Night mode", not default, language
+  of its source. With `--audio all`, testmovie4 gets four added tracks (two per language).
+
+### Safe outputs and bounded buffers (D19)
+* Hard link as output: on a scratch copy the old build truncated the shared file (20 s → 6 s);
+  now refused, input unchanged, no part file left behind (test `never_writes_into_the_input`).
+* testmovie4 clip with the AC3 track cut to 30 s (120 s video): stream data identical between
+  `8ae46da` and `0950995`, decodes without errors; peak RSS 641–756 MB instead of 787–804 MB.
+* Open: one run of that file failed once with "writing packet of stream 0: Invalid argument
+  (code -22)", with the old and the new build, under heavy load; 21 later runs (4 of them in
+  parallel) passed. Cause not found.
+
+### Speed (`d01b5b2`)
+`bench.py --e2e`, median of 3 runs after 1 warm-up, 2 passes, source codec (TrueHD/DTS → AC3),
+s (CPU s). Load at start 1.9, at end 3.0:
+
+| e2e | audio | FastLoud | FFmpeg CLI | faster | less CPU |
+|---|---|---|---|---|---|
+| testmovie1 | 1× AC3 5.1 | 1.329 (5.25) | 24.36 (25.54) | 18.3× | 4.9× |
+| testmovie2 | 2× AC3 5.1 | 2.629 (10.49) | 26.21 (55.42) | 10.0× | 5.3× |
+| testmovie3 | 2× AC3 5.1 | 2.738 (10.83) | 26.17 (55.28) | 9.6× | 5.1× |
+| testmovie4 | 2× TrueHD 7.1, 2× AC3 5.1 | 9.919 (32.95) | 42.20 (173.50) | 4.3× | 5.3× |
+| testmovie5 | 2× DTS-HD MA 5.1 | 3.741 (13.19) | 25.78 (55.03) | 6.9× | 4.2× |
+
+testmovie1–3 match M13b/M13c; D17–D19 cost no measurable time. testmovie4 is the slowest: four
+tracks, two of them TrueHD 7.1 (decoding alone takes 1.03 s per 120 s and track).
+
+`fastloud batch` over the five clips (600 s of media, 11 tracks), `/usr/bin/time`, 3 runs each:
+
+| jobs | wall s | CPU s |
+|---|---|---|
+| `-j 1` | 20.34–21.07 (median 20.37) | 72.0–72.3 |
+| `-j 2` | 15.77–15.80 (15.79, −22%) | 86.8–87.3 (+21%) |
+| `-j 3` | 15.90–16.84 (16.18, −21%) | 88.2–91.0 (+23%) |
+
+`-j 1` equals the sum of the single runs (20.36 s). A third job brings nothing here: testmovie4
+alone takes 9.9 s. Two jobs trade 22% wall time for 21% more CPU time – the same trade as D13,
+where CPU time was given the greater weight; the default is therefore one job (`-j 0` = one per
+four cores).

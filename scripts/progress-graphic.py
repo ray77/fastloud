@@ -14,32 +14,39 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "img"
 
-AS_OF = "2026-12-15"
+AS_OF = "2026-12-16"
 
 # End-to-end speed-up against the FFmpeg CLI (2 passes, source codec, 120 s
 # excerpts), median wall time ratio per milestone. From M10 on, several audio
 # tracks run one after the other (D13: less CPU time, more wall time).
 MILESTONES = [
     ("M5", "baseline"),               # FFmpeg's loudnorm via libavfilter in FastLoud
-    ("M7", "optimized\nengine"),      # NEON, prefix cache, thread pipeline
-    ("M8", "meter stage\n+ replay"),
+    ("M7", "NEON\nengine"),        # NEON, prefix cache, thread pipeline
+    ("M8", "meter +\nreplay"),
     ("M9", "fewer\ncopies"),
     ("M11", "deferred\nwindows"),     # A1b, running 400 ms chains, D15
+    ("M12", "limiter\nSIMD"),         # gain ramp, peak prefilter, clamp vectorized
+    ("M14", "resampler\nsplit"),      # up-resampler on two threads (M13, D16), final state
 ]
 SERIES = [
     # name, detail, factors per milestone
-    ("testmovie1", "1 track 5.1", [25.2 / 25.6, 24.57 / 3.57, 24.48 / 2.31, 25.90 / 2.255, 25.165 / 1.855]),
-    ("testmovie2", "2 tracks 5.1", [26.7 / 26.6, 26.02 / 4.70, 26.16 / 3.78, 28.34 / 3.259, 27.168 / 3.231]),
-    ("testmovie3", "2 tracks 5.1", [27.7 / 27.3, 26.50 / 4.74, 26.01 / 3.78, 26.05 / 3.485, 26.898 / 3.389]),
+    ("testmovie1", "1 track 5.1", [25.2 / 25.6, 24.57 / 3.57, 24.48 / 2.31, 25.90 / 2.255, 25.165 / 1.855,
+                                   24.46 / 1.41, 24.356 / 1.329]),
+    ("testmovie2", "2 tracks 5.1", [26.7 / 26.6, 26.02 / 4.70, 26.16 / 3.78, 28.34 / 3.259, 27.168 / 3.231,
+                                    26.17 / 2.76, 26.207 / 2.629]),
+    ("testmovie3", "2 tracks 5.1", [27.7 / 27.3, 26.50 / 4.74, 26.01 / 3.78, 26.05 / 3.485, 26.898 / 3.389,
+                                    27.00 / 3.22, 26.169 / 2.738]),
 ]
-# M11 wall time (s), FFmpeg CLI vs FastLoud
+# M14 wall time (s), FFmpeg CLI vs FastLoud; TrueHD and DTS are written as AC3 (D17)
 WALL = [
-    ("testmovie1", "1 track 5.1", 25.165, 1.855),
-    ("testmovie2", "2 tracks 5.1", 27.168, 3.231),
-    ("testmovie3", "2 tracks 5.1", 26.898, 3.389),
+    ("testmovie1", "1× AC3 5.1", 24.356, 1.329),
+    ("testmovie2", "2× AC3 5.1", 26.207, 2.629),
+    ("testmovie3", "2× AC3 5.1", 26.169, 2.738),
+    ("testmovie4", "2× TrueHD 7.1 + 2× AC3 5.1", 42.200, 9.919),
+    ("testmovie5", "2× DTS-HD MA 5.1", 25.776, 3.741),
 ]
-# M11 CPU time, FFmpeg CLI / FastLoud: 26.4/6.47, 57.1/13.20, 56.5/13.30
-CPU_LESS = "4.1–4.3×"
+# M14 CPU time, FFmpeg CLI / FastLoud: 25.54/5.25, 55.42/10.49, 55.28/10.83, 173.50/32.95, 55.03/13.19
+CPU_LESS = "4.2–5.3×"
 # Readme §10 development order: status done / active / next / open
 STAGES = [
     ("Base program", "done"),
@@ -70,7 +77,7 @@ THEMES = {
 }
 
 FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif"
-W, H = 960, 640
+W, H = 960, 712
 
 
 def esc(s):
@@ -88,23 +95,23 @@ def render(t):
     a = o.append
     a(f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
       f'role="img" aria-labelledby="t d" font-family="{FONT}">')
-    best = max(s[2][-1] for s in SERIES)
-    lo = min(s[2][-1] for s in SERIES)
+    best = max(ff / fl for _, _, ff, fl in WALL)
+    lo = min(ff / fl for _, _, ff, fl in WALL)
     a('<title id="t">FastLoud vs. FFmpeg loudnorm: progress</title>')
     a(f'<desc id="d">End to end {fmt(lo)} to {fmt(best)} times faster than the FFmpeg CLI with '
-      f'bit-identical output; speed-up per milestone M5 to M11 and development stages.</desc>')
+      f'bit-identical output; speed-up per milestone M5 to M14 and development stages.</desc>')
     a(f'<rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="16" fill="{t["bg"]}" stroke="{t["border"]}"/>')
 
     # header
     a(f'<text x="32" y="50" font-size="24" font-weight="600" fill="{t["ink"]}">FastLoud vs. FFmpeg loudnorm</text>')
     a(f'<text x="32" y="74" font-size="13" fill="{t["ink2"]}">Progress as of {AS_OF} · Apple M1 · '
-      f'120 s excerpts of three films · 2 passes incl. re-encode · same output, bit for bit</text>')
+      f'120 s excerpts of five films · 2 passes incl. re-encode · same output, bit for bit</text>')
 
     # KPI tiles
     tiles = [
         (f"{fmt(lo)}–{fmt(best)}×", "faster end to end than the FFmpeg CLI"),
         (CPU_LESS, "less CPU time than the FFmpeg CLI"),
-        (None, "3 full films · 8 clip checks · 119 edge cases"),
+        (None, "5 full films · 15 clip checks · 141 edge cases"),
     ]
     tw = (W - 64 - 32) / 3
     for i, (val, lab) in enumerate(tiles):
@@ -121,14 +128,14 @@ def render(t):
         a(f'<text x="{x+22:.1f}" y="166" font-size="13" fill="{t["ink2"]}">{esc(lab)}</text>')
 
     # --- left: speed-up per milestone
-    px0, px1, py0, py1 = 78, 396, 238, 446
+    px0, px1, py0, py1 = 78, 396, 238, 478
     a(f'<text x="32" y="216" font-size="15" font-weight="600" fill="{t["ink"]}">Speed-up vs. FFmpeg CLI by milestone</text>')
-    ymax = 15.0
+    ymax = 20.0
     def Y(v):
         return py1 - (v / ymax) * (py1 - py0)
     def X(i):
         return px0 + i * (px1 - px0) / (len(MILESTONES) - 1)
-    for g in (0, 3, 6, 9, 12, 15):
+    for g in (0, 5, 10, 15, 20):
         y = Y(g)
         a(f'<line x1="{px0-8}" x2="{px1+8}" y1="{y:.1f}" y2="{y:.1f}" stroke="{t["grid"] if g else t["axis"]}" stroke-width="1"/>')
         a(f'<text x="{px0-16}" y="{y+4:.1f}" font-size="12" text-anchor="end" fill="{t["muted"]}">{g}×</text>')
@@ -169,28 +176,28 @@ def render(t):
         a(f'<text x="{px1+18}" y="{y+16:.1f}" font-size="11" fill="{t["ink2"]}">{name} · {esc(detail)}</text>')
 
     # --- right: wall time per excerpt
-    rx0 = 528
-    a(f'<text x="{rx0}" y="216" font-size="15" font-weight="600" fill="{t["ink"]}">Wall time per 120 s excerpt (M11)</text>')
-    bx0, bw = rx0 + 4, 300.0
-    smax = 30.0
+    rx0 = 560
+    a(f'<text x="{rx0}" y="216" font-size="15" font-weight="600" fill="{t["ink"]}">Wall time per 120 s excerpt (M14)</text>')
+    bx0, bw = rx0 + 4, 280.0
+    smax = 45.0
     for i, (name, detail, ff, fl) in enumerate(WALL):
-        gy = 246 + i * 66
+        gy = 244 + i * 58
         a(f'<text x="{bx0}" y="{gy}" font-size="12" fill="{t["ink2"]}"><tspan font-weight="600" fill="{t["ink"]}">{name}</tspan> · {esc(detail)}</text>')
         w1 = ff / smax * bw
         w2 = max(fl / smax * bw, 4)
-        a(f'<rect x="{bx0}" y="{gy+8}" width="{w1:.1f}" height="16" rx="4" fill="{t["ffmpeg"]}"/>')
-        a(f'<text x="{bx0+w1+8:.1f}" y="{gy+21}" font-size="12" fill="{t["ink2"]}">{fmt(ff)} s</text>')
-        a(f'<rect x="{bx0}" y="{gy+28}" width="{w2:.1f}" height="16" rx="4" fill="{t["s"][0]}"/>')
-        a(f'<text x="{bx0+w2+8:.1f}" y="{gy+41}" font-size="12" fill="{t["ink"]}">'
+        a(f'<rect x="{bx0}" y="{gy+8}" width="{w1:.1f}" height="14" rx="4" fill="{t["ffmpeg"]}"/>')
+        a(f'<text x="{bx0+w1+8:.1f}" y="{gy+20}" font-size="12" fill="{t["ink2"]}">{fmt(ff)} s</text>')
+        a(f'<rect x="{bx0}" y="{gy+26}" width="{w2:.1f}" height="14" rx="4" fill="{t["s"][0]}"/>')
+        a(f'<text x="{bx0+w2+8:.1f}" y="{gy+38}" font-size="12" fill="{t["ink"]}">'
           f'<tspan font-weight="600">{fmt(fl, 2)} s</tspan><tspan dx="9" fill="{t["ink2"]}">·</tspan><tspan dx="9" fill="{t["ink2"]}">{fmt(ff/fl)}× faster</tspan></text>')
-    ly = 452
+    ly = 548
     a(f'<rect x="{bx0}" y="{ly-9}" width="10" height="10" rx="2" fill="{t["ffmpeg"]}"/>')
     a(f'<text x="{bx0+16}" y="{ly}" font-size="12" fill="{t["ink2"]}">FFmpeg CLI (loudnorm)</text>')
     a(f'<rect x="{bx0+170}" y="{ly-9}" width="10" height="10" rx="2" fill="{t["s"][0]}"/>')
     a(f'<text x="{bx0+186}" y="{ly}" font-size="12" fill="{t["ink2"]}">FastLoud</text>')
 
     # --- stages
-    sy = 520
+    sy = 594
     a(f'<text x="32" y="{sy}" font-size="15" font-weight="600" fill="{t["ink"]}">Development order (Readme §10)</text>')
     leg = [("done", "done"), ("active", "in progress"), ("next", "next up"), ("open", "open")]
     lx = W - 32
@@ -230,7 +237,7 @@ def render(t):
             a(f'<text x="{x+9:.1f}" y="{y+38+j*13}" font-size="11" fill="{ink}">{esc(ln)}</text>')
 
     a(f'<text x="32" y="{H-14}" font-size="11" fill="{t["muted"]}">Medians of 3 runs after 1 warm-up; Apple M1 (4P+4E), FFmpeg 9.0.2; '
-      f'tracks one after the other from M10. Raw data and method: docs/measurements.md (M5–M11).</text>')
+      f'tracks one after the other from M10. Raw data and method: docs/measurements.md (M5–M14).</text>')
     a("</svg>")
     return "\n".join(o) + "\n"
 
