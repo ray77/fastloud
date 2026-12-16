@@ -39,12 +39,8 @@ jobs:
           # Fixed images: compiler and libm are part of the reference (D9).
           - name: macOS arm64
             os: macos-26
-            native_identical: true
-          # The native engine reproduces the arm64 build only. Here the
-          # `reference` backend is the gate and `native` is reported, not gating.
           - name: Linux x86_64
             os: ubuntu-24.04
-            native_identical: false
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,7 +76,8 @@ jobs:
           echo "$prefix/bin" >> "$GITHUB_PATH"
 
       # Keyed on the pinned commit and everything else that decides the bits.
-      # ebur128.o is the oracle of the differential tests (fastloud-cref).
+      # ebur128.o is the oracle of the differential tests (fastloud-cref);
+      # af_loudnorm.o is kept for the symbol check below.
       - name: Restore FFmpeg 9.0.2
         id: ffmpeg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -88,6 +85,7 @@ jobs:
           path: |
             work/ffmpeg/n9.0.2
             work/ffmpeg/build-n9.0.2/libavfilter/ebur128.o
+            work/ffmpeg/build-n9.0.2/libavfilter/af_loudnorm.o
           key: ffmpeg-n9.0.2-opus-${{ steps.ffmpeg.outputs.commit }}-${{ matrix.os }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
 
       - name: Build FFmpeg 9.0.2
@@ -111,6 +109,7 @@ jobs:
           path: |
             work/ffmpeg/n9.0.2
             work/ffmpeg/build-n9.0.2/libavfilter/ebur128.o
+            work/ffmpeg/build-n9.0.2/libavfilter/af_loudnorm.o
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
 
       - name: Check that the ffmpeg on PATH is 9.0.2
@@ -118,6 +117,18 @@ jobs:
           version=$(ffmpeg -version)
           echo "$version"
           [[ $version == "ffmpeg version n9.0.2 "* ]]
+
+      # clang rewrites pow(10., x) to __exp10(x) for Apple targets and keeps pow
+      # elsewhere; crates/fastloud/src/native/libm.rs calls the same function.
+      - name: Check the libm calls of the reference objects
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then want=___exp10; else want=pow; fi
+          for o in ebur128 af_loudnorm; do
+            got=$(nm -u "$FASTLOUD_FFMPEG_BUILD/libavfilter/$o.o" \
+              | grep -oE '[_a-z0-9]*(pow|exp10)[_a-z0-9]*' | sort -u | xargs)
+            echo "$o.o calls: $got"
+            [ "$got" = "$want" ]
+          done
 
       - name: Install Rust
         run: |
@@ -140,44 +151,28 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        if: matrix.native_identical
         run: cargo test --release --workspace
 
-      - name: Synthetic suite
-        if: matrix.native_identical
+      - name: Build
+        run: cargo build --release
+
+      # The pipeline around FFmpeg's own loudnorm: tells a deviation of the
+      # native engine from one of the platform.
+      - name: Synthetic suite, reference backend
+        if: runner.os == 'Linux'
         run: |
-          cargo build --release
-          python3 -I scripts/synth.py | tee synth.log
+          python3 -I scripts/synth.py --backend reference | tee synth-reference.log
+          echo "${{ matrix.name }}, reference: $(tail -n 1 synth-reference.log)" >> "$GITHUB_STEP_SUMMARY"
+
+      # On x86_64 this covers the resampler kernels of the runner's CPU (FMA3);
+      # the tests above also run the SSE and AVX kernels against FFmpeg's.
+      - name: Synthetic suite, native backend
+        run: |
+          python3 -I scripts/synth.py --backend native | tee synth.log
           echo "${{ matrix.name }}, native: $(tail -n 1 synth.log)" >> "$GITHUB_STEP_SUMMARY"
 
-      # --- platforms the native engine has not been ported to -----------------
-      - name: Tests without the native engine
-        if: ${{ !matrix.native_identical }}
-        run: |
-          cargo test --release --workspace -- --skip native::
-
-      - name: Synthetic suite, reference backend
-        if: ${{ !matrix.native_identical }}
-        run: |
-          cargo build --release
-          python3 -I scripts/synth.py --backend reference | tee synth.log
-          echo "${{ matrix.name }}, reference: $(tail -n 1 synth.log)" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Native engine (known deviation, not gating)
-        if: ${{ !matrix.native_identical }}
-        continue-on-error: true
-        run: |
-          # pow or exp10: which one the reference calls is compiler dependent (native/libm.rs)
-          nm -u work/ffmpeg/build-n9.0.2/libavfilter/ebur128.o | grep -E 'pow|exp10' || true
-          rc=0
-          cargo test --release -p fastloud --lib --no-fail-fast -- native:: > native-tests.log 2>&1 || rc=1
-          echo "${{ matrix.name }}, native tests: $(grep '^test result' native-tests.log)" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -I scripts/synth.py --backend native > synth-native.log || rc=1
-          echo "${{ matrix.name }}, native: $(tail -n 1 synth-native.log)" | tee -a "$GITHUB_STEP_SUMMARY"
-          exit $rc
-
       - name: Upload logs
-        if: failure() || !matrix.native_identical
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-${{ matrix.os }}

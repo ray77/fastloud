@@ -301,3 +301,28 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   only, so a film whose two subtitle streams were both non-default differed in that flag (audio
   PCM, packet data and timestamps were identical). The muxer now applies the same rule before
   writing the header; a clip with the flags cleared reproduces the old difference and passes now.
+
+## D20 – Native engine on x86_64: bit-identical to the x86_64 build on the same CPU (2026-12-16)
+* D9 applied to a second platform: the reference on x86_64 is FFmpeg n9.0.2 as clang builds it there
+  (`scripts/build-ffmpeg.sh`, with nasm), **on the same machine**. A single x86_64 reference does not
+  exist: libswresample picks its resampler kernels by CPU, and SSE, AVX and FMA3 give different bits.
+* Consequence: files normalized on arm64 and x86_64, or on x86_64 CPUs of different families, can differ
+  in the last bits, exactly as the output of the FFmpeg CLI does.
+* Multiply-adds of the C code go through `native::madd::Madd`: fused on arm64 (clang contracts),
+  product and sum rounded separately on x86_64 (no FMA in the baseline). Kernels that FFmpeg wrote in
+  assembly or with intrinsics state fusion explicitly instead.
+* Resampler: `native/resample/x86.rs` ports `x86/resample.asm` (common and linear, float and double; SSE,
+  AVX, FMA3), chosen from `av_get_cpu_flags()` like `swri_resample_dsp_x86_init`. Each kernel exists as a
+  scalar model and with `std::arch` intrinsics. FMA4 (AMD Bulldozer family, float only) has the scalar
+  model only and could not be compared with FFmpeg.
+* The assembly loads whole vectors and so reads up to 7 samples behind the filter window. The port
+  reproduces that, with `padless = 7` and the memory layout of the input buffer: in linear mode with a
+  filter length that is not a multiple of the vector length, the last filter row multiplies those samples
+  with a tap that is not zero (e.g. 96000 → 48001 Hz). Only behind the last channel's buffer, where FFmpeg
+  reads unrelated heap memory, does the port read zeros.
+* NaN: compared bit for bit with FFmpeg on x86_64 too, as on arm64. Which of two NaN operands survives
+  depends on their order, which LLVM may swap, so the additions and FMAs of the kernels are inline asm
+  with fixed operands (as for the last addition of the NEON double kernel). Only the kernel tests against
+  the scalar models accept any NaN for a NaN.
+* libm: `pow(10., x)` is `__exp10(x)` on Apple targets and stays `pow` elsewhere; the port calls the same.
+  CI checks the symbols of the reference objects.
