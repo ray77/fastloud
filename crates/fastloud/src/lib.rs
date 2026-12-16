@@ -39,6 +39,12 @@ pub fn set_av_log_level(level: i32) {
     unsafe { fastloud_ffi::av_log_set_level(level) }
 }
 
+/// License of the linked FFmpeg libraries, as their build configuration makes
+/// it, e.g. `LGPL version 2.1 or later`; packaged builds are often GPL.
+pub fn ffmpeg_license() -> String {
+    unsafe { av::cstr_opt(fastloud_ffi::avcodec_license()) }.unwrap_or_default()
+}
+
 /// Runtime versions of the linked FFmpeg libraries.
 pub fn library_versions() -> Vec<(&'static str, String)> {
     let v = |x: u32| format!("{}.{}.{}", x >> 16, (x >> 8) & 0xff, x & 0xff);

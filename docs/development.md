@@ -29,6 +29,74 @@ cargo build --release
 
 Own FFmpeg instead of system FFmpeg: `PKG_CONFIG_PATH=/path/to/ffmpeg/lib/pkgconfig cargo build --release`.
 
+## Self-contained build (macOS arm64)
+
+By default `fastloud` loads FFmpeg's shared libraries from where they were at build time, e.g. from Homebrew.
+A program that also runs on a Mac without them contains a static FFmpeg instead (D22):
+
+```bash
+STATIC=1 scripts/build-ffmpeg.sh      # about 2.5 minutes; installs to work/ffmpeg/n9.0.2-static
+FASTLOUD_FFMPEG_STATIC="$PWD/work/ffmpeg/n9.0.2-static" cargo build --release
+otool -L target/release/fastloud      # only /usr/lib and /System
+target/release/fastloud devices       # "FFmpeg license: LGPL version 2.1 or later"
+```
+
+* This FFmpeg is the pinned source, built with the same compiler settings as the reference (clang, `-Os`, D9), plus
+  zlib, bzip2 (both part of macOS) and libopus, and without any GPL part. The output is the same as with the
+  shared libraries, with one exception: encoders from other external libraries are missing. That concerns
+  **MP3** tracks: without LAME they are written as AC3 at 640 kbit/s (the fallback of D17, with a warning), while
+  Homebrew's FFmpeg keeps them MP3. Network protocols are missing, too.
+* Needed for building only: the submodule `third_party/FFmpeg`, opus with `libopus.a` (Homebrew's `opus` has it) and
+  pkg-config.
+* `FASTLOUD_FFMPEG_STATIC` is an absolute path. Unset it, and the next build is the normal one again.
+  `PKG_CONFIG_ALL_STATIC=1` with `PKG_CONFIG_PATH` on the static FFmpeg works as well, but applies to every crate
+  in the build that uses pkg-config, and with another FFmpeg on the path it fails when linking.
+* **Oldest macOS:** FFmpeg is built for macOS 11.0 (`MACOSX_DEPLOYMENT_TARGET`), as Rust does by default.
+  `libopus.a` is taken from the installed package, and Homebrew builds that for the macOS it is installed on.
+  The linker warns "was built for newer 'macOS' version", and the program is only safe to use from that version on,
+  although its header says 11.0. For older systems build opus yourself with the same
+  `MACOSX_DEPLOYMENT_TARGET` and pass its prefix as `OPUS_PREFIX`.
+* The scripts in [Validation](#validation) take the static program with `--fastloud PATH`; they still need an `ffmpeg` with
+  libopus on the `PATH` to compare with. `cargo test` runs with the switch, too.
+* Not covered: Intel Macs, Linux, Windows, code signing and notarization.
+
+### What a release has to contain
+
+Facts for the user to check, not legal advice. FastLoud and this FFmpeg are under the LGPL 2.1 or later; the engine is in
+part a port of FFmpeg code, so FastLoud's own licence cannot simply be changed for a program that uses it.
+
+With every binary:
+
+| Item | Where it comes from |
+|---|---|
+| Notice that the program uses FastLoud and FFmpeg, both under the LGPL 2.1 or later, and that FastLoud modifies FFmpeg code (port to Rust); if the program shows copyright notices while running, FFmpeg's and FastLoud's belong there too | to be written |
+| Text of the LGPL 2.1 | `LICENSE`, `third_party/FFmpeg/COPYING.LGPLv2.1` |
+| Copyright notice and licence of opus (BSD, 3 clauses) | `COPYING` of the opus package |
+| MIT notice of libebur128 (Jan Kokemüller) | head of `third_party/FFmpeg/libavfilter/ebur128.c` |
+| Credit to the Independent JPEG Group: FFmpeg contains files from libjpeg, which asks for it when only executables are distributed | `third_party/FFmpeg/LICENSE.md`, head of `libavcodec/jrevdct.c` |
+| Licences of the Rust crates and the Rust standard library (all MIT, Apache 2.0 or similar) | `cargo tree -e normal -f '{p} {l}'`; tools such as `cargo-about` collect the texts |
+| The complete source that belongs to the binary: FastLoud at the released commit, FFmpeg n9.0.2, and `scripts/build-ffmpeg.sh` with the configure options; next to the download or, under the terms of the LGPL, as a written offer | this repository with its submodule; a link to FFmpeg's site alone is not enough, host the source yourself |
+
+A program that is itself under the LGPL or GPL with published source needs nothing more. For a **closed-source program**,
+e.g. a GUI, section 6 of the LGPL 2.1 adds two things:
+
+* Its licence terms must allow users to modify the program for their own use and to reverse engineer it for
+  debugging such modifications.
+* Users must be able to replace the LGPL parts (FFmpeg *and* FastLoud) with a modified version. The ways to get there:
+
+| Way | What it means |
+|---|---|
+| Start `fastloud` as a separate program | The simplest separation: ship the self-contained CLI inside the app bundle and follow it with `--progress json`. Users can replace that file. The items above are still needed for the CLI |
+| Link everything statically | Also publish the program's own object files and the linker command, so that users can link it again: `cargo rustc --release -- -C save-temps --print link-args` yields both. Rust has no stable ABI, so this only works with the same compiler version and an unchanged interface of `fastloud`. Relinking this way has not been tried |
+| FFmpeg as shared libraries in the app bundle | Needs an LGPL build: Homebrew's FFmpeg is under the GPL 3 (`fastloud devices` shows it), which does not fit a closed-source program. Covers FFmpeg only: the crate `fastloud` is linked statically into a Rust program in any case |
+
+Not decided by the list: code signing can get in the way of replacing a part, and app stores have terms of
+their own. Patents on codecs (e.g. AC3, E-AC3, AAC) are a separate subject that depends on the country.
+
+Binaries contain paths of the machine they were built on, including the user name: from FFmpeg's `--prefix` and
+from Rust's messages. Check with `strings -a target/release/fastloud | grep /Users/`, and build releases under a
+neutral path or on a CI runner.
+
 ## Layout
 
 ```
@@ -151,6 +219,17 @@ PKG_CONFIG_PATH = "/path/to/ffmpeg/lib/pkgconfig"
 
 Built like this, the program loads FFmpeg's shared libraries from where they were at build time. FastLoud's
 output is only checked against FFmpeg 9.0.2 (D2).
+
+For a program that brings its FFmpeg along, build the static one as described in
+[Self-contained build](#self-contained-build-macos-arm64) and set instead:
+
+```toml
+[env]
+FASTLOUD_FFMPEG_STATIC = "/path/to/FastLoud/work/ffmpeg/n9.0.2-static"
+```
+
+Nothing else changes: FFmpeg, opus and the system frameworks reach the linker through the crate. What has to
+accompany such a program is listed under [What a release has to contain](#what-a-release-has-to-contain).
 
 ### Running
 

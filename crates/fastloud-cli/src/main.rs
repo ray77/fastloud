@@ -930,6 +930,7 @@ fn cmd_devices(json: bool) -> Result<()> {
         let j = serde_json::json!({
             "arch": std::env::consts::ARCH, "os": std::env::consts::OS, "logical_cpus": cores,
             "backends": [{"name": "reference", "kind": "cpu", "available": true, "strict": true}],
+            "ffmpeg_license": fastloud::ffmpeg_license(),
             "libraries": libs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<std::collections::BTreeMap<_,_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&j)?);
@@ -946,6 +947,7 @@ fn cmd_devices(json: bool) -> Result<()> {
         for (k, v) in libs {
             println!("lib{k} {v}");
         }
+        println!("FFmpeg license: {}", fastloud::ffmpeg_license());
     }
     Ok(())
 }
