@@ -15,6 +15,7 @@
 //! latency of the sequential chains.
 
 /// One vector of channels, see the module comment.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // read by the NEON kernels only
 #[derive(Clone, Copy, Debug)]
 pub struct Group {
     pub c: usize,
@@ -130,6 +131,7 @@ pub fn accumulate_squares_scalar(
 
 /// Filter lane group: channels `c` (and `c + 1` when `pair`) with the filter
 /// state indices `ci` of the used lanes.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // read by the NEON kernels only
 #[derive(Clone, Copy, Debug)]
 pub struct FGroup {
     pub c: usize,
