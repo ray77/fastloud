@@ -166,6 +166,14 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # FFmpeg and the native engine choose their resampler kernels by CPU (D20).
+      - name: Show the CPU
+        if: runner.os == 'Linux'
+        run: |
+          model=$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2 | xargs)
+          simd=$(grep -m1 '^flags' /proc/cpuinfo | grep -owE 'avx|avx2|fma|fma4' | xargs || true)
+          echo "CPU: $model (${simd:-no AVX})" | tee -a "$GITHUB_STEP_SUMMARY"
+
       # The pipeline around FFmpeg's own loudnorm: tells a deviation of the
       # native engine from one of the platform.
       - name: Synthetic suite, reference backend
