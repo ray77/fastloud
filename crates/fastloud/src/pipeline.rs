@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! Media pipeline (reference backend).
+//! Media pipeline.
 //!
 //! ```text
 //!               +--> audio worker (decode -> loudnorm -> encode) --+
@@ -339,8 +339,8 @@ pub struct CommonOptions {
     pub audio: AudioSelection,
     /// Several selected audio streams: one after the other or all at once.
     pub tracks: TrackMode,
-    /// Which loudnorm implementation runs. Use [`Backend::auto`]; the default
-    /// is the slow [`Backend::Reference`].
+    /// Which loudnorm implementation runs (default: FastLoud's own engine,
+    /// [`Backend::Native`]).
     pub backend: Backend,
     /// Compute SHA-256 over the PCM handed to the encoder / sink.
     pub hash_pcm: bool,

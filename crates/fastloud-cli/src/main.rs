@@ -222,9 +222,7 @@ struct RunArgs {
 impl RunArgs {
     fn check_strict(&self) -> Result<()> {
         if !self.strict {
-            bail!(
-                "non-strict mode is not available yet (stage 1 provides only the bit-exact reference backend)"
-            );
+            bail!("non-strict mode is not available yet (both backends are bit-exact)");
         }
         Ok(())
     }
@@ -933,9 +931,15 @@ fn cmd_devices(json: bool) -> Result<()> {
         .unwrap_or(1);
     let libs = fastloud::library_versions();
     if json {
+        let backends = [Backend::Native, Backend::Reference].map(|b| {
+            serde_json::json!({
+                "name": b.name(), "kind": "cpu", "available": true, "strict": true,
+                "default": b == Backend::auto(),
+            })
+        });
         let j = serde_json::json!({
             "arch": std::env::consts::ARCH, "os": std::env::consts::OS, "logical_cpus": cores,
-            "backends": [{"name": "reference", "kind": "cpu", "available": true, "strict": true}],
+            "backends": backends,
             "ffmpeg_license": fastloud::ffmpeg_license(),
             "libraries": libs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<std::collections::BTreeMap<_,_>>(),
         });
@@ -948,7 +952,7 @@ fn cmd_devices(json: bool) -> Result<()> {
             cores
         );
         println!(
-            "backends: reference (libavfilter loudnorm, bit-exact)  [GPU backends: not implemented yet]"
+            "backends: native (default), reference (libavfilter loudnorm); both bit-exact  [GPU backends: not implemented yet]"
         );
         for (k, v) in libs {
             println!("lib{k} {v}");

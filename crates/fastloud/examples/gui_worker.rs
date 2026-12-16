@@ -10,8 +10,7 @@
 //! what a GUI would keep in its state.
 
 use fastloud::{
-    Backend, CancelToken, CommonOptions, EncodeOptions, Error, LoudnormParams, PassReport, Phase,
-    Progress,
+    CancelToken, CommonOptions, EncodeOptions, Error, LoudnormParams, PassReport, Phase, Progress,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -38,8 +37,6 @@ impl Job {
         let (tx, events) = channel();
         let cancel = CancelToken::new();
         let common = CommonOptions {
-            // The default backend is FFmpeg's own loudnorm, which is slow.
-            backend: Backend::auto(),
             cancel: cancel.clone(),
             ..Default::default()
         };

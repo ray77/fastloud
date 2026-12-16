@@ -105,7 +105,7 @@ fastloud analyze input.mkv --lufs -16 --json
 fastloud probe input.mkv
 fastloud devices
 fastloud pcm input.mkv out.f64 --audio 0 --format f64le --sample-rate 48000 --two-pass   # validation
-fastloud input.mkv output.mkv --backend native          # own engine instead of libavfilter loudnorm
+fastloud input.mkv output.mkv --backend reference       # FFmpeg's own loudnorm instead of the own engine (slow)
 ```
 
 Backends (`--backend`, for `normalize`, `analyze`, `pcm`, `benchmark`): `reference` = FFmpeg's loudnorm
@@ -211,7 +211,7 @@ ffmpeg -i IN -map 0:a:0 -af loudnorm=... -ar 48000 -c:a pcm_f64le -f f64le b.raw
 pcmdiff a.raw b.raw --format f64le --channels 6 --rate 48000 --show 10
 ```
 
-With `--backend native` (or `--fastloud BIN`) both scripts check the own engine.
+Both scripts check the own engine (`auto`) unless `--backend reference` is given; `--fastloud BIN` selects another binary.
 
 Differential tests of the ports against the compiled C code (they need the reference build from
 `scripts/build-ffmpeg.sh`). If it is missing, the build of `fastloud-cref` aborts, so that no test

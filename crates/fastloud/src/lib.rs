@@ -7,19 +7,18 @@
 //! copied. [`analyze`] only measures, and [`probe::probe`] lists the streams.
 //!
 //! ```no_run
-//! use fastloud::{Backend, CommonOptions, EncodeOptions, LoudnormParams};
+//! use fastloud::{CommonOptions, EncodeOptions, LoudnormParams};
 //! use std::path::Path;
 //!
 //! fn main() -> fastloud::Result<()> {
 //!     let params = LoudnormParams { target_i: -16.0, ..Default::default() };
-//!     let common = CommonOptions { backend: Backend::auto(), ..Default::default() };
 //!     let reports = fastloud::normalize(
 //!         Path::new("in.mkv"),
 //!         Path::new("out.mkv"),
 //!         &params,
 //!         2, // passes
 //!         &EncodeOptions::default(),
-//!         &common,
+//!         &CommonOptions::default(),
 //!         None, // progress callback
 //!     )?;
 //!     println!("{} LUFS", reports.last().unwrap().streams[0].stats.output_i);

@@ -44,10 +44,11 @@ mod pipe;
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Backend {
-    /// libavfilter's loudnorm (FFmpeg itself).
-    #[default]
+    /// libavfilter's loudnorm (FFmpeg itself), many times slower: for
+    /// comparing.
     Reference,
     /// FastLoud's own engine (bit-identical port).
+    #[default]
     Native,
     /// Native loudnorm with FFmpeg's compiled ebur128 (feature `cref`, for
     /// diagnosis in FastLoud's repository only).
@@ -58,8 +59,10 @@ pub enum Backend {
 
 impl Backend {
     /// The fastest backend whose output is bit-identical to FFmpeg's
-    /// loudnorm (D11): what the CLI runs with `--backend auto`. Programs
-    /// should use this; `Backend::default()` is the much slower reference.
+    /// loudnorm on this computer: what the CLI runs with `--backend auto`.
+    /// That is the same as `Backend::default()` on every supported platform.
+    /// The two would only differ if a later version had a backend that not
+    /// every computer can run (D27).
     pub fn auto() -> Self {
         Backend::Native
     }
@@ -1410,8 +1413,9 @@ mod tests {
         }
         assert_eq!(Backend::parse("auto").unwrap(), Backend::auto());
         assert!(Backend::parse("fast").is_err());
-        // the library default stays the reference (D11)
-        assert_eq!(Backend::default(), Backend::Reference);
+        assert_eq!(Backend::default(), Backend::Native);
+        // the documentation says that programs need not choose (D27)
+        assert_eq!(Backend::default(), Backend::auto());
     }
 
     #[test]

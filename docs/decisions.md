@@ -133,7 +133,7 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
 * **Addendum 2026-12-14:** After stage 5 `native` is identical on excerpts, suite and all three
   films and 7.3× (chain) or 5.5–6.9× (e2e against FFmpeg) faster (M7). The CLI therefore picks `native` with `auto`
   (default); `reference` remains selectable. The library (`Backend::default()`) stays
-  `Reference` until its own selection logic (stage 9) decides there.
+  `Reference` until its own selection logic (stage 9) decides there (superseded by D27).
 * `native-cref` (Cargo feature `cref`) is diagnostics only: Rust loudnorm on top of FFmpeg's compiled
   ebur128, conversion through libavfilter. With it, integration errors can be separated from port errors.
 
@@ -352,7 +352,7 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
 * A rerun without replay (D12) starts at the fraction the failed attempt had reached and spreads the rest of
   that run's share over the whole rerun. It neither goes back nor stands still, it only gets slower.
 * `Backend::auto()` holds the choice the CLI made by itself so far. `Backend::default()` stays
-  `Reference` (D11); changing it is up to the project owner.
+  `Reference` (D11); changing it is up to the project owner (superseded by D27).
 * CLI: `--progress json` writes JSON lines to stderr, so stdout keeps the report of `--json` alone. An
   own file descriptor or file would keep messages and progress apart, but is harder to set up for the
   starting program than skipping lines without `{`.
@@ -437,3 +437,21 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   check comes before the first pass, so that it costs nobody a finished run.
 * Result on Windows Server 2025 in CI: both backends are bit-identical to the `ffmpeg` program of the same build (141 PASS,
   6 XFAIL, 0 MISMATCH each), so the suite with `--backend native` is a gate there, as on the other platforms.
+
+## D27 – The library runs the native engine by default (2026-12-16)
+* `Backend::default()` is `Native`, decided by the project owner. This replaces the last point of the addendum of 2026-12-14 in D11 and
+  the point about `Backend::default()` in D21. The reason to wait is gone: the native engine is bit-identical to FFmpeg 9.0.2
+  in the synthetic suite on macOS arm64, Linux x86_64 and Windows x86_64 (141 PASS, 6 XFAIL, 0 MISMATCH each; D20, D26),
+  and whoever did not read the guide got an engine that is many times slower, for the same result.
+* `Backend::Reference` stays selectable, in the library and with `--backend reference`: to compare with, and to tell a deviation
+  of the engine from one of the platform.
+* `Backend::auto()` now returns the same as `Backend::default()`, and a test keeps it that way. It stays for two reasons: programs
+  and `--backend auto` use it, and it is the place for a choice at run time, should a backend ever run only on some
+  computers (a GPU, D14). Programs need not call it, and the guide no longer does.
+* Nothing compares the native engine with itself because of this. The differential tests call FFmpeg's compiled code directly
+  (`LoudnormGraph`, `fastloud-cref`), `scripts/ffref.py` compares with the `ffmpeg` program, the CLI always sets the backend, and the
+  tests of the pipeline name the one they mean.
+* Checked by changing a copy of the native engine on purpose. One constant off in the last digit makes the tests fail: 22 for the loudness
+  measurement (`ebur128`), 8 for the gain (`loudnorm`), 16 for the resampler; unchanged, all 157 pass. `scripts/synth.py` does not see such
+  a change, because rounding to the encoder's 32-bit input hides it. With 0.0001 LU it reports 31 MISMATCH in 44 runs with
+  `native` and with `auto`, and none with `reference`.

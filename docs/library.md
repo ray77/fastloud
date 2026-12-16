@@ -60,8 +60,7 @@ channel, as a program with a window needs it; pressing Enter cancels.
 
 ```rust,no_run
 use fastloud::{
-    Backend, CancelToken, CommonOptions, EncodeOptions, Error, LoudnormParams, PassReport, Phase,
-    Progress,
+    CancelToken, CommonOptions, EncodeOptions, Error, LoudnormParams, PassReport, Phase, Progress,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -91,7 +90,6 @@ fn main() -> ExitCode {
     };
     let cancel = CancelToken::new();
     let common = CommonOptions {
-        backend: Backend::auto(), // not the default, which is slow
         cancel: cancel.clone(),
         ..Default::default()
     };
@@ -183,7 +181,7 @@ Fields that are left out get their default through `..Default::default()`. Alway
 
 | `CommonOptions` | Default | Meaning |
 |---|---|---|
-| `backend` | `Reference` | **Set it to `Backend::auto()`.** `Reference` is FFmpeg's own loudnorm, many times slower |
+| `backend` | `Native` | `Native` is FastLoud's own engine. `Reference` is FFmpeg's own loudnorm with the same result, many times slower, to compare with. `Backend::auto()` is the fastest one on the computer at hand, so far always `Native` |
 | `audio` | all | Which audio tracks: `AudioSelection::All`, `Indices(vec![0])`, or `Tracks` by language |
 | `tracks` | `Sequential` | Several tracks one after the other, or `Parallel` |
 | `cancel` | new token | Keep a clone to stop the run |
@@ -357,7 +355,7 @@ What `cargo doc` does not show is internal.
 | `FASTLOUD_FFMPEG_STATIC: … does not exist` | The path is not absolute, or not a static build |
 | `cannot replace …` (Windows) | The file is read-only, or another program, e.g. a player, has it open |
 | `Library not loaded` (macOS), `cannot open shared object file` (Linux) when starting | The shared libraries are no longer where they were; build again, use `LD_LIBRARY_PATH`, or put FFmpeg inside |
-| Very slow | Debug build without `opt-level`, or `backend` not set to `Backend::auto()` |
+| Very slow | Debug build without `opt-level`, or `backend` set to `Reference` |
 
 ## Giving a binary to others
 
