@@ -252,7 +252,9 @@ fastloud devices
 
 Other programs can follow a run with `--progress json` (one JSON object per line on stderr), and Rust
 programs can use the library directly, with progress callback and cancelling:
-[`docs/development.md`](docs/development.md#using-fastloud-from-a-rust-gui).
+[`docs/development.md`](docs/development.md#using-fastloud-from-a-rust-gui). On macOS arm64 both can be built with FFmpeg
+inside, so that they run without an installed FFmpeg:
+[self-contained build](docs/development.md#self-contained-build-macos-arm64).
 
 Implement automatic hardware detection, backend selection, progress display and machine-readable JSON output.
 

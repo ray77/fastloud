@@ -356,3 +356,27 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
 * CLI: `--progress json` writes JSON lines to stderr, so stdout keeps the report of `--json` alone. An
   own file descriptor or file would keep messages and progress apart, but is harder to set up for the
   starting program than skipping lines without `{`.
+
+## D22 – Self-contained build with a static FFmpeg (2026-12-16)
+* `STATIC=1 scripts/build-ffmpeg.sh` builds n9.0.2 as static libraries with the settings that decide the
+  bits (clang, `-Os`, D9). Everything optional stays off (`--disable-autodetect`) except:
+  * libopus: the rule "codec stays the source codec" (D5) needs it for Opus tracks; FFmpeg's own Opus encoder is experimental.
+  * zlib and bzip2: Matroska tracks, mostly subtitles, can be stored compressed with either. Without
+    them the demuxer cannot unpack such tracks. Both come with macOS.
+* Left out: LAME, so an MP3 track becomes AC3 at 640 kbit/s (D17) instead of staying MP3. LAME is LGPL and could be added
+  like libopus; that is up to the project owner.
+* No `--enable-gpl`, `--enable-version3` or `--enable-nonfree`; the script stops unless configure itself
+  reports "LGPL version 2.1 or later". `fastloud devices` shows this for the linked FFmpeg (Homebrew's is "GPL version 3 or later").
+* The switch is `FASTLOUD_FFMPEG_STATIC=<prefix>`, read by the build script of `fastloud-ffi`.
+  `PKG_CONFIG_ALL_STATIC=1` was tried first and works with `PKG_CONFIG_PATH` on the static FFmpeg. But it switches every
+  crate of a program that uses pkg-config, and without the right path it fails with linker errors, or links
+  shared libraries where no archive exists. The own switch searches only the given prefix and fails with a clear message. A
+  Cargo feature was not used: features add up over all crates of a program and cannot carry a path.
+* The static FFmpeg is not built by Cargo. That would add minutes and more tools to every fresh build, for a
+  result that changes only with the pinned version.
+* The default build stays dynamic.
+* Checked on macOS arm64: the CLI and an external program with a path dependency on `fastloud` link only
+  `/usr/lib` and `/System`, and both normalize with `/opt/homebrew` and `/usr/local` blocked (`sandbox-exec`); the dynamic
+  CLI fails there. `scripts/synth.py` against the ffmpeg 9.0.2 CLI gives 141 PASS, 6 XFAIL and 0 MISMATCH for the static and
+  for the dynamic program, `scripts/passthrough.py` passes with both. Wall and CPU time are the same within 1.5 % (medians of 9
+  and 21 runs on two clips, on a busy machine).
