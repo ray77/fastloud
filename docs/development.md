@@ -167,10 +167,14 @@ What differs between the two references:
 | `resample_common`, double | 2 chains, fused | SSE2 2 lanes; AVX and FMA3 4 lanes folded to 2; fused only with FMA3 |
 | `resample_linear` | one chain per filter row, interpolated in double | same lanes as above, interpolated per lane in the sample type before the horizontal sum |
 | Samples behind the filter window | not read | read up to the next full vector (`padless = 7`), in linear mode partly with a tap that is not zero |
-| `pow(10, x)` | `__exp10` (clang for Apple targets) | macOS: the same; Linux: `pow` (clang 21 checked by cross-compiling) |
+| `pow(10, x)` | `__exp10` (clang for Apple targets) | macOS: the same; Linux: `pow` (checked in CI, clang 18) |
 
-Not checked: a physical x86_64 CPU and Linux (glibc). The first CI run on Linux covers both. FMA4 (AMD
-Bulldozer family) is implemented after the assembly but cannot be compared without such a CPU.
+Linux (glibc) without emulation is covered by CI: in the first run (2026-12-16, Ubuntu 24.04, FFmpeg built
+with clang 18) all tests passed, and the suite had 141 PASS, 6 XFAIL and 0 MISMATCH with both backends. The job
+prints the CPU of the runner, because the kernel family depends on it.
+
+Not checked: FFmpeg builds of Linux distributions (other compilers and options), and FMA4 (AMD Bulldozer
+family), which is implemented after the assembly but cannot be compared without such a CPU.
 
 To repeat the check (needs `nasm`, and an x86_64 libopus for the Opus case):
 
