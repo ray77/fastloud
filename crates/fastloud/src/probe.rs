@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! `fastloud probe`: container and stream overview.
+//! What is in a file: container, streams, languages.
 
 use crate::av::{self, InputFile, cstr_opt};
 use crate::error::Result;
@@ -8,36 +8,61 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// One stream of a file. Fields that do not apply or are unknown are `None`.
 #[derive(Debug, Serialize)]
+#[non_exhaustive]
 pub struct StreamInfo {
+    /// Index among all streams of the file.
     pub index: usize,
+    /// `video`, `audio`, `subtitle`, `attachment`, ...
     pub kind: &'static str,
+    /// FFmpeg's name of the codec, e.g. `eac3`.
     pub codec: String,
+    /// Bit rate in bit/s as the file states it.
     pub bit_rate: Option<i64>,
+    /// Sample rate, Hz.
     pub sample_rate: Option<i32>,
+    /// Number of audio channels.
     pub channels: Option<usize>,
+    /// Channel layout, e.g. `5.1(side)`.
     pub channel_layout: Option<String>,
+    /// FFmpeg's name of the sample format, e.g. `fltp`.
     pub sample_format: Option<String>,
+    /// Width of the picture in pixels.
     pub width: Option<i32>,
+    /// Height of the picture in pixels.
     pub height: Option<i32>,
+    /// Language tag, e.g. `ger`.
     pub language: Option<String>,
+    /// Title tag.
     pub title: Option<String>,
+    /// Marked as default.
     pub default: bool,
+    /// Marked as forced.
     pub forced: bool,
     /// Object-based audio (Atmos/DTS:X) cannot survive re-encoding.
     pub object_audio_warning: Option<String>,
 }
 
+/// Overview of a file.
 #[derive(Debug, Serialize)]
+#[non_exhaustive]
 pub struct MediaInfo {
+    /// FFmpeg's name of the container, e.g. `matroska,webm`.
     pub format: String,
+    /// Duration in seconds.
     pub duration: Option<f64>,
+    /// Bit rate of the whole file in bit/s.
     pub bit_rate: Option<i64>,
+    /// Number of chapters.
     pub chapters: usize,
+    /// Tags of the container.
     pub metadata: BTreeMap<String, String>,
+    /// All streams in the order of the file.
     pub streams: Vec<StreamInfo>,
 }
 
+/// Opens a file and lists what is in it, without decoding it.
 pub fn probe(path: &Path) -> Result<MediaInfo> {
     let input = InputFile::open(path)?;
     let mut streams = Vec::new();

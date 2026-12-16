@@ -10,9 +10,13 @@ use serde::{Deserialize, Serialize};
 /// back verbatim, and FastLoud must do the same to stay bit-identical.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Measured {
+    /// Integrated loudness, LUFS.
     pub i: String,
+    /// Loudness range, LU.
     pub lra: String,
+    /// True peak, dBTP.
     pub tp: String,
+    /// Gating threshold, LUFS.
     pub thresh: String,
     /// `target_offset` of the analysis pass, used as `offset`.
     pub offset: String,
@@ -46,6 +50,7 @@ impl Measured {
     }
 }
 
+/// What to normalize to. The defaults are those of FFmpeg's filter.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LoudnormParams {
     /// Integrated loudness target in LUFS (`I`, -70..-5, default -24).
@@ -54,7 +59,8 @@ pub struct LoudnormParams {
     pub target_lra: f64,
     /// Maximum true peak in dBTP (`TP`, -9..0, default -2).
     pub target_tp: f64,
-    /// Values from an analysis pass (two-pass mode).
+    /// Values from an analysis pass. Leave it `None` for
+    /// [`normalize`](crate::normalize), which measures by itself.
     pub measured: Option<Measured>,
     /// Explicit `offset` (only used without `measured`).
     pub offset: Option<f64>,
@@ -79,6 +85,7 @@ impl Default for LoudnormParams {
 }
 
 impl LoudnormParams {
+    /// Checks the ranges; every function that takes parameters does this first.
     pub fn validate(&self) -> crate::Result<()> {
         let range = |name: &str, v: f64, lo: f64, hi: f64| {
             if !(lo..=hi).contains(&v) {

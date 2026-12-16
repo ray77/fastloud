@@ -69,9 +69,12 @@ const PRE_HEADER_MAX_BYTES: usize = 1 << 30;
 /// Which audio streams to process (indices count audio streams only, like
 /// `-map 0:a:N`).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub enum AudioSelection {
+    /// Every audio stream.
     #[default]
     All,
+    /// These streams, e.g. `vec![0]` for the first one.
     Indices(Vec<usize>),
     /// One stream per entry, found in each file by its properties.
     Tracks(Vec<AudioTrack>),
@@ -79,6 +82,7 @@ pub enum AudioSelection {
 
 /// One audio stream of an [`AudioSelection`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AudioTrack {
     /// `a:N`
     Index(usize),
@@ -306,6 +310,7 @@ impl std::fmt::Display for AudioSelection {
 /// How several selected audio streams are processed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum TrackMode {
     /// One stream after the other (less CPU time; the default).
     #[default]
@@ -315,6 +320,7 @@ pub enum TrackMode {
 }
 
 impl TrackMode {
+    /// `sequential` or `parallel`.
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "sequential" => Ok(TrackMode::Sequential),
@@ -324,13 +330,16 @@ impl TrackMode {
     }
 }
 
-/// Settings shared by all passes.
+/// Settings of a run that do not concern the sound or the output format.
+/// Write it with `..Default::default()`: fields may be added.
 #[derive(Clone, Debug, Default)]
 pub struct CommonOptions {
+    /// Which audio streams to normalize (default: all).
     pub audio: AudioSelection,
     /// Several selected audio streams: one after the other or all at once.
     pub tracks: TrackMode,
-    /// Which loudnorm implementation runs.
+    /// Which loudnorm implementation runs. Use [`Backend::auto`]; the default
+    /// is the slow [`Backend::Reference`].
     pub backend: Backend,
     /// Compute SHA-256 over the PCM handed to the encoder / sink.
     pub hash_pcm: bool,
@@ -406,7 +415,9 @@ enum FrameCheck {
     },
 }
 
+/// What one pass found and did for one audio stream.
 #[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
 pub struct StreamResult {
     /// Absolute input stream index.
     pub input_index: usize,
@@ -414,19 +425,30 @@ pub struct StreamResult {
     pub audio_index: usize,
     /// Output stream index (normalize only).
     pub output_index: Option<usize>,
+    /// Name of FFmpeg's decoder.
     pub decoder: String,
+    /// Channel layout of the source, e.g. `5.1(side)`.
     pub input_layout: String,
+    /// Sample rate of the source, Hz.
     pub input_sample_rate: i32,
     /// Layout the stream was mixed down to before loudnorm (D17).
     pub downmix: Option<String>,
+    /// Loudness before and after.
     pub stats: LoudnormStats,
+    /// Samples per channel that were decoded.
     pub samples_in: u64,
+    /// Samples per channel that loudnorm delivered.
     pub samples_out: u64,
+    /// Packets the decoder rejected. The run goes on without them, like the
+    /// ffmpeg CLI.
     pub decode_errors: u64,
     /// Format of the PCM leaving the filter graph, e.g. `fltp@48000`.
     pub output_pcm: Option<String>,
+    /// SHA-256 of that PCM, with [`CommonOptions::hash_pcm`].
     pub pcm_sha256: Option<String>,
+    /// Name of FFmpeg's encoder (normalize only).
     pub encoder: Option<String>,
+    /// Bit rate of the encoded stream in bit/s (normalize only).
     pub bit_rate: Option<i64>,
     /// Recorded by an analysis pass that was asked to; moved out into a
     /// [`PassTrace`] by [`analyze_traced`].
@@ -437,11 +459,17 @@ pub struct StreamResult {
     pub replayed: bool,
 }
 
+/// The result of one pass.
 #[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
 pub struct PassReport {
+    /// Number of the pass (from 1).
     pub pass: u32,
+    /// `analyze` or `normalize`.
     pub kind: &'static str,
+    /// How long it took.
     pub seconds: f64,
+    /// One entry per selected audio stream, in the order of the selection.
     pub streams: Vec<StreamResult>,
 }
 
@@ -1797,6 +1825,9 @@ fn ts_offset_of(input: &InputFile) -> i64 {
 
 /// Analysis pass: decodes the selected audio streams and runs loudnorm on
 /// each (in parallel), returning loudnorm's statistics.
+///
+/// `progress` is the callback with the current pass and the number of passes
+/// to report; `Some((&callback, 1, 1))` for a single analysis.
 pub fn analyze(
     input_path: &Path,
     params: &LoudnormParams,
@@ -2046,7 +2077,9 @@ fn plan_output(par: &CodecParams, enc: &EncodeOptions) -> Result<OutputPlan> {
     })
 }
 
-/// Output codec choice.
+/// How the normalized streams are encoded. The default keeps codec, bit rate
+/// and sample rate of the source. Write it with `..Default::default()`: fields
+/// may be added.
 #[derive(Clone, Debug, Default)]
 pub struct EncodeOptions {
     /// Encoder name (`ac3`, `aac`, `eac3`, `flac`, ...). `None` = same codec
@@ -2066,7 +2099,7 @@ pub struct EncodeOptions {
 }
 
 /// How an added normalized track is labelled.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AddedTrack {
     /// Title tag of the added track.
     pub title: String,
@@ -2334,7 +2367,19 @@ fn with_replay_fallback<T>(
     }
 }
 
-/// Full normalization (one or two passes), the `fastloud IN OUT` command.
+/// Normalizes the selected audio streams of `input` and writes everything
+/// else unchanged next to them into `output`. This is the command
+/// `fastloud IN OUT`.
+///
+/// * `output`: its extension selects the container, unless
+///   [`EncodeOptions::format`] does. An existing file is replaced; `input`
+///   itself is refused.
+/// * `passes`: 2 measures first and then normalizes, with one constant gain
+///   where the targets allow it. 1 normalizes at once, with a gain that
+///   changes over time (unless [`LoudnormParams::measured`] is set).
+/// * `progress`: called at most every 200 ms and at the end of every pass.
+///
+/// Returns one report per pass.
 ///
 /// Two passes replay pass 1's loudness measurements in pass 2 when that is
 /// provably equivalent (D12), unless `FASTLOUD_REPLAY=0`; should pass 2 turn

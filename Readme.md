@@ -250,11 +250,11 @@ fastloud probe input.mkv
 fastloud devices
 ```
 
-Other programs can follow a run with `--progress json` (one JSON object per line on stderr), and Rust
-programs can use the library directly, with progress callback and cancelling:
-[`docs/development.md`](docs/development.md#using-fastloud-from-a-rust-gui). On macOS arm64 both can be built with FFmpeg
-inside, so that they run without an installed FFmpeg:
-[self-contained build](docs/development.md#self-contained-build-macos-arm64).
+**Use it in your own Rust program:** [`docs/library.md`](docs/library.md) is the guide to the crate `fastloud`, with
+set-up, a complete example, progress, cancelling and FFmpeg built into the program. Programs in other languages can start
+the CLI and follow it with `--progress json` (one JSON object per line on stderr,
+[`docs/development.md`](docs/development.md#progress-for-other-programs)). The CLI can also be built with
+[FFmpeg inside](docs/development.md#self-contained-build-macos-arm64) (macOS arm64).
 
 Implement automatic hardware detection, backend selection, progress display and machine-readable JSON output.
 

@@ -39,15 +39,19 @@ use std::sync::Arc;
 
 mod pipe;
 
+/// Which loudnorm implementation runs. All give the same output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Backend {
     /// libavfilter's loudnorm (FFmpeg itself).
     #[default]
     Reference,
     /// FastLoud's own engine (bit-identical port).
     Native,
-    /// Native loudnorm with FFmpeg's compiled ebur128 (feature `cref`).
+    /// Native loudnorm with FFmpeg's compiled ebur128 (feature `cref`, for
+    /// diagnosis in FastLoud's repository only).
+    #[doc(hidden)]
     #[serde(rename = "native-cref")]
     NativeCRef,
 }
@@ -73,6 +77,7 @@ impl Backend {
         }
     }
 
+    /// `reference` or `native`.
     pub fn name(self) -> &'static str {
         match self {
             Backend::Reference => "reference",

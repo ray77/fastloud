@@ -25,10 +25,12 @@ pub(crate) const REPORT_EVERY: Duration = Duration::from_millis(200);
 const RUNS_SHARE: f64 = 0.99;
 
 /// What the current run is doing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Phase {
     /// The input is being read.
+    #[default]
     Processing,
     /// The input of this run is read to its end; decoder, loudnorm, encoder
     /// and muxer work off what is still buffered.
@@ -38,18 +40,24 @@ pub enum Phase {
     Done,
 }
 
-/// One report to a [`ProgressFn`].
-#[derive(Clone, Copy, Debug, Serialize)]
+/// One report to a [`ProgressFn`]. (`Default` is for tests of programs that
+/// show it: everything is 0.)
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct Progress {
     /// Progress of the whole call over all passes and tracks, 0 to 1. Never
     /// goes backwards, and reaches 1 only with [`Phase::Done`]. For an input
     /// of unknown duration it moves only from run to run.
     pub fraction: f64,
+    /// What the current run is doing.
     pub phase: Phase,
+    /// Current pass (1-based): with 2 passes, 1 analyzes and 2 normalizes.
     pub pass: u32,
+    /// Number of passes.
     pub passes: u32,
     /// Audio stream run (1-based) of `tracks` in sequential mode; 1 of 1 otherwise.
     pub track: u32,
+    /// Number of audio streams processed one after the other.
     pub tracks: u32,
     /// Media position reached by the demuxer in this run, seconds.
     pub position: f64,

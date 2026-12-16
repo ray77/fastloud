@@ -380,3 +380,19 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
 * A program that wants FFmpeg inside therefore cannot build it from Cargo's checkout. The guide uses a clone of its own,
   whose result can be kept anywhere (`FASTLOUD_FFMPEG_STATIC`). Letting the build script of the crate download or build
   FFmpeg was rejected: network access and minutes of C compilation do not belong into `cargo build`.
+
+## D25 – `fastloud` as a public library: interface, guide, check (2026-12-16)
+* The library is meant for anyone; the way to it is a git dependency on a release tag. The guide is `docs/library.md`, separate
+  from the notes for people who work on FastLoud itself.
+* Public is what rustdoc shows: `normalize`, `analyze`, `probe::probe`, their options and results, `CancelToken`,
+  `Backend`, `Error`, and three functions about the linked FFmpeg. Everything has documentation (`missing_docs`). The other modules stay `pub`
+  for the CLI, benchmark and tests, but are `#[doc(hidden)]` and come without any promise. Making them private would need
+  a second crate for the CLI's diagnostic commands.
+* `#[non_exhaustive]` is on all enums and on everything that is returned, so fields and variants can be added in a patch version.
+  It is not on the options (`CommonOptions`, `EncodeOptions`, `LoudnormParams`, `AddedTrack`): outside of the crate it would
+  forbid `CommonOptions { cancel, ..Default::default() }`, the form that is easiest to read. The guide asks for
+  `..Default::default()` instead, which has the same effect. `Progress` got a `Default` so that programs can still
+  make one in their tests.
+* The example in the guide is compiled as a doctest, and `scripts/external.py` builds and runs it as a program with its own
+  `Cargo.lock`, as a path or git dependency, with shared or static FFmpeg. A workspace member would not have
+  shown the problems behind D23 and D24. CI runs the git variant.
