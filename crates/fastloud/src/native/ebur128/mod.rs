@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Port of `libavfilter/ebur128.c` (FFmpeg n9.0.2), bit-identical to the
-//! reference build (`-Os`, clang, arm64; see docs/decisions.md D9 and
+//! reference build (`-Os`, clang, arm64 and x86_64; see docs/decisions.md D9, D20 and
 //! docs/loudnorm-algorithm.md section 2).
 //!
 //! Based on libebur128 by Jan Kokemueller (MIT licence, see the header of the
 //! original file); the FFmpeg adaptation is LGPL-2.1-or-later.
 //!
 //! This is a faithful scalar port: same evaluation order as the C code, and a
-//! fused multiply-add (`f64::mul_add`) exactly where clang emitted
-//! `fmadd`/`fmsub` in `ebur128.o`. Every such place is marked `FMA` below and
-//! the places where clang did *not* fuse a product with a sum are marked
-//! `no FMA`. The comments `ebur128.c:<line>` refer to the C source.
+//! multiply-add ([`Madd::madd`]) exactly where clang emitted
+//! `fmadd`/`fmsub` in the arm64 `ebur128.o`. Every such place is marked `FMA`
+//! below and the places where clang did *not* fuse a product with a sum are
+//! marked `no FMA`. On x86_64 nothing is fused, neither by clang nor by `madd`. The comments `ebur128.c:<line>` refer to the C source.
 //!
 //! What is not part of the ported subset: the unused momentary/true-peak
 //! getters and the planar/other sample type entry points (loudnorm only uses
@@ -32,6 +32,7 @@
 
 use std::sync::OnceLock;
 
+use super::madd::Madd;
 use super::{Ebur128Api, libm};
 
 mod deferred;
@@ -123,26 +124,26 @@ fn init_filter_coefficients(samplerate: u64) -> ([f64; 5], [f64; 5]) {
     let mut ra = [1.0_f64, 0.0, 0.0];
 
     // a0 = 1.0 + K / Q + K * K                       FMA(K, K, 1.0 + K/Q)
-    let a0 = k.mul_add(k, 1.0 + k / q);
+    let a0 = k.madd(k, 1.0 + k / q);
     // (Vh + Vb*K/Q + K*K) / a0                       FMA(K, K, Vh + (Vb*K)/Q)
-    pb[0] = k.mul_add(k, vh + (vb * k) / q) / a0;
+    pb[0] = k.madd(k, vh + (vb * k) / q) / a0;
     // 2.0 * (K*K - Vh) / a0                          FMA(K, K, -Vh), then 2.0*x, /a0
-    pb[1] = (2.0 * k.mul_add(k, -vh)) / a0;
+    pb[1] = (2.0 * k.madd(k, -vh)) / a0;
     // (Vh - Vb*K/Q + K*K) / a0                       FMA(K, K, Vh - (Vb*K)/Q)
-    pb[2] = k.mul_add(k, vh - (vb * k) / q) / a0;
+    pb[2] = k.madd(k, vh - (vb * k) / q) / a0;
     // 2.0 * (K*K - 1.0) / a0                         FMA(K, K, -1.0)
-    pa[1] = (2.0 * k.mul_add(k, -1.0)) / a0;
+    pa[1] = (2.0 * k.madd(k, -1.0)) / a0;
     // (1.0 - K/Q + K*K) / a0                         FMA(K, K, 1.0 - K/Q)
-    pa[2] = k.mul_add(k, 1.0 - k / q) / a0;
+    pa[2] = k.madd(k, 1.0 - k / q) / a0;
 
     f0 = 38.13547087602444;
     q = 0.5003270373238773;
     k = libm::tan(std::f64::consts::PI * f0 / sr);
 
     // the common denominator 1.0 + K/Q + K*K is computed once by clang
-    let d = k.mul_add(k, 1.0 + k / q);
-    ra[1] = (2.0 * k.mul_add(k, -1.0)) / d;
-    ra[2] = k.mul_add(k, 1.0 - k / q) / d;
+    let d = k.madd(k, 1.0 + k / q);
+    ra[1] = (2.0 * k.madd(k, -1.0)) / d;
+    ra[2] = k.madd(k, 1.0 - k / q) / d;
 
     // Polynomial products. The source is `x*y + z*w (+ u*v)`; clang forms
     // fma(x, y, round(z*w)) and then fma(u, v, previous). Because rb[] and
@@ -151,15 +152,15 @@ fn init_filter_coefficients(samplerate: u64) -> ([f64; 5], [f64; 5]) {
     let mut b = [0.0_f64; 5];
     let mut a = [0.0_f64; 5];
     b[0] = pb[0] * rb[0];
-    b[1] = pb[0].mul_add(rb[1], pb[1] * rb[0]);
-    b[2] = pb[2].mul_add(rb[0], pb[0].mul_add(rb[2], pb[1] * rb[1]));
-    b[3] = pb[1].mul_add(rb[2], pb[2] * rb[1]);
+    b[1] = pb[0].madd(rb[1], pb[1] * rb[0]);
+    b[2] = pb[2].madd(rb[0], pb[0].madd(rb[2], pb[1] * rb[1]));
+    b[3] = pb[1].madd(rb[2], pb[2] * rb[1]);
     b[4] = pb[2] * rb[2];
 
     a[0] = pa[0] * ra[0];
-    a[1] = pa[0].mul_add(ra[1], pa[1] * ra[0]);
-    a[2] = pa[2].mul_add(ra[0], pa[0].mul_add(ra[2], pa[1] * ra[1]));
-    a[3] = pa[1].mul_add(ra[2], pa[2] * ra[1]);
+    a[1] = pa[0].madd(ra[1], pa[1] * ra[0]);
+    a[2] = pa[2].madd(ra[0], pa[0].madd(ra[2], pa[1] * ra[1]));
+    a[3] = pa[1].madd(ra[2], pa[2] * ra[1]);
     a[4] = pa[2] * ra[2];
     (b, a)
 }
@@ -168,7 +169,7 @@ fn init_filter_coefficients(samplerate: u64) -> ([f64; 5], [f64; 5]) {
 /// compiled as `fmadd(log10(e), 10, -0.691)` (FMA).
 #[inline]
 fn energy_to_loudness(energy: f64) -> f64 {
-    libm::log10(energy).mul_add(10.0, -0.691)
+    libm::log10(energy).madd(10.0, -0.691)
 }
 
 /// `find_histogram_index` (ebur128.c:373-389).
@@ -457,17 +458,17 @@ impl Ebur128 {
             for i in 0..frames {
                 let x = src[c + src_index + i * stride] / 1.0;
                 // v0 = x - a1*v1 - a2*v2 - a3*v3 - a4*v4: four chained FMA (fmsub)
-                v0 = (-a1).mul_add(v1, x);
-                v0 = (-a2).mul_add(v2, v0);
-                v0 = (-a3).mul_add(v3, v0);
-                v0 = (-a4).mul_add(v4, v0);
+                v0 = (-a1).madd(v1, x);
+                v0 = (-a2).madd(v2, v0);
+                v0 = (-a3).madd(v3, v0);
+                v0 = (-a4).madd(v4, v0);
                 // y = b0*v0 + b1*v1 + b2*v2 + b3*v3 + b4*v4:
                 // t = round(b1*v1); then FMA chain b0*v0, b2*v2, b3*v3, b4*v4
                 let mut y = b1 * v1;
-                y = b0.mul_add(v0, y);
-                y = b2.mul_add(v2, y);
-                y = b3.mul_add(v3, y);
-                y = b4.mul_add(v4, y);
+                y = b0.madd(v0, y);
+                y = b2.madd(v2, y);
+                y = b3.madd(v3, y);
+                y = b4.madd(v4, y);
                 self.audio_data[base + i * ch + c] = y;
                 v4 = v3;
                 v3 = v2;
@@ -864,7 +865,7 @@ fn gated_loudness(sts: &[&Ebur128], out: &mut f64) -> i32 {
         for j in start_index..1000 {
             let h = st.block_energy_histogram[j];
             // FMA: gated += hist * energy
-            gated_loudness = (h as f64).mul_add(t.energies[j], gated_loudness);
+            gated_loudness = (h as f64).madd(t.energies[j], gated_loudness);
             above_thresh_counter = above_thresh_counter.wrapping_add(h);
         }
     }
@@ -926,8 +927,8 @@ pub fn loudness_range_multiple(sts: &[Option<&Ebur128>], out: &mut f64) -> i32 {
 
     // FMA: (size_t)((stl_size - 1) * 0.1 + 0.5), likewise 0.95
     let n1 = (stl_size - 1) as f64;
-    let percentile_low = n1.mul_add(0.1, 0.5) as usize;
-    let percentile_high = n1.mul_add(0.95, 0.5) as usize;
+    let percentile_low = n1.madd(0.1, 0.5) as usize;
+    let percentile_high = n1.madd(0.95, 0.5) as usize;
 
     let mut cum: usize = 0;
     let mut j = index;
@@ -1329,7 +1330,7 @@ mod tests {
             let mut acc = 0.0_f64;
             for i in 0..r.pfx_q {
                 let s = r.audio_data[i * ch + c];
-                acc = s.mul_add(s, acc);
+                acc = s.madd(s, acc);
             }
             assert_eq!(
                 acc.to_bits(),
@@ -1530,6 +1531,9 @@ mod tests {
         );
     }
 
+    // `tan` decides the last bits, so the literals hold for Apple's libm only;
+    // elsewhere the differential tests below compare with the local ebur128.o.
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn coefficients_match_documented_reference() {
         // docs/loudnorm-algorithm.md 2.2 (values computed by the reference ebur128.o)
@@ -2291,7 +2295,7 @@ mod tests {
             let mut acc = 0.0_f64;
             for i in 0..r.pfx_q {
                 let s = r.audio_data[i * ch + c];
-                acc = s.mul_add(s, acc);
+                acc = s.madd(s, acc);
             }
             assert!(
                 acc.to_bits() == r.pfx_acc[c].to_bits() || (acc.is_nan() && r.pfx_acc[c].is_nan())

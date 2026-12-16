@@ -13,15 +13,16 @@
 //! Apple clang `-Os`, arm64) contains exactly six fused multiply-adds
 //! (`otool -tV`: six `fmadd`, no `fmsub`/`fnmadd`/`fnmsub`):
 //!
-//! | C expression                                                 | asm     | here |
+//! | C expression                                                 | asm     | here ([`Madd`]) |
 //! |--------------------------------------------------------------|---------|------|
-//! | `gaussian_filter`: `result += delta[..] * weights[i]` (x3 inlined: 2x INNER, 1x FINAL) | `fmadd` | `mul_add` |
-//! | INNER ramp: `gain + (n / nb) * (gain_next - gain)`            | `fmadd` | `mul_add` |
-//! | ATTACK: `gr0 - (cnt / (len-1) * (gr0 - gr1))`                 | `fneg`+`fdiv`+`fmadd` = `fma(-(cnt/(len-1)), gr0-gr1, gr0)` | `mul_add` |
-//! | RELEASE: `gr0 + (cnt / (len-1)) * (gr1 - gr0)`                | `fmadd` | `mul_add` |
+//! | `gaussian_filter`: `result += delta[..] * weights[i]` (x3 inlined: 2x INNER, 1x FINAL) | `fmadd` | `madd` |
+//! | INNER ramp: `gain + (n / nb) * (gain_next - gain)`            | `fmadd` | `madd` |
+//! | ATTACK: `gr0 - (cnt / (len-1) * (gr0 - gr1))`                 | `fneg`+`fdiv`+`fmadd` = `fma(-(cnt/(len-1)), gr0-gr1, gr0)` | `madd` |
+//! | RELEASE: `gr0 + (cnt / (len-1)) * (gr1 - gr0)`                | `fmadd` | `madd` |
 //!
 //! Everything else is unfused (`fmul`/`fadd` pairs, e.g. `buf * ramp * offset`).
-//! `pow(10., x)` is `__exp10(x)` ([`libm::exp10`]), `exp` and `log10` are the
+//! On x86_64 clang fuses none of them, and neither does `madd`.
+//! `pow(10., x)` is `__exp10(x)` on macOS ([`libm::exp10`]), `exp` and `log10` are the
 //! system functions; `init_gaussian_filter` was constant-folded by clang
 //! (`pow(x, 2.0)` -> `x*x`, `c2 = 24.5`, `c1 = 1/(3.5*sqrt(2*pi))`, the
 //! negation folded into the divisor -- all exact transformations).
@@ -73,6 +74,7 @@
 use super::Ebur128Api;
 use super::libm;
 use super::limiter;
+use super::madd::Madd;
 use super::{channel, mode};
 use crate::av::{ChannelLayout, Frame, FramePool};
 use crate::error::{Result, check, invalid};
@@ -1141,7 +1143,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             } else {
                 index + i - 30
             };
-            result = self.delta[k as usize].mul_add(self.weights[i as usize], result);
+            result = self.delta[k as usize].madd(self.weights[i as usize], result);
         }
 
         result
@@ -1316,7 +1318,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                         for c in 0..channels {
                             // fma(-(cnt / (len - 1)), gr0 - gr1, gr0)
                             let ratio = -(self.env_cnt as f64) / (self.attack_length - 1) as f64;
-                            let env = ratio.mul_add(
+                            let env = ratio.madd(
                                 self.gain_reduction[0] - self.gain_reduction[1],
                                 self.gain_reduction[0],
                             );
@@ -1397,7 +1399,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                         for c in 0..channels {
                             // fma(cnt / (len - 1), gr1 - gr0, gr0)
                             let ratio = self.env_cnt as f64 / (self.release_length - 1) as f64;
-                            let env = ratio.mul_add(
+                            let env = ratio.madd(
                                 self.gain_reduction[1] - self.gain_reduction[0],
                                 self.gain_reduction[0],
                             );
@@ -1788,7 +1790,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
                     for c in 0..chu {
                         self.buf[self.prev_buf_index as usize + c] = src[s_off + c];
                         // gain + (n / nb) * (gain_next - gain): fused.
-                        let ramp = ((n as f64) / (in_nb as f64)).mul_add(gain_next - gain, gain);
+                        let ramp = ((n as f64) / (in_nb as f64)).madd(gain_next - gain, gain);
                         self.limiter_buf[self.limiter_buf_index as usize + c] =
                             self.buf[self.buf_index as usize + c] * ramp * self.offset;
                     }

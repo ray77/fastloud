@@ -4,8 +4,8 @@
 //!
 //! Check which functions an FFmpeg object really calls with
 //! `nm -m work/ffmpeg/build-n9.0.2/<lib>/<file>.o | grep undefined`: clang
-//! rewrites e.g. `pow(10., x)` to `__exp10(x)` on Apple platforms, and the
-//! port must call the rewritten function.
+//! rewrites e.g. `pow(10., x)` to `__exp10(x)` for Apple targets (and only
+//! there, see [`exp10`]), and the port must call the function the object calls.
 
 mod sys {
     unsafe extern "C" {
@@ -17,8 +17,6 @@ mod sys {
         pub fn cos(x: f64) -> f64;
         #[cfg(target_vendor = "apple")]
         pub fn __exp10(x: f64) -> f64;
-        #[cfg(not(target_vendor = "apple"))]
-        pub fn exp10(x: f64) -> f64;
     }
 }
 
@@ -46,7 +44,13 @@ pub fn sin(x: f64) -> f64 {
 pub fn cos(x: f64) -> f64 {
     unsafe { sys::cos(x) }
 }
-/// What clang emits for `pow(10., x)` (Apple: `__exp10`).
+/// `pow(10., x)` as the reference object computes it.
+///
+/// Apple targets: clang rewrites the call to `__exp10(x)`. Elsewhere it keeps
+/// `pow(10., x)`: LLVM regards glibc's `exp10` as unreliable (its
+/// `TargetLibraryInfo` disables it on Linux), and gcc needs `-ffast-math` for
+/// the rewrite. The two differ in the last bit for some arguments; CI checks
+/// the symbols of the Linux reference objects.
 #[inline]
 pub fn exp10(x: f64) -> f64 {
     #[cfg(target_vendor = "apple")]
@@ -55,6 +59,6 @@ pub fn exp10(x: f64) -> f64 {
     }
     #[cfg(not(target_vendor = "apple"))]
     unsafe {
-        sys::exp10(x)
+        sys::pow(10.0, x)
     }
 }

@@ -12,8 +12,19 @@
 use super::filter::{ResampleContext, Sample, resample_init};
 use super::util::{AV_NOPTS_VALUE, av_rescale};
 
+/// `padless` of `resample()` (swresample.c:501): on x86 the kernels load whole
+/// vectors, so the last samples of an input frame always go through `in_buffer`.
+const PADLESS: i32 = if cfg!(target_arch = "x86_64") { 7 } else { 0 };
+
+/// Samples kept behind `AudioData::count`, which such a load can reach.
+#[cfg(target_arch = "x86_64")]
+const TAIL: usize = super::x86::OVERREAD;
+#[cfg(not(target_arch = "x86_64"))]
+const TAIL: usize = 0;
+
 /// `AudioData` of a planar internal buffer; `count` mirrors `AudioData.count`
 /// (capacity in samples), which steers the copy-vs-realloc decisions below.
+/// Every plane holds `TAIL` more samples, see [`AudioData::fill_tail`].
 pub(super) struct AudioData<T> {
     pub ch: Vec<Vec<T>>,
     pub count: usize,
@@ -34,9 +45,27 @@ impl<T: Sample> AudioData<T> {
         }
         let count = count * 2;
         for c in &mut self.ch {
-            c.resize(count, T::default());
+            c.truncate(self.count); // the tail is not part of the data
+            c.resize(count + TAIL, T::default());
         }
         self.count = count;
+    }
+
+    /// Fills the `TAIL` samples behind every plane with what a load past the
+    /// plane sees in the C code: the planes are one allocation, each aligned to
+    /// 32 bytes (zero padding), so the next channel follows. Behind the last
+    /// channel C reads unrelated heap memory; here that is zero.
+    fn fill_tail(&mut self) {
+        let pad = (self.count * size_of::<T>()).next_multiple_of(32) / size_of::<T>() - self.count;
+        for i in 0..self.ch.len() {
+            let mut tail = [T::default(); TAIL];
+            if let Some(next) = self.ch.get(i + 1) {
+                for (t, &v) in tail.iter_mut().skip(pad).zip(next) {
+                    *t = v;
+                }
+            }
+            self.ch[i][self.count..].copy_from_slice(&tail);
+        }
     }
 }
 
@@ -156,7 +185,7 @@ impl<T: Sample> Swr<T> {
     fn resample(&mut self, mut out_count: i32, input: &[&[T]], mut in_count: i32) -> i32 {
         let mut ret_sum = 0i32;
         let mut border: i32;
-        let padless = 0; // ARCH_X86 ? 7 : 0
+        let mut padless = PADLESS;
         let mut out_off = 0usize;
         let mut in_off = 0usize;
 
@@ -174,6 +203,9 @@ impl<T: Sample> Swr<T> {
         loop {
             if !self.resample_in_constraint && self.in_buffer_count != 0 {
                 let idx = self.in_buffer_index as usize;
+                if idx + self.in_buffer_count as usize + TAIL > self.in_buffer.count {
+                    self.in_buffer.fill_tail();
+                }
                 let (ret, consumed) = {
                     let src: Vec<&[T]> = self.in_buffer.ch.iter().map(|c| &c[idx..]).collect();
                     multiple_resample(
@@ -253,7 +285,10 @@ impl<T: Sample> Swr<T> {
                 if self.in_buffer_count != count || in_count != 0 {
                     continue;
                 }
-                // `if (padless) { padless = 0; continue; }` is dead with padless == 0.
+                if padless != 0 {
+                    padless = 0;
+                    continue;
+                }
             }
             break;
         }

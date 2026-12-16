@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! Kernel-level tests: the dispatched `resample_common` kernels (NEON on
-//! aarch64) against the scalar reference ports, bit for bit (NaN payloads
-//! included), on random and special data. Plus an ignored micro-benchmark.
+//! Kernel-level tests: the dispatched kernels (NEON on aarch64; SSE, AVX and
+//! FMA3 on x86_64) against the scalar reference ports, bit for bit, on random
+//! and special data. A NaN only has to be a NaN here: Rust does not fix which
+//! operand's payload a scalar operation returns. The exact NaN bits are
+//! compared with the C code in `tests.rs`. Plus an ignored micro-benchmark.
 
 use super::filter::*;
+#[cfg(target_arch = "x86_64")]
+use super::x86::{
+    Isa, common_double_scalar as resample_common_double_scalar,
+    common_float_scalar as resample_common_float_scalar, linear_double_scalar, linear_float_scalar,
+};
 
 fn splitmix(z: &mut u64) -> u64 {
     *z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -112,6 +119,36 @@ const RATES: [i32; 14] = [
     192000,
 ];
 
+/// Pairs of identical contexts, with a label: one pair per kernel family this
+/// CPU can run on x86_64, otherwise a single one.
+fn contexts<T: Elem>(
+    out_rate: i32,
+    in_rate: i32,
+) -> Vec<(String, ResampleContext<T>, ResampleContext<T>)> {
+    let pair = || {
+        Some((
+            resample_init::<T>(out_rate, in_rate)?,
+            resample_init::<T>(out_rate, in_rate)?,
+        ))
+    };
+    #[cfg(target_arch = "x86_64")]
+    return [Isa::Sse, Isa::Avx, Isa::Fma3]
+        .into_iter()
+        .filter(|isa| isa.has_simd())
+        .filter_map(|isa| {
+            let (mut a, mut b) = pair()?;
+            a.isa = isa;
+            b.isa = isa;
+            Some((format!("{isa:?} "), a, b))
+        })
+        .collect();
+    #[cfg(not(target_arch = "x86_64"))]
+    pair()
+        .map(|(a, b)| (String::new(), a, b))
+        .into_iter()
+        .collect()
+}
+
 /// Runs the scalar and the dispatched kernel on identical contexts in several
 /// consecutive calls (the context state carries over) and compares everything.
 fn check<T: Elem>(
@@ -123,21 +160,42 @@ fn check<T: Elem>(
     data: Data,
     calls: &[usize],
 ) {
-    let (Some(mut a), Some(mut b)) = (
-        resample_init::<T>(out_rate, in_rate),
-        resample_init::<T>(out_rate, in_rate),
-    ) else {
-        return;
-    };
-    if let Some(f) = fl_override {
-        if f > a.filter_length as usize {
-            return;
+    for (label, a, b) in contexts::<T>(out_rate, in_rate) {
+        if fl_override.is_none_or(|f| f <= a.filter_length as usize) {
+            check_pair(
+                &label,
+                a,
+                b,
+                scalar,
+                fast,
+                (out_rate, in_rate),
+                fl_override,
+                data,
+                calls,
+            );
         }
-        a.filter_length = f as i32;
-        b.filter_length = f as i32;
     }
-    a.index = 0;
-    b.index = 0;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_pair<T: Elem>(
+    label: &str,
+    mut a: ResampleContext<T>,
+    mut b: ResampleContext<T>,
+    scalar: Kernel<T>,
+    fast: Kernel<T>,
+    (out_rate, in_rate): (i32, i32),
+    fl_override: Option<usize>,
+    data: Data,
+    calls: &[usize],
+) {
+    for c in [&mut a, &mut b] {
+        if let Some(f) = fl_override {
+            c.filter_length = f as i32;
+        }
+        c.index = 0;
+        c.frac = c.src_incr / 3; // a weight other than 0 for `resample_linear`
+    }
     let fl = a.filter_length as usize;
     let mut rng = 0x1234_5678u64 ^ ((out_rate as u64) << 20) ^ in_rate as u64 ^ fl as u64;
     let ratio = (in_rate / out_rate.min(in_rate)).max(1) as usize + 2;
@@ -150,7 +208,7 @@ fn check<T: Elem>(
         let upd = call % 2 == 0 || call + 1 == calls.len();
         let ra = scalar(&mut a, &mut da, &src, n, upd);
         let rb = fast(&mut b, &mut db, &src, n, upd);
-        let ctx = format!("{out_rate}<-{in_rate} fl={fl} {data:?} n={n} call={call}");
+        let ctx = format!("{label}{out_rate}<-{in_rate} fl={fl} {data:?} n={n} call={call}");
         assert_eq!(ra, rb, "{ctx}: consumed");
         assert_eq!((a.index, a.frac), (b.index, b.frac), "{ctx}: state");
         for i in 0..n + 3 {
@@ -267,6 +325,31 @@ fn double_kernel_matches_scalar_all_lengths() {
     }
 }
 
+/// `resample_linear` has intrinsics only on x86_64; elsewhere it is the compiled C code.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn linear_kernels_match_scalar() {
+    let fls: Vec<Option<usize>> = (1..=34).map(Some).chain([None]).collect();
+    for (o, i) in [
+        (192000, 11025),
+        (192000, 48000),
+        (48001, 96000),
+        (47441, 192000),
+        (8000, 192000),
+    ] {
+        for &f in &fls {
+            for &d in &DATAS {
+                for &calls in CALLS {
+                    let k = <f32 as Sample>::resample_linear;
+                    check::<f32>(linear_float_scalar, k, o, i, f, d, calls);
+                    let k = <f64 as Sample>::resample_linear;
+                    check::<f64>(linear_double_scalar, k, o, i, f, d, calls);
+                }
+            }
+        }
+    }
+}
+
 /// Interleaved old-vs-new micro-benchmark (`cargo test --release -- --ignored --nocapture bench_`).
 fn bench<T: Elem>(name: &str, out_rate: i32, in_rate: i32, scalar: Kernel<T>, fast: Kernel<T>) {
     use std::time::Instant;
@@ -353,12 +436,22 @@ fn check_multi<T: Elem>(
     data: Data,
     calls: &[usize],
 ) {
-    let (Some(mut a), Some(mut b)) = (
-        resample_init::<T>(out_rate, in_rate),
-        resample_init::<T>(out_rate, in_rate),
-    ) else {
-        return;
-    };
+    for (label, a, b) in contexts::<T>(out_rate, in_rate) {
+        check_multi_pair(&label, a, b, scalar, (out_rate, in_rate), nch, data, calls);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_multi_pair<T: Elem>(
+    label: &str,
+    mut a: ResampleContext<T>,
+    mut b: ResampleContext<T>,
+    scalar: Kernel<T>,
+    (out_rate, in_rate): (i32, i32),
+    nch: usize,
+    data: Data,
+    calls: &[usize],
+) {
     a.index = 0;
     b.index = 0;
     let fl = a.filter_length as usize;
@@ -378,7 +471,7 @@ fn check_multi<T: Elem>(
         }
         let mut dbr: Vec<&mut [T]> = db.iter_mut().map(|v| &mut v[..]).collect();
         let rb = T::resample_common_multi(&mut b, &mut dbr, &sr, n, true);
-        let ctx = format!("{out_rate}<-{in_rate} nch={nch} {data:?} n={n} call={call}");
+        let ctx = format!("{label}{out_rate}<-{in_rate} nch={nch} {data:?} n={n} call={call}");
         assert_eq!(ra, rb, "{ctx}: consumed");
         assert_eq!((a.index, a.frac), (b.index, b.frac), "{ctx}: state");
         for ch in 0..nch {

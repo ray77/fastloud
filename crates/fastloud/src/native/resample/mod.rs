@@ -3,13 +3,14 @@
 //! inserts around `loudnorm` (`aresample` with default swresample options):
 //!
 //! * before loudnorm: `fltp`@R -> `dbl`@192000 (swr internal format FLTP:
-//!   NEON float kernel, 32 taps),
-//! * after loudnorm: `dbl`@192000 -> `fltp`@R (internal DBLP: C double
-//!   kernel, `32 / (0.97 R/192000)` taps),
+//!   NEON or x86 float kernel, 32 taps),
+//! * after loudnorm: `dbl`@192000 -> `fltp`@R (internal DBLP: C or x86
+//!   double kernel, `32 / (0.97 R/192000)` taps),
 //! * linear mode: format conversion only (R == R).
 //!
-//! Bit-identical to FFmpeg n9.0.2 as built for arm64 by clang `-Os`
-//! (docs/decisions.md D9): same output frames (sizes, pts, duration, samples)
+//! Bit-identical to FFmpeg n9.0.2 as built by clang `-Os` for arm64 and, with
+//! the kernels FFmpeg picks for the CPU at hand, for x86_64
+//! (docs/decisions.md D9, D20): same output frames (sizes, pts, duration, samples)
 //! as the `abuffer -> aresample -> aformat -> abuffersink` graph, including
 //! the first frames (start reflection) and the flush at end of stream.
 //!
@@ -18,6 +19,8 @@
 //! * [`filter`] – `resample.c`, `resample_template.c`, aarch64 NEON kernel
 //! * `neon`    – aarch64 NEON `resample_common` kernels (bit-identical to the scalar ports in `filter`;
 //!   several outputs x channels interleaved, filter row loaded once per channel chunk)
+//! * `x86`     – x86_64 kernels: SSE, AVX and FMA3 as in `x86/resample.asm`, chosen by CPU flags
+//! * `block`   – loop skeleton shared by `neon` and `x86`
 //! * [`swr`]    – `swresample.c` (`swr_convert`, `resample()`, buffers, `swr_next_pts`)
 //! * this file  – `af_aresample.c` (frame sizes, pts, flush) and the sample
 //!   format conversions of `audioconvert.c`
@@ -29,11 +32,15 @@
 //! ported) is rejected with [`ResampleError::Unsupported`]; the caller then
 //! falls back to libswresample.
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod block;
 pub mod filter;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 pub mod swr;
 pub mod util;
+#[cfg(target_arch = "x86_64")]
+pub mod x86;
 
 #[cfg(all(test, feature = "gpu-probe", target_os = "macos"))]
 mod gpu_probe;
@@ -42,6 +49,7 @@ mod kernel_tests;
 #[cfg(test)]
 mod tests;
 
+use super::madd::Madd;
 use filter::Sample;
 use swr::Swr;
 use util::{AV_NOPTS_VALUE, av_rescale, rounded_div};
@@ -498,9 +506,9 @@ impl Resampler {
     fn filter_frame(&mut self, fr: &InFrame) -> Option<OutFrame> {
         let (in_rate, out_rate) = (self.cfg.in_rate as i64, self.cfg.out_rate as i64);
         let n_in = fr.nb_samples as i32;
-        // `n_in * aresample->ratio + 32`: one fused multiply-add in the reference binary
-        // [asm af_aresample.o: `fmadd d0, d0, d1, d2; fcvtzs w23, d0`].
-        let mut n_out = (n_in as f64).mul_add(self.ratio, 32.0) as i32;
+        // `n_in * aresample->ratio + 32`: one fused multiply-add in the arm64 reference
+        // binary [asm af_aresample.o: `fmadd d0, d0, d1, d2; fcvtzs w23, d0`].
+        let mut n_out = (n_in as f64).madd(self.ratio, 32.0) as i32;
         let delay = self.swr_get_delay(out_rate);
         if delay > 0 {
             n_out = (n_out as i64 + delay.min(4096.max(n_out as i64))) as i32;
