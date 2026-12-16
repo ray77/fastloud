@@ -490,18 +490,8 @@ pub fn benchmark(
     let audio_all: Vec<usize> = (0..probe.nb_streams())
         .filter(|&i| probe.stream_type(i) == ff::AVMEDIA_TYPE_AUDIO)
         .collect();
-    let first = match &opts.audio {
-        AudioSelection::All => 0,
-        AudioSelection::Indices(v) => *v
-            .first()
-            .ok_or_else(|| Error::Invalid("no audio stream selected".into()))?,
-    };
-    let si = *audio_all.get(first).ok_or_else(|| {
-        Error::Invalid(format!(
-            "audio stream a:{first} does not exist ({} audio streams)",
-            audio_all.len()
-        ))
-    })?;
+    let si = opts.audio.resolve(&probe)?[0];
+    let first = audio_all.iter().position(|&x| x == si).unwrap_or(0);
     let file_seconds = probe.duration_secs();
     drop(probe);
     let host = host_info();
@@ -750,15 +740,7 @@ pub fn benchmark(
             Stage::E2e,
             format!(
                 "fastloud IN OUT, {} pass(es), audio {}, source codecs, whole file",
-                opts.passes,
-                match &opts.audio {
-                    AudioSelection::All => "all".to_string(),
-                    AudioSelection::Indices(v) => v
-                        .iter()
-                        .map(|n| format!("a:{n}"))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                }
+                opts.passes, opts.audio
             ),
             secs,
             runs,

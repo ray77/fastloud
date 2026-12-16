@@ -70,50 +70,232 @@ pub enum AudioSelection {
     #[default]
     All,
     Indices(Vec<usize>),
+    /// One stream per entry, found in each file by its properties.
+    Tracks(Vec<AudioTrack>),
+}
+
+/// One audio stream of an [`AudioSelection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioTrack {
+    /// `a:N`
+    Index(usize),
+    /// The first stream in this language (ISO 639 code, e.g. `ger`, `deu`, `de`).
+    Language(String),
+    /// The stream marked as default, else the first one.
+    Default,
+}
+
+impl AudioTrack {
+    fn parse(s: &str) -> Result<Self> {
+        let p = s.trim();
+        let n = p.trim_start_matches("a:");
+        if let Ok(n) = n.parse::<usize>() {
+            Ok(AudioTrack::Index(n))
+        } else if p.eq_ignore_ascii_case("default") {
+            Ok(AudioTrack::Default)
+        } else if matches!(p.len(), 2 | 3)
+            && p.bytes().all(|b| b.is_ascii_alphabetic())
+            && !p.eq_ignore_ascii_case("all")
+        {
+            Ok(AudioTrack::Language(p.to_ascii_lowercase()))
+        } else {
+            invalid(format!(
+                "invalid audio stream '{p}' (expected an index, a language code or `default`)"
+            ))
+        }
+    }
+
+    /// Resolves to an absolute stream index; `audio` are the audio streams of `input`.
+    fn resolve(&self, input: &InputFile, audio: &[usize]) -> Result<usize> {
+        match self {
+            AudioTrack::Index(n) => audio.get(*n).copied().ok_or_else(|| {
+                Error::Invalid(format!(
+                    "audio stream a:{n} does not exist ({} audio streams)",
+                    audio.len()
+                ))
+            }),
+            AudioTrack::Default => Ok(audio
+                .iter()
+                .copied()
+                .find(|&si| {
+                    let disposition = unsafe { (*input.stream(si)).disposition };
+                    disposition & ff::AV_DISPOSITION_DEFAULT as i32 != 0
+                })
+                .unwrap_or(audio[0])),
+            AudioTrack::Language(want) => {
+                let langs: Vec<String> = audio
+                    .iter()
+                    .map(|&si| {
+                        unsafe { av::dict_entries((*input.stream(si)).metadata) }
+                            .into_iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("language"))
+                            .map_or_else(|| "und".into(), |(_, v)| v)
+                    })
+                    .collect();
+                match langs.iter().position(|l| same_language(l, want)) {
+                    Some(n) => Ok(audio[n]),
+                    None => {
+                        let have: Vec<String> = langs
+                            .iter()
+                            .enumerate()
+                            .map(|(n, l)| format!("a:{n} {l}"))
+                            .collect();
+                        invalid(format!(
+                            "no audio stream in language '{want}' (found: {})",
+                            have.join(", ")
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for AudioTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AudioTrack::Index(n) => write!(f, "a:{n}"),
+            AudioTrack::Language(l) => f.write_str(l),
+            AudioTrack::Default => f.write_str("default"),
+        }
+    }
+}
+
+/// Compares two ISO 639 codes: 639-1 (`de`), 639-2/T (`deu`) and 639-2/B
+/// (`ger`) name the same language; a region (`de-AT`) is ignored.
+fn same_language(a: &str, b: &str) -> bool {
+    /// Languages with a 639-1 code that are common in media files or have
+    /// two different 639-2 codes.
+    const CODES: &[&[&str]] = &[
+        &["ar", "ara"],
+        &["bg", "bul"],
+        &["bo", "bod", "tib"],
+        &["ca", "cat"],
+        &["cs", "ces", "cze"],
+        &["cy", "cym", "wel"],
+        &["da", "dan"],
+        &["de", "deu", "ger"],
+        &["el", "ell", "gre"],
+        &["en", "eng"],
+        &["es", "spa"],
+        &["et", "est"],
+        &["eu", "eus", "baq"],
+        &["fa", "fas", "per"],
+        &["fi", "fin"],
+        &["fr", "fra", "fre"],
+        &["he", "heb"],
+        &["hi", "hin"],
+        &["hr", "hrv"],
+        &["hu", "hun"],
+        &["hy", "hye", "arm"],
+        &["id", "ind"],
+        &["is", "isl", "ice"],
+        &["it", "ita"],
+        &["ja", "jpn"],
+        &["ka", "kat", "geo"],
+        &["ko", "kor"],
+        &["lt", "lit"],
+        &["lv", "lav"],
+        &["mi", "mri", "mao"],
+        &["mk", "mkd", "mac"],
+        &["ms", "msa", "may"],
+        &["my", "mya", "bur"],
+        &["nl", "nld", "dut"],
+        &["no", "nor"],
+        &["pl", "pol"],
+        &["pt", "por"],
+        &["ro", "ron", "rum"],
+        &["ru", "rus"],
+        &["sk", "slk", "slo"],
+        &["sl", "slv"],
+        &["sq", "sqi", "alb"],
+        &["sr", "srp"],
+        &["sv", "swe"],
+        &["th", "tha"],
+        &["tr", "tur"],
+        &["uk", "ukr"],
+        &["vi", "vie"],
+        &["zh", "zho", "chi"],
+    ];
+    let base = |s: &str| {
+        let s = s.split(['-', '_']).next().unwrap_or(s);
+        s.trim().to_ascii_lowercase()
+    };
+    let (a, b) = (base(a), base(b));
+    a == b
+        || CODES
+            .iter()
+            .any(|c| c.contains(&a.as_str()) && c.contains(&b.as_str()))
 }
 
 impl AudioSelection {
+    /// `all`, or a comma-separated list with one stream per entry: an index
+    /// (`0` or `a:0`), a language code or `default`.
     pub fn parse(s: &str) -> Result<Self> {
-        if s.eq_ignore_ascii_case("all") {
+        if s.trim().eq_ignore_ascii_case("all") {
             return Ok(AudioSelection::All);
         }
-        let mut v = Vec::new();
-        for p in s.split(',') {
-            let p = p.trim().trim_start_matches("a:");
-            v.push(
-                p.parse::<usize>()
-                    .map_err(|_| Error::Invalid(format!("invalid audio stream index '{p}'")))?,
-            );
-        }
-        Ok(AudioSelection::Indices(v))
+        let v = s
+            .split(',')
+            .map(AudioTrack::parse)
+            .collect::<Result<Vec<_>>>()?;
+        let indices: Option<Vec<usize>> = v
+            .iter()
+            .map(|t| match t {
+                AudioTrack::Index(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        Ok(match indices {
+            Some(ix) => AudioSelection::Indices(ix),
+            None => AudioSelection::Tracks(v),
+        })
     }
 
     /// Resolves to absolute stream indices of `input`.
-    fn resolve(&self, input: &InputFile) -> Result<Vec<usize>> {
+    pub(crate) fn resolve(&self, input: &InputFile) -> Result<Vec<usize>> {
         let audio: Vec<usize> = (0..input.nb_streams())
             .filter(|&i| input.stream_type(i) == ff::AVMEDIA_TYPE_AUDIO)
             .collect();
         if audio.is_empty() {
             return invalid("input has no audio streams");
         }
-        match self {
-            AudioSelection::All => Ok(audio),
-            AudioSelection::Indices(ix) => {
-                let mut out = Vec::with_capacity(ix.len());
-                for &n in ix {
-                    let si = audio.get(n).copied().ok_or_else(|| {
-                        Error::Invalid(format!(
-                            "audio stream a:{n} does not exist ({} audio streams)",
-                            audio.len()
-                        ))
-                    })?;
-                    if out.contains(&si) {
-                        return invalid(format!("audio stream a:{n} selected twice"));
-                    }
-                    out.push(si);
-                }
-                Ok(out)
+        let tracks: Vec<AudioTrack> = match self {
+            AudioSelection::All => return Ok(audio),
+            AudioSelection::Indices(ix) => ix.iter().map(|&n| AudioTrack::Index(n)).collect(),
+            AudioSelection::Tracks(v) => v.clone(),
+        };
+        if tracks.is_empty() {
+            return invalid("no audio stream selected");
+        }
+        let mut out = Vec::with_capacity(tracks.len());
+        for t in &tracks {
+            let si = t.resolve(input, &audio)?;
+            if out.contains(&si) {
+                let n = audio.iter().position(|&x| x == si).unwrap_or(0);
+                return invalid(format!("audio stream a:{n} selected twice"));
             }
+            out.push(si);
+        }
+        Ok(out)
+    }
+}
+
+impl std::fmt::Display for AudioSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |v: &[AudioTrack]| {
+            v.iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match self {
+            AudioSelection::All => f.write_str("all"),
+            AudioSelection::Indices(v) => {
+                let v: Vec<_> = v.iter().map(|&n| AudioTrack::Index(n)).collect();
+                f.write_str(&list(&v))
+            }
+            AudioSelection::Tracks(v) => f.write_str(&list(v)),
         }
     }
 }
@@ -1838,10 +2020,19 @@ pub struct EncodeOptions {
     /// Container format name (`None` = from output file extension).
     pub format: Option<String>,
     /// Keep the source audio streams (copied unchanged) and add the
-    /// normalized streams after all other streams, with this title and
-    /// without the default flag. `None` = the normalized streams replace
-    /// the source streams.
-    pub add_track: Option<String>,
+    /// normalized streams after all other streams. `None` = the normalized
+    /// streams replace the source streams.
+    pub add_track: Option<AddedTrack>,
+}
+
+/// How an added normalized track is labelled.
+#[derive(Clone, Debug)]
+pub struct AddedTrack {
+    /// Title tag of the added track.
+    pub title: String,
+    /// Mark the (first) added track as the default audio track instead of
+    /// the source track. Otherwise added tracks are never the default.
+    pub default: bool,
 }
 
 /// Normalization pass: writes `output` with the selected audio streams
@@ -1935,14 +2126,16 @@ fn normalize_pass_ex(
     // Output streams in order: (input stream, audio selection slot if it is
     // encoded). An added track keeps the source stream in place as a copy and
     // appends the normalized stream after all others.
-    let title = enc.add_track.as_deref();
+    let added = enc.add_track.as_ref();
+    let mut default_open = added.is_some_and(|a| a.default);
+    let clear_default = default_open;
     let mut order: Vec<(usize, Option<usize>)> = (0..input.nb_streams())
         .map(|si| (si, selected.iter().position(|&x| x == si)))
         .collect();
-    if title.is_some() {
-        let added: Vec<_> = order.iter().filter(|o| o.1.is_some()).copied().collect();
+    if added.is_some() {
+        let encoded: Vec<_> = order.iter().filter(|o| o.1.is_some()).copied().collect();
         order.iter_mut().for_each(|o| o.1 = None);
-        order.extend(added);
+        order.extend(encoded);
     }
     for (si, slot) in order {
         let st = input.stream(si);
@@ -1965,7 +2158,8 @@ fn normalize_pass_ex(
                 env!("CARGO_PKG_VERSION"),
                 encoder_name(codec)
             );
-            let out_index = out.add_encoded_stream(st, &tag, title)?;
+            let label = added.map(|a| (a.title.as_str(), std::mem::take(&mut default_open)));
+            let out_index = out.add_encoded_stream(st, &tag, label)?;
             let live = match target {
                 PassTarget::Output { spooled } => match spooled.iter().find(|s| s.w == w) {
                     Some(sp) => {
@@ -2031,6 +2225,9 @@ fn normalize_pass_ex(
             ) && out.supports_codec(id);
             if copyable {
                 let out_index = out.add_copy_stream(st)?;
+                if clear_default && ty == ff::AVMEDIA_TYPE_AUDIO {
+                    out.clear_default(out_index);
+                }
                 if to_file {
                     routes[si] = Route::Copy(out_index);
                 }
@@ -2627,10 +2824,18 @@ mod tests {
 
     /// Muxes the WAV files into one Matroska file, one audio stream each.
     fn mux_tracks(wavs: &[PathBuf], out: &Path) {
+        mux_tagged(wavs, out, &[]);
+    }
+
+    /// `tags`: language and default flag per track (empty = none).
+    fn mux_tagged(wavs: &[PathBuf], out: &Path, tags: &[(&str, bool)]) {
         let mut inputs: Vec<InputFile> = wavs.iter().map(|w| InputFile::open(w).unwrap()).collect();
         let mut o = OutputFile::create(out, None).unwrap();
         for i in &inputs {
             o.add_copy_stream(i.stream(0)).unwrap();
+        }
+        for (k, &(language, default)) in tags.iter().enumerate() {
+            o.tag_stream(k, language, default);
         }
         o.write_header().unwrap();
         let mut live = vec![true; inputs.len()];
@@ -2799,7 +3004,10 @@ mod tests {
         let enc = EncodeOptions::default();
         normalize_with(&input, &replace, &p, 2, &enc, &common(), None, true, |t| t).unwrap();
         let enc = EncodeOptions {
-            add_track: Some("Night".into()),
+            add_track: Some(AddedTrack {
+                title: "Night".into(),
+                default: false,
+            }),
             ..Default::default()
         };
         for (tracks, name) in [(TrackMode::Sequential, "seq"), (TrackMode::Parallel, "par")] {
@@ -2831,6 +3039,87 @@ mod tests {
             }
             assert!(spools_in(&dir).is_empty(), "{name}: spool left behind");
         }
+    }
+
+    #[test]
+    fn audio_selection_parses_indices_languages_and_default() {
+        use AudioTrack::*;
+        let parse = |s: &str| AudioSelection::parse(s);
+        assert!(matches!(parse("all"), Ok(AudioSelection::All)));
+        assert!(matches!(parse("0,a:2"), Ok(AudioSelection::Indices(v)) if v == [0, 2]));
+        assert!(
+            matches!(parse("GER, default,1"), Ok(AudioSelection::Tracks(v))
+            if v == [Language("ger".into()), Default, Index(1)])
+        );
+        for bad in ["", "0,", "german", "g3r", "-1", "0,all"] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse("de,0").unwrap().to_string(), "de,a:0");
+        for (a, b) in [
+            ("ger", "de"),
+            ("deu", "ger"),
+            ("de-AT", "ger"),
+            ("xyz", "XYZ"),
+        ] {
+            assert!(same_language(a, b) && same_language(b, a), "{a} {b}");
+        }
+        assert!(!same_language("ger", "gre") && !same_language("und", "en"));
+    }
+
+    /// One added track from one source track, picked by language or default
+    /// flag, and optionally marked as the default audio track.
+    #[test]
+    fn one_added_track_from_one_source() {
+        let dir = test_dir("addone");
+        let wavs: Vec<PathBuf> = (0..3)
+            .map(|k| {
+                let w = dir.join(format!("t{k}.wav"));
+                write_wav(&w, 2, 48000, 4.0 + k as f64 * 0.3, 60 + k as u64);
+                w
+            })
+            .collect();
+        let input = dir.join("in.mkv");
+        mux_tagged(
+            &wavs,
+            &input,
+            &[("eng", false), ("ger", true), ("ger", false)],
+        );
+        let p = params(false, false);
+        let run = |audio: &str, default: bool| {
+            let out = dir.join("out.mkv");
+            let enc = EncodeOptions {
+                add_track: Some(AddedTrack {
+                    title: "Night".into(),
+                    default,
+                }),
+                ..Default::default()
+            };
+            let c = CommonOptions {
+                audio: AudioSelection::parse(audio).unwrap(),
+                ..common()
+            };
+            let (r, _) = normalize_with(&input, &out, &p, 2, &enc, &c, None, true, |t| t)?;
+            let inp = InputFile::open(&out)?;
+            let flags: Vec<bool> = (0..inp.nb_streams())
+                .map(|i| unsafe { (*inp.stream(i)).disposition } & ff::AV_DISPOSITION_DEFAULT as i32 != 0)
+                .collect();
+            Ok::<_, Error>((r.last().unwrap().streams[0].input_index, flags))
+        };
+        // the language picks its first track, whatever code names it
+        for audio in ["default", "ger", "de", "1"] {
+            let (source, flags) = run(audio, false).unwrap();
+            assert_eq!(source, 1, "{audio}");
+            assert_eq!(flags, [false, true, false, false], "{audio}");
+        }
+        assert_eq!(run("en", false).unwrap().0, 0);
+        assert_eq!(
+            run("ger", true).unwrap(),
+            (1, vec![false, false, false, true])
+        );
+        let e = run("fre", false).unwrap_err().to_string();
+        assert!(e.contains("'fre'") && e.contains("a:1 ger"), "{e}");
+        assert!(run("ger,1", false).is_err(), "same stream twice");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2896,6 +3185,7 @@ mod tests {
                     let n = match sel {
                         AudioSelection::All => 3,
                         AudioSelection::Indices(v) => v.len(),
+                        AudioSelection::Tracks(v) => v.len(),
                     };
                     assert_eq!(rs.last().unwrap().streams.len(), n);
                     if passes == 2 {

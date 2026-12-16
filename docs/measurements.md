@@ -789,6 +789,12 @@ with `d01b5b2`.
   packet-identical to the track the replace mode writes; title "Night mode", not default, language
   of its source. With `--audio all`, testmovie4 gets four added tracks (two per language).
 
+* Track choice (2026-12-16, branch `nighttrack`): testmovie2, 4 and 5 clips with `--add-track`
+  alone, `--audio 1`, `--add-default` and `--tracks parallel`: each time exactly one added track,
+  packet-identical to the same track of the replace mode, sources and video packet-identical to the
+  input, default flag as requested (12 of 12). Normal mode against FFmpeg: testmovie1–5 clips and
+  the testmovie5 clip without default subtitles identical. Workspace tests 127 passed, 5 ignored.
+
 ### Safe outputs and bounded buffers (D19)
 * Hard link as output: on a scratch copy the old build truncated the shared file (20 s → 6 s);
   now refused, input unchanged, no part file left behind (test `never_writes_into_the_input`).
