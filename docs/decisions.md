@@ -270,6 +270,12 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   Verified packet-identical to the replace output (and so to the FFmpeg reference), with the source
   tracks packet-identical to the input, in sequential and parallel track mode.
 * Decision of the project owner: the night track is optional and carries the normal loudnorm result.
+* Decision of the project owner (2026-12-16): one night track from one source track, everything
+  selectable. `--add-track` without `--audio` therefore uses only the default audio track (before:
+  one added track per source track). `--audio` also takes languages (first track in that language;
+  639-1, 639-2/B and 639-2/T codes are equal) and `default`, because an index means a different
+  track in every file of a batch. `--add-default` moves the default flag from the source audio to
+  the added track. A missing language is an error, never a silent fallback to another track.
 
 ## D19 – Outputs never touch the input; bounded muxer buffers (2026-12-15)
 * A review pointed out two risks; both were confirmed and fixed.

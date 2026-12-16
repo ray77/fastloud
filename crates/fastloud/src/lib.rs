@@ -24,8 +24,9 @@ pub use chain::Backend;
 pub use error::{Error, Result};
 pub use params::{LoudnormParams, Measured};
 pub use pipeline::{
-    AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace, Progress, StreamResult,
-    TrackMode, analyze, analyze_traced, normalize, render_pcm, render_pcm_traced, replay_enabled,
+    AddedTrack, AudioSelection, AudioTrack, CommonOptions, EncodeOptions, PassReport, PassTrace,
+    Progress, StreamResult, TrackMode, analyze, analyze_traced, normalize, render_pcm,
+    render_pcm_traced, replay_enabled,
 };
 pub use stats::LoudnormStats;
 

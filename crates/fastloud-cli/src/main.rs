@@ -4,7 +4,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use fastloud::pipeline::{
-    self, AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace, Progress, TrackMode,
+    self, AddedTrack, AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace,
+    Progress, TrackMode,
 };
 use fastloud::{LoudnormParams, Measured};
 use std::io::{IsTerminal, Write};
@@ -151,9 +152,11 @@ struct NormalizeArgs {
 struct RunArgs {
     #[command(flatten)]
     ln: LoudnormArgs,
-    /// Audio streams to normalize: `all` or audio indices like `0,1` (a:N).
-    #[arg(long, default_value = "all")]
-    audio: String,
+    /// Audio streams to normalize: `all`, or a list with one stream per entry: an index (`0` =
+    /// a:0), a language (`ger`, `de`; its first stream) or `default` (the stream marked as
+    /// default, else the first). Default: `all`; with `--add-track`: `default`.
+    #[arg(long)]
+    audio: Option<String>,
     /// Several audio streams: `sequential` = one after the other (less CPU
     /// time, spools encoded tracks next to the output), `parallel` = all at once.
     #[arg(long, default_value = "sequential", value_parser = ["sequential", "parallel"])]
@@ -176,11 +179,16 @@ struct RunArgs {
     /// `native` = FastLoud's bit-identical engine, `auto` = fastest bit-identical (`native`).
     #[arg(long, default_value = "auto", value_parser = ["auto", "reference", "native", "native-cref"])]
     backend: String,
-    /// Keep the original audio tracks and add each normalized track after all
-    /// other streams instead of replacing it. The added track is not the
-    /// default one and gets the title given here (`--add-track="Night"`).
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "Night mode")]
+    /// Keep the original audio tracks and add the normalized one after all other streams
+    /// instead of replacing it: one track, made from the default audio track or the one
+    /// chosen with `--audio` (several or `all` = one added track each). It gets the title
+    /// given here (`--add-track="Night"`).
+    #[arg(long, value_name = "TITLE", num_args = 0..=1, require_equals = true,
+          default_missing_value = "Night mode")]
     add_track: Option<String>,
+    /// Make the added track the default audio track (first one if several are added).
+    #[arg(long, requires = "add_track")]
+    add_default: bool,
     /// Strict FFmpeg compatibility (bit-identical PCM). Always on in this version.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     strict: bool,
@@ -201,12 +209,20 @@ impl RunArgs {
             bit_rate: self.bitrate.as_deref().map(parse_bitrate).transpose()?,
             sample_rate: self.sample_rate,
             format,
-            add_track: self.add_track.clone(),
+            add_track: self.add_track.clone().map(|title| AddedTrack {
+                title,
+                default: self.add_default,
+            }),
         })
     }
     fn common(&self) -> Result<CommonOptions> {
+        let audio = match (&self.audio, &self.add_track) {
+            (Some(a), _) => a.as_str(),
+            (None, Some(_)) => "default",
+            (None, None) => "all",
+        };
         Ok(CommonOptions {
-            audio: AudioSelection::parse(&self.audio)?,
+            audio: AudioSelection::parse(audio)?,
             tracks: TrackMode::parse(&self.tracks)?,
             backend: parse_backend(&self.backend),
             ..Default::default()

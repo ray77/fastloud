@@ -114,21 +114,24 @@ impl OutputFile {
 
     /// Adds a stream for re-encoded audio replacing `ist`. Codec parameters
     /// are filled in later by [`OutputFile::set_encoded_params`] once the
-    /// encoder has been opened. With `title`, the stream is an added track
-    /// next to a copy of `ist`: it gets that title and loses the default
-    /// and forced flags.
+    /// encoder has been opened. With `added`, the stream is an added track
+    /// next to a copy of `ist`: it gets that title, loses the forced flag,
+    /// and the bool says whether it is the default track.
     pub(crate) fn add_encoded_stream(
         &mut self,
         ist: *const ff::AVStream,
         encoder_tag: &str,
-        title: Option<&str>,
+        added: Option<(&str, bool)>,
     ) -> Result<usize> {
         unsafe {
             let st = self.new_stream()?;
             (*st).disposition = (*ist).disposition;
-            if title.is_some() {
+            if let Some((_, default)) = added {
                 (*st).disposition &=
                     !((ff::AV_DISPOSITION_DEFAULT | ff::AV_DISPOSITION_FORCED) as i32);
+                if default {
+                    (*st).disposition |= ff::AV_DISPOSITION_DEFAULT as i32;
+                }
             }
             for (k, v) in crate::av::dict_entries((*ist).metadata) {
                 if STALE_STAT_TAGS.iter().any(|t| k.starts_with(t)) {
@@ -139,12 +142,30 @@ impl OutputFile {
             }
             let (kc, vc) = (cstring("encoder")?, cstring(encoder_tag)?);
             ff::av_dict_set(&mut (*st).metadata, kc.as_ptr(), vc.as_ptr(), 0);
-            if let Some(t) = title {
+            if let Some((t, _)) = added {
                 let (kc, vc) = (cstring("title")?, cstring(t)?);
                 ff::av_dict_set(&mut (*st).metadata, kc.as_ptr(), vc.as_ptr(), 0);
             }
             Ok((*st).index as usize)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tag_stream(&mut self, idx: usize, language: &str, default: bool) {
+        let (k, v) = (cstring("language").unwrap(), cstring(language).unwrap());
+        self.clear_default(idx);
+        unsafe {
+            let st = self.stream(idx);
+            ff::av_dict_set(&mut (*st).metadata, k.as_ptr(), v.as_ptr(), 0);
+            if default {
+                (*st).disposition |= ff::AV_DISPOSITION_DEFAULT as i32;
+            }
+        }
+    }
+
+    /// Takes the default flag from an output stream.
+    pub(crate) fn clear_default(&mut self, idx: usize) {
+        unsafe { (*self.stream(idx)).disposition &= !(ff::AV_DISPOSITION_DEFAULT as i32) };
     }
 
     pub fn set_encoded_params(

@@ -204,11 +204,27 @@ and limited ones; a sample rate it does not take (96 kHz into AC3) becomes the c
 `--codec` and `--bitrate` override this (e.g. `--codec flac` keeps 7.1). The bit-identical reference
 for such a track is `ffmpeg ... -af aresample=ochl=5.1(side),loudnorm=... -c:a ac3 -b:a 640k`.
 
-`--add-track` keeps the original audio tracks unchanged and adds each normalized track after all
-other streams instead of replacing it. The added track is titled "Night mode" (`--add-track="Night"`
-sets another title), keeps the language of its source and is not the default track. For film
-sound loudnorm narrows the loudness range (dynamic mode), so the added track works as a night
-mode next to the full-range original.
+`--audio` chooses the audio tracks: `all` (default), or a list with one track per entry – an index
+(`0`), a language (`ger`, `de`: its first track) or `default` (the track marked as default, else
+the first). Languages also work in batch mode, where the same index can be another language in
+every file; a file without that language is reported as failed.
+
+`--add-track` keeps the original audio tracks unchanged and adds the normalized track after all
+other streams instead of replacing one. For film sound loudnorm narrows the loudness range (dynamic
+mode), so the added track works as a night mode next to the full-range original. By default one
+track is added, made from the default audio track; everything about it can be chosen:
+
+| Option | Effect on the added track |
+|---|---|
+| `--audio 1`, `--audio ger` | source track (several or `all`: one added track each) |
+| `--add-track="Night"` | title (default "Night mode") |
+| `--add-default` | becomes the default track instead of the original |
+| `--codec`, `--bitrate`, `--sample-rate` | encoding (default as above) |
+| `--lufs`, `--lra`, `--true-peak`, `--passes` | loudness targets and passes |
+
+```bash
+fastloud normalize film.mkv film-night.mkv --add-track="Night" --audio ger --lufs -16 --lra 7
+```
 
 Batch mode normalizes many files with the same options. Folders contribute their media files
 (`-r` also searches sub-folders, which are mirrored below the output folder):
