@@ -93,8 +93,10 @@ fn link_windows_static(prefix: &Path) {
         }
         let flags = [field("Libs:"), field("Libs.private:")];
         for flag in flags.into_iter().flatten().flat_map(str::split_whitespace) {
-            let Some(l) = flag.strip_prefix("-l").or(flag.strip_suffix(".lib")) else {
-                continue; // search paths: everything is in the prefix
+            // search paths (`-L…`, `-libpath:…`): everything is in the prefix
+            let name = flag.strip_prefix("-l").or(flag.strip_suffix(".lib"));
+            let Some(l) = name.filter(|_| !flag.starts_with("-libpath:")) else {
+                continue;
             };
             if linked.iter().any(|x| x == l) || msvc && l == "m" {
                 continue;

@@ -292,14 +292,18 @@ jobs:
             target
           key: cargo-windows-2025-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
+      # The checks after the build are independent: one run shows all problems.
       - name: Build
+        id: build
         run: cargo build --release
+
+      - name: Clippy
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # FFmpeg and the native engine choose their resampler kernels by CPU (D20).
       - name: Show the CPU
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         continue-on-error: true
         shell: pwsh
         run: |
@@ -307,19 +311,23 @@ jobs:
           "CPU: $((Get-CimInstance Win32_Processor)[0].Name) ($($simd -join ' '))" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
 
       - name: Tests without the native engine
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          cargo test --release --workspace -- --skip native::
+          cargo test --release --workspace --no-fail-fast -- --skip native::
 
       - name: Synthetic suite, reference backend
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python -I scripts/synth.py --backend reference | tee synth-reference.log
           echo "Windows x86_64, reference: $(tail -n 1 synth-reference.log)" >> "$GITHUB_STEP_SUMMARY"
 
       # A program of its own that depends on the crate, as docs/library.md has it.
       - name: Library as a git dependency of another program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python -I scripts/external.py --git --static "$FASTLOUD_FFMPEG_STATIC"
 
       - name: Native engine (reported, not gating yet)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         continue-on-error: true
         run: |
           rc=0
@@ -337,4 +345,5 @@ jobs:
           path: |
             *.log
             work/synth/summary.json
+            work/ffmpeg/n9.0.2-static/lib/pkgconfig/*.pc
           if-no-files-found: ignore
