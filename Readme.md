@@ -239,6 +239,10 @@ temporary name and renamed when it is complete; an existing output is skipped (`
 so an interrupted run resumes where it stopped. No output may replace an input file. `--dry-run`
 lists the planned files, `--json` prints a report per file.
 
+Ctrl-C stops a run within a moment, in batch mode the whole batch. Temporary files are removed, an output that was there
+before is unchanged, and finished files of a batch stay. A second Ctrl-C ends the program at once, without
+cleaning up.
+
 Further functions:
 
 ```bash

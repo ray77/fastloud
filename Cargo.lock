@@ -295,9 +295,11 @@ dependencies = [
  "clap",
  "fastloud",
  "fastloud-ffi",
+ "libc",
  "log",
  "serde",
  "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

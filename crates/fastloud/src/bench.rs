@@ -22,6 +22,7 @@
 //! CPU time (`getrusage`) per run.
 
 use crate::av::{self, ChannelLayout, Decoder, Frame, InputFile, Packet, Recv};
+use crate::cancel::CancelToken;
 use crate::chain::{Backend, Chain, Converter};
 use crate::error::{Error, Result, invalid};
 use crate::graph::{LoudnormGraph, SinkSpec};
@@ -117,6 +118,8 @@ pub struct BenchOptions {
     pub e2e_output: Option<PathBuf>,
     /// Implementation measured by every stage except `decode`.
     pub backend: Backend,
+    /// Stops the benchmark ([`Error::Cancelled`]).
+    pub cancel: CancelToken,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -275,7 +278,13 @@ fn fmt_desc(fmt: ff::AVSampleFormat, rate: i32) -> String {
 
 /// Decodes up to `limit` samples of absolute stream `si`. With `keep` the
 /// frames are returned (timestamps as the pipeline sets them).
-fn decode(path: &Path, si: usize, limit: Option<u64>, keep: bool) -> Result<Decoded> {
+fn decode(
+    path: &Path,
+    si: usize,
+    limit: Option<u64>,
+    keep: bool,
+    cancel: &CancelToken,
+) -> Result<Decoded> {
     let mut input = InputFile::open(path)?;
     input.discard_all_except(&[si]);
     let st = input.stream(si);
@@ -297,6 +306,7 @@ fn decode(path: &Path, si: usize, limit: Option<u64>, keep: bool) -> Result<Deco
     };
     let mut eof = false;
     while !eof {
+        cancel.check()?;
         let got = input.read(&mut pkt)?;
         if got && pkt.stream_index() != si {
             pkt.unref();
@@ -418,7 +428,11 @@ impl Proc {
 
 /// Pushes new references to `frames` through `p`, returning the output
 /// sample count and the statistics, if any.
-fn run_proc(mut p: Proc, frames: &[Frame]) -> Result<(u64, Option<LoudnormStats>)> {
+fn run_proc(
+    mut p: Proc,
+    frames: &[Frame],
+    cancel: &CancelToken,
+) -> Result<(u64, Option<LoudnormStats>)> {
     let mut out = Frame::new();
     let mut n = 0u64;
     let mut drain = |p: &mut Proc| -> Result<()> {
@@ -433,6 +447,7 @@ fn run_proc(mut p: Proc, frames: &[Frame]) -> Result<(u64, Option<LoudnormStats>
         }
     };
     for f in frames {
+        cancel.check()?;
         let mut r = f.new_ref()?;
         p.push(Some(&mut r))?;
         drain(&mut p)?;
@@ -517,7 +532,7 @@ pub fn benchmark(
             ));
         }
         say("loading audio into memory");
-        let d = decode(input_path, si, limit, true)?;
+        let d = decode(input_path, si, limit, true, &opts.cancel)?;
         audio_seconds = d.samples as f64 / d.rate as f64;
         desc = format!(
             "{} {} {}ch {}",
@@ -553,7 +568,8 @@ pub fn benchmark(
                 Stage::Decode => {
                     detail = format!("{} -> {}", d.codec, fmt_desc(d.format, d.rate));
                     for i in 0..rounds {
-                        let (r, _) = measure(|| decode(input_path, si, limit, false))?;
+                        let (r, _) =
+                            measure(|| decode(input_path, si, limit, false, &opts.cancel))?;
                         if i >= opts.warmup {
                             runs.push(r);
                         }
@@ -679,7 +695,7 @@ pub fn benchmark(
                                     None,
                                 )?),
                             };
-                            run_proc(p, frames)
+                            run_proc(p, frames, &opts.cancel)
                         })?;
                         if let Some(st) = st {
                             stats = Some(st);
@@ -713,6 +729,7 @@ pub fn benchmark(
                     &CommonOptions {
                         audio: opts.audio.clone(),
                         backend: opts.backend,
+                        cancel: opts.cancel.clone(),
                         ..Default::default()
                     },
                     None,

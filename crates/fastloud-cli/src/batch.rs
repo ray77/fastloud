@@ -4,7 +4,7 @@
 //! Every output is written under a hidden temporary name next to its final
 //! path and renamed when it is complete (as every `normalize` run does), so
 //! an interrupted run leaves no half-written file behind and a rerun skips
-//! the files already done.
+//! the files already done. Ctrl-C stops the whole run, not just one file.
 
 use crate::{Display, ProgressFn, RunArgs, fmt_time, json_line, json_progress, progress_printer};
 use anyhow::{Context, Result, bail};
@@ -71,7 +71,7 @@ struct Job {
 struct Outcome {
     input: PathBuf,
     output: PathBuf,
-    /// `ok`, `skipped` or `failed`.
+    /// `ok`, `skipped`, `failed` or `cancelled` (also: never started).
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -122,11 +122,11 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
             let (jobs, next, done, outcomes, status) = (&jobs, &next, &done, &outcomes, &status);
             let (params, enc, common, run) = (&params, &enc, &common, &a.run);
             s.spawn(move || {
-                loop {
+                while !common.cancel.is_cancelled() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(i) else { break };
                     let o = if job.output.exists() && !a.overwrite {
-                        Outcome::skipped(job)
+                        Outcome::untouched(job, "skipped")
                     } else {
                         let progress = status.progress(slot, i, job);
                         crate::set_log_context(Some(job.name.clone()));
@@ -146,11 +146,13 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
         .into_inner()
         .unwrap()
         .into_iter()
-        .map(|o| o.expect("every job ran"))
+        .zip(&jobs)
+        .map(|(o, job)| o.unwrap_or_else(|| Outcome::untouched(job, "cancelled")))
         .collect();
     let wall = t0.elapsed().as_secs_f64();
     let count = |st: &str| outcomes.iter().filter(|o| o.status == st).count();
     let (ok, skipped, failed) = (count("ok"), count("skipped"), count("failed"));
+    let cancelled = count("cancelled");
     let media: f64 = outcomes
         .iter()
         .filter(|o| o.status == "ok")
@@ -160,7 +162,8 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
         let j = serde_json::json!({
             "backend": common.backend, "params": params, "passes": a.run.passes,
             "tracks": common.tracks, "jobs": threads, "seconds": wall, "media_seconds": media,
-            "ok": ok, "skipped": skipped, "failed": failed, "files": outcomes,
+            "ok": ok, "skipped": skipped, "failed": failed, "cancelled": cancelled,
+            "files": outcomes,
         });
         println!("{}", serde_json::to_string_pretty(&j)?);
     } else {
@@ -169,11 +172,18 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
         } else {
             String::new()
         };
+        let rest = match cancelled {
+            0 => String::new(),
+            n => format!(", {n} cancelled"),
+        };
         println!(
-            "batch: {ok} normalized, {skipped} skipped, {failed} failed; {} of media in {}{speed}, {threads} at a time",
+            "batch: {ok} normalized, {skipped} skipped, {failed} failed{rest}; {} of media in {}{speed}, {threads} at a time",
             fmt_time(media),
             fmt_time(wall)
         );
+    }
+    if cancelled > 0 {
+        return Err(fastloud::Error::Cancelled.into());
     }
     if failed > 0 {
         bail!("{failed} of {} files failed", outcomes.len());
@@ -182,11 +192,12 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
 }
 
 impl Outcome {
-    fn skipped(job: &Job) -> Self {
+    /// Of a file that was not processed.
+    fn untouched(job: &Job, status: &'static str) -> Self {
         Outcome {
             input: job.input.clone(),
             output: job.output.clone(),
-            status: "skipped",
+            status,
             error: None,
             duration: None,
             seconds: 0.0,
@@ -223,6 +234,7 @@ fn process(
         });
     let (status, error, reports) = match r {
         Ok(reports) => ("ok", None, reports),
+        Err(e) if crate::is_cancelled(&e) => ("cancelled", None, Vec::new()),
         Err(e) => ("failed", Some(format!("{e:#}")), Vec::new()),
     };
     Outcome {
@@ -470,6 +482,7 @@ impl Status {
                 format!("ok    {name}  ({:.1} s{speed})", o.seconds)
             }
             "skipped" => format!("skip  {name}  (output exists)"),
+            "cancelled" => format!("stop  {name}  (cancelled)"),
             _ => format!(
                 "FAIL  {name}: {}",
                 o.error.as_deref().unwrap_or("unknown error")

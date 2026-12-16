@@ -455,3 +455,22 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   measurement (`ebur128`), 8 for the gain (`loudnorm`), 16 for the resampler; unchanged, all 157 pass. `scripts/synth.py` does not see such
   a change, because rounding to the encoder's 32-bit input hides it. With 0.0001 LU it reports 31 MISMATCH in 44 runs with
   `native` and with `auto`, and none with `reference`.
+
+## D28 – Ctrl-C in the CLI (2026-12-16)
+* Before, Ctrl-C killed the CLI, and hidden part and spool files stayed next to the output. Now the first Ctrl-C cancels the
+  `CancelToken` (D21) that every run of the CLI gets, and the ordinary way out of the library cleans up. A second one ends the
+  program at once, because the first one has no effect while a read hangs.
+* Exit code 130, also for SIGTERM: one code for "cancelled" is simpler for a calling program than 130 and 143.
+* A file that was completed before the signal took effect counts as done. `batch` therefore returns 130 only if some file was left out.
+* Own handler (`crates/fastloud-cli/src/interrupt.rs`) instead of the crate `ctrlc`. Its licence (MIT or Apache-2.0) would fit, but:
+  * it needs a thread and, on Unix, a pipe, because its callback may do anything. Here an atomic flag is all there is to set,
+    which a signal handler may do itself;
+  * it also takes over a SIGINT that was ignored at the start, so that Ctrl-C would hit background jobs of a shell script;
+  * `libc` and `windows-sys` are in the program anyway, so there is no new dependency.
+* Only the CLI does this. A signal handler belongs to the whole process, so the library, which runs inside other programs, never
+  installs one. Within the CLI it is installed by the commands that hand the token on; `probe` and `devices` end as before.
+* Not covered: closing the terminal window (SIGHUP, `CTRL_CLOSE_EVENT`) still kills the program.
+* Checked by `crates/fastloud-cli/tests/interrupt.rs` with the real program and real signals: a single file with two tracks in pass 1 and in both
+  runs of pass 2, with and without an existing output; `batch` with one and two files at a time, and its rerun; the second signal
+  while a read hangs; an ignored signal. On Windows the test sends Ctrl-Break, because Ctrl-C cannot be sent to another
+  process group; the second signal has no test there. When this was written, the Windows part had only been cross-built, not run.

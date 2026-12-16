@@ -211,7 +211,8 @@ Remaining time: `seconds_since_the_call * (1.0 - fraction) / fraction`.
   return. It cannot borrow local variables; move clones into it.
 * **Cancelling:** `cancel()` on any clone of the token, from any thread. The call returns `Error::Cancelled`, normally
   within 0.1 s. A token stays cancelled, so make a new one for every run. A read that hangs, e.g. on a network
-  drive that does not answer, cannot be interrupted.
+  drive that does not answer, cannot be interrupted. The library installs no signal handlers: if Ctrl-C is to
+  cancel, your program has to call `cancel()` itself.
 * **Files:** the output gets its name only when it is complete. After an error or cancelling, no temporary file is
   left and a file that was there before is unchanged. If the process is killed, hidden files
   (`.NAME.fastloud-part…`) can stay next to the output. `normalize` replaces an existing

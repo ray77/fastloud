@@ -13,6 +13,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 mod batch;
+mod interrupt;
 
 #[derive(Parser)]
 #[command(
@@ -248,6 +249,7 @@ impl RunArgs {
             audio: AudioSelection::parse(audio)?,
             tracks: TrackMode::parse(&self.tracks)?,
             backend: Backend::parse(&self.backend)?,
+            cancel: interrupt::token(),
             ..Default::default()
         })
     }
@@ -354,9 +356,18 @@ fn main() {
     let cli = Cli::parse_from(args);
     init_logging(cli.verbose);
     if let Err(e) = run(cli) {
+        if is_cancelled(&e) {
+            eprintln!("fastloud: {e:#}");
+            std::process::exit(interrupt::EXIT_CODE.into());
+        }
         eprintln!("fastloud: error: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// Whether `e` says that Ctrl-C ended the run.
+fn is_cancelled(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(fastloud::Error::Cancelled))
 }
 
 /// Index of the first argument behind the program name and the leading global
@@ -671,6 +682,7 @@ fn cmd_analyze(a: AnalyzeArgs, display: Display) -> Result<()> {
         audio: AudioSelection::parse(&a.audio)?,
         tracks: TrackMode::parse(&a.tracks)?,
         backend: Backend::parse(&a.backend)?,
+        cancel: interrupt::token(),
         ..Default::default()
     };
     let duration = fastloud::probe::probe(&a.input)
@@ -753,6 +765,7 @@ fn cmd_pcm(a: PcmArgs) -> Result<()> {
     let common = CommonOptions {
         hash_pcm: true,
         backend,
+        cancel: interrupt::token(),
         ..Default::default()
     };
     let mut reports = Vec::new();
@@ -763,8 +776,8 @@ fn cmd_pcm(a: PcmArgs) -> Result<()> {
     if a.two_pass {
         let c = CommonOptions {
             audio: AudioSelection::Indices(vec![a.audio]),
-            backend,
-            ..Default::default()
+            hash_pcm: false,
+            ..common.clone()
         };
         let r = if fastloud::replay_enabled() && !to_stdout {
             let (r, t) = pipeline::analyze_traced(&a.input, &params, &c, None)?;
@@ -857,6 +870,7 @@ fn cmd_benchmark(a: BenchArgs, quiet: bool) -> Result<()> {
         passes: a.passes,
         e2e_output,
         backend: Backend::parse(&a.backend)?,
+        cancel: interrupt::token(),
     };
     let say = |s: &str| eprintln!("benchmark: {s}");
     let r = bench::benchmark(

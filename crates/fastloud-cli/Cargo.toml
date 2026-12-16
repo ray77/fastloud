@@ -18,8 +18,16 @@ anyhow = "1"
 log = "0.4"
 fastloud-ffi = { path = "../fastloud-ffi" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 anstyle-query = "1"
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
 
 [features]
 # Adds the diagnostic backend `native-cref`.

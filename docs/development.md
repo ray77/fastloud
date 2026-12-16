@@ -151,9 +151,25 @@ fastloud input.mkv output.mkv --lufs -16 --progress json --json 2>progress.jsonl
 
 A line comes at most every 200 ms, plus one at the end of every run. In a batch run every file that is dealt
 with adds a line `{"type":"file","input":…,"output":…,"file":3,"files":10,"finished":4,"status":"ok","seconds":12.3}`
-with `status` `ok`, `skipped` or `failed` (then also `error`); it replaces the result line for people. With
+with `status` `ok`, `skipped`, `failed` (then also `error`) or `cancelled`; it replaces the result line for people. With
 `--jobs` the lines of several files are interleaved. New fields and types may be added. The exit code is 0
-only if everything succeeded.
+only if everything succeeded, and 130 after cancelling (next section).
+
+### Cancelling
+
+Ctrl-C cancels `normalize`, `batch`, `analyze`, `pcm` and `benchmark`; so does SIGTERM on Unix, and Ctrl-Break on Windows.
+Another program can use these signals, too (D28).
+
+* The program stops, normally within 0.1 s, removes its temporary files, leaves an output that was there before as it
+  was, writes `fastloud: cancelled` to stderr and ends with exit code 130. If the output had just been completed, the run
+  has succeeded: exit code 0.
+* `batch` stops as a whole, also with `--jobs`. Finished files stay, so the same command later does the rest. The report of
+  `--json` still comes; files that were stopped or not started have the status `cancelled`.
+* A second signal ends the program at once, with the same exit code. Hidden temporary files can then stay next to the output. This is the
+  way out when reading hangs, e.g. on a network drive that does not answer.
+* `pcm` has no temporary file: what it has written so far stays.
+* A signal that was ignored when the program started stays ignored, e.g. SIGINT for background jobs of a shell script.
+* Closing the terminal window ends the program without cleaning up.
 
 Not yet implemented (Readme §6): `demux`, `mux`, GPU backends, non-strict mode.
 
