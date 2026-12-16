@@ -312,6 +312,14 @@ impl<E: Ebur128Api + Send + 'static> NativeChain<E> {
                 Some(ln.split_in_meter()?)
             };
             let mut stages: Vec<Box<dyn Stage>> = Vec::new();
+            let mut up = up;
+            // Only where nothing slower follows: a down-conversion back to
+            // the output rate (and, behind it, the encoder) takes longer than
+            // the unsplit up-conversion, so splitting would only add CPU
+            // time. In practice: the analysis pass.
+            if down.is_pass() {
+                up.split_channels()?;
+            }
             if !up.is_pass() {
                 stages.push(Box::new(ConvStage(SendBox(up))));
             }
@@ -502,6 +510,11 @@ impl Converter {
     pub fn pull(&mut self, frame: &mut Frame) -> Result<Recv> {
         self.0.pull(frame)
     }
+
+    /// See [`Conv::split_channels`] (the up-conversion of the threaded chain).
+    pub fn split_channels(&mut self) -> Result<()> {
+        self.0.split_channels()
+    }
 }
 
 /// One conversion step: what libavfilter's format negotiation inserts between
@@ -523,14 +536,182 @@ enum Conv {
 }
 
 struct NativeConv {
+    /// All channels, or in split mode the channels before `Half::lo`.
     rs: Resampler,
     in_fmt: SampleFormat,
+    /// Channels of the stream.
+    channels: usize,
     out: SinkFormat,
     ready: VecDeque<OutFrame>,
     buf: Vec<OutFrame>,
     eof: bool,
     /// Buffers of the packed output frames.
     pool: FramePool,
+    /// Split mode (see [`Conv::split_channels`]): the other channels.
+    half: Option<Half>,
+    /// Split mode: output frames, both halves merged.
+    merged: VecDeque<Frame>,
+    /// Nothing was pushed yet.
+    fresh: bool,
+}
+
+/// What the helper thread of a split conversion is asked to do.
+enum HalfJob {
+    /// Convert the channels `lo..` of this frame; samples of earlier output
+    /// frames come back for reuse.
+    Frame(Frame, Vec<OutSamples>),
+    Eof,
+}
+
+/// The channels `lo..` of a split conversion: their own [`Resampler`] on a
+/// helper thread, one job per input frame.
+struct Half {
+    jobs: Option<std::sync::mpsc::Sender<HalfJob>>,
+    done: std::sync::mpsc::Receiver<Vec<OutFrame>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Samples of merged output frames, returned with the next job.
+    spare: Vec<OutSamples>,
+    /// Jobs sent whose result has not come back yet.
+    in_flight: usize,
+    /// Output frames of this thread's half not merged yet.
+    own: VecDeque<OutFrame>,
+    /// Output frames of the helper's half not merged yet.
+    other: VecDeque<OutFrame>,
+}
+
+/// Jobs the helper of a split conversion may be behind before the caller
+/// waits for it: the two halves run side by side instead of in lock step.
+const SPLIT_DEPTH: usize = 8;
+
+impl Drop for Half {
+    fn drop(&mut self) {
+        self.jobs = None; // ends the helper's loop
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Half {
+    fn spawn(mut rs: Resampler, lo: usize, in_fmt: SampleFormat) -> Result<Half> {
+        let (jtx, jrx) = std::sync::mpsc::channel::<HalfJob>();
+        let (dtx, drx) = std::sync::mpsc::channel::<Vec<OutFrame>>();
+        let thread = std::thread::Builder::new()
+            .name("fastloud-conv2".into())
+            .spawn(move || {
+                let mut out = Vec::new();
+                for job in jrx {
+                    match job {
+                        HalfJob::Frame(f, spare) => {
+                            for s in spare {
+                                rs.recycle(s);
+                            }
+                            let ch = rs.config().channels;
+                            let nb = f.nb_samples();
+                            // SAFETY: a planar frame of the checked format with
+                            // `lo + ch` planes of `nb` samples (push_frame).
+                            unsafe {
+                                let ed = (*f.as_ptr()).extended_data;
+                                match in_fmt {
+                                    SampleFormat::Fltp => {
+                                        let planes: Vec<&[f32]> = (lo..lo + ch)
+                                            .map(|c| {
+                                                std::slice::from_raw_parts(
+                                                    *ed.add(c) as *const f32,
+                                                    nb,
+                                                )
+                                            })
+                                            .collect();
+                                        rs.push(
+                                            &InFrame {
+                                                nb_samples: nb,
+                                                pts: f.pts(),
+                                                samples: InSamples::Fltp(&planes),
+                                            },
+                                            &mut out,
+                                        );
+                                    }
+                                    _ => {
+                                        let planes: Vec<&[f64]> = (lo..lo + ch)
+                                            .map(|c| {
+                                                std::slice::from_raw_parts(
+                                                    *ed.add(c) as *const f64,
+                                                    nb,
+                                                )
+                                            })
+                                            .collect();
+                                        rs.push(
+                                            &InFrame {
+                                                nb_samples: nb,
+                                                pts: f.pts(),
+                                                samples: InSamples::Dblp(&planes),
+                                            },
+                                            &mut out,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        HalfJob::Eof => rs.finish(&mut out),
+                    }
+                    if dtx.send(std::mem::take(&mut out)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| crate::error::Error::Invalid(format!("conversion thread: {e}")))?;
+        Ok(Half {
+            jobs: Some(jtx),
+            done: drx,
+            thread: Some(thread),
+            spare: Vec::new(),
+            in_flight: 0,
+            own: VecDeque::new(),
+            other: VecDeque::new(),
+        })
+    }
+
+    fn send(&mut self, job: HalfJob) -> Result<()> {
+        match &self.jobs {
+            Some(tx) if tx.send(job).is_ok() => {
+                self.in_flight += 1;
+                Ok(())
+            }
+            _ => invalid("conversion thread stopped"),
+        }
+    }
+
+    /// Takes the helper's results: those already there, then waiting while
+    /// more than `keep` jobs are outstanding.
+    fn receive(&mut self, keep: usize) -> Result<()> {
+        use std::sync::mpsc::TryRecvError;
+        loop {
+            let got = if self.in_flight > keep {
+                self.done.recv().ok()
+            } else {
+                match self.done.try_recv() {
+                    Ok(v) => Some(v),
+                    Err(TryRecvError::Empty) => return Ok(()),
+                    Err(TryRecvError::Disconnected) => None,
+                }
+            };
+            match got {
+                Some(v) if self.in_flight > 0 => {
+                    self.in_flight -= 1;
+                    self.other.extend(v);
+                }
+                Some(_) => return invalid("split conversion out of step"),
+                None if self.in_flight == 0 => return Ok(()),
+                None => return invalid("conversion thread stopped"),
+            }
+        }
+    }
+}
+
+/// Whether a native up-conversion may split its channels over two threads:
+/// on unless the environment says `FASTLOUD_UP_SPLIT=0`.
+fn split_default() -> bool {
+    std::env::var("FASTLOUD_UP_SPLIT").map_or(true, |v| v != "0")
 }
 
 fn native_fmt(f: ff::AVSampleFormat) -> Option<SampleFormat> {
@@ -596,11 +777,15 @@ impl Conv {
             return Ok(Conv::Native(Box::new(NativeConv {
                 rs,
                 in_fmt,
+                channels: in_layout.nb_channels(),
                 out,
                 ready: VecDeque::new(),
                 buf: Vec::new(),
                 eof: false,
                 pool: FramePool::new(),
+                half: None,
+                merged: VecDeque::new(),
+                fresh: true,
             })));
         }
         log::debug!("conversion {what}: libswresample");
@@ -636,14 +821,61 @@ impl Conv {
                         f.unref();
                     }
                     None => {
+                        if let Some(h) = &mut n.half {
+                            h.send(HalfJob::Eof)?;
+                        }
                         n.rs.finish(&mut n.buf);
                         n.eof = true;
                     }
                 }
-                n.ready.extend(n.buf.drain(..));
-                Ok(())
+                n.collect()
             }
         }
+    }
+
+    /// Splits a native conversion of planar input to packed `dbl` at a
+    /// different rate (the up-conversion before loudnorm) over two threads:
+    /// the second half of the channels gets its own [`Resampler`] on a
+    /// helper thread. A resampler's state (`index`/`frac`, buffer fill)
+    /// depends only on the frame sizes, never on the samples, and every
+    /// channel is computed on its own, so both halves deliver the same
+    /// frames (sizes, pts) with exactly the samples of one resampler for
+    /// all channels. Must be called before the first frame; does nothing for
+    /// other conversions or with `FASTLOUD_UP_SPLIT=0`.
+    pub(crate) fn split_channels(&mut self) -> Result<()> {
+        let Conv::Native(n) = self else { return Ok(()) };
+        let cfg = *n.rs.config();
+        if !split_default()
+            || !n.fresh
+            || n.half.is_some()
+            || n.channels < 2
+            || cfg.in_rate == cfg.out_rate
+            || !matches!(n.in_fmt, SampleFormat::Fltp | SampleFormat::Dblp)
+            || n.out.sample_fmt != ff::AV_SAMPLE_FMT_DBL
+        {
+            return Ok(());
+        }
+        let lo = n.channels.div_ceil(2);
+        // Each half delivers planar output of its internal type; the merge
+        // casts to double (exactly the cast of `out_convert`).
+        let sub_fmt = if n.in_fmt == SampleFormat::Fltp {
+            SampleFormat::Fltp
+        } else {
+            SampleFormat::Dblp
+        };
+        let sub = |channels| {
+            Resampler::new(Config {
+                channels,
+                out_fmt: sub_fmt,
+                ..cfg
+            })
+            .or_else(|e| invalid(format!("split conversion: {e}")))
+        };
+        let a = sub(lo)?;
+        let b = sub(n.channels - lo)?;
+        n.half = Some(Half::spawn(b, lo, n.in_fmt)?);
+        n.rs = a;
+        Ok(())
     }
 
     fn pull(&mut self, frame: &mut Frame) -> Result<Recv> {
@@ -655,6 +887,14 @@ impl Conv {
                     Ok(Recv::Got)
                 }
                 None if *eof => Ok(Recv::Eof),
+                None => Ok(Recv::Again),
+            },
+            Conv::Native(n) if n.half.is_some() => match n.merged.pop_front() {
+                Some(f) => {
+                    *frame = f;
+                    Ok(Recv::Got)
+                }
+                None if n.eof => Ok(Recv::Eof),
                 None => Ok(Recv::Again),
             },
             Conv::Native(n) => match n.ready.pop_front() {
@@ -671,14 +911,58 @@ impl Conv {
 }
 
 impl NativeConv {
+    /// Moves what the resampler(s) delivered to the output queue; in split
+    /// mode merges each frame of this thread's half with the helper's.
+    fn collect(&mut self) -> Result<()> {
+        let Some(h) = &mut self.half else {
+            self.ready.extend(self.buf.drain(..));
+            return Ok(());
+        };
+        h.own.extend(self.buf.drain(..));
+        h.receive(if self.eof { 0 } else { SPLIT_DEPTH })?;
+        if self.eof && h.own.len() != h.other.len() {
+            return invalid("split conversion out of step");
+        }
+        while !h.own.is_empty() && !h.other.is_empty() {
+            let (a, b) = (h.own.pop_front().unwrap(), h.other.pop_front().unwrap());
+            if (a.nb_samples, a.pts, a.duration) != (b.nb_samples, b.pts, b.duration) {
+                return invalid("split conversion out of step");
+            }
+            let n = a.nb_samples;
+            let mut f = self.pool.packed_audio(
+                ff::AV_SAMPLE_FMT_DBL,
+                self.out.sample_rate,
+                &self.out.ch_layout,
+                n,
+            )?;
+            {
+                // SAFETY: a fresh pooled frame, no other reference.
+                let dst: &mut [f64] = unsafe { f.dbl_samples_mut() };
+                interleave(dst, &a.samples, &b.samples, n);
+            }
+            f.set_pts(a.pts);
+            f.set_duration(a.duration);
+            f.set_time_base(self.out.time_base);
+            self.merged.push_back(f);
+            self.rs.recycle(a.samples);
+            h.spare.push(b.samples);
+        }
+        Ok(())
+    }
+
     fn push_frame(&mut self, f: &Frame) -> Result<()> {
         let ch = self.rs.config().channels;
         let nb = f.nb_samples();
         if f.format() != self.in_fmt_av()
-            || f.channels() != ch
+            || f.channels() != self.channels
             || f.sample_rate() != self.rs.config().in_rate
         {
             return invalid("audio format changed mid-stream");
+        }
+        self.fresh = false;
+        if let Some(h) = &mut self.half {
+            let spare = std::mem::take(&mut h.spare);
+            h.send(HalfJob::Frame(f.new_ref()?, spare))?;
         }
         let pts = f.pts();
         // SAFETY: the frame holds `nb` samples of the checked format in
@@ -799,6 +1083,26 @@ fn out_frame(o: &OutFrame, fmt: &SinkFormat, pool: &mut FramePool) -> Result<Fra
     Ok(f)
 }
 
+/// Writes the planes of `a` and then of `b` (`f32` or `f64`, both the same)
+/// as the channels of the packed `dbl` buffer `dst`, `n` samples, row by row;
+/// the `f32 -> f64` cast is the one of `out_convert`.
+fn interleave(dst: &mut [f64], a: &OutSamples, b: &OutSamples, n: usize) {
+    fn rows<T: Copy>(dst: &mut [f64], a: &[Vec<T>], b: &[Vec<T>], n: usize, f: impl Fn(T) -> f64) {
+        let planes: Vec<&[T]> = a.iter().chain(b).map(|p| &p[..n]).collect();
+        let ch = planes.len();
+        for (i, row) in dst[..n * ch].chunks_exact_mut(ch).enumerate() {
+            for (d, p) in row.iter_mut().zip(&planes) {
+                *d = f(p[i]);
+            }
+        }
+    }
+    match (a, b) {
+        (OutSamples::Fltp(a), OutSamples::Fltp(b)) => rows(dst, a, b, n, |x| x as f64),
+        (OutSamples::Dblp(a), OutSamples::Dblp(b)) => rows(dst, a, b, n, |x| x),
+        _ => unreachable!("split halves deliver planar samples of one type"),
+    }
+}
+
 /// An empty frame that only describes a format (all `LoudnormGraph` needs to
 /// set up its source).
 fn format_frame(fmt: ff::AVSampleFormat, rate: i32, layout: &ChannelLayout) -> Result<Frame> {
@@ -909,6 +1213,13 @@ mod tests {
                         for c in 0..ch {
                             for i in 0..n {
                                 *(*ed.add(c) as *mut f32).add(i) = vals[i * ch + c] as f32;
+                            }
+                        }
+                    }
+                    ff::AV_SAMPLE_FMT_DBLP => {
+                        for c in 0..ch {
+                            for i in 0..n {
+                                *(*ed.add(c) as *mut f64).add(i) = vals[i * ch + c];
                             }
                         }
                     }
@@ -1061,6 +1372,74 @@ mod tests {
             dual_mono: true,
             ..dynamic()
         }
+    }
+
+    #[test]
+    fn split_conversion_equals_single() {
+        // The up-conversion with its channels split over two resamplers
+        // (two threads) against one resampler: same frames, bit for bit.
+        let mut splits = 0;
+        for (fmt, rate, ch) in [
+            (ff::AV_SAMPLE_FMT_FLTP, 48_000, 2),
+            (ff::AV_SAMPLE_FMT_FLTP, 48_000, 3),
+            (ff::AV_SAMPLE_FMT_FLTP, 44_100, 5),
+            (ff::AV_SAMPLE_FMT_FLTP, 48_000, 6),
+            (ff::AV_SAMPLE_FMT_FLTP, 96_000, 8),
+            (ff::AV_SAMPLE_FMT_DBLP, 48_000, 6),
+            (ff::AV_SAMPLE_FMT_DBLP, 44_100, 3),
+        ] {
+            let frames = source(
+                fmt,
+                rate,
+                ch,
+                2.5,
+                Shape::Music,
+                &[1536, 1, 997, 4096, 64],
+                7 + ch as u64,
+            );
+            let tb = ff::av_make_q(1, rate);
+            let spec = sink(ff::AV_SAMPLE_FMT_DBL, 192_000);
+            let mut conv = |split: bool| -> Vec<(Vec<u8>, usize, i64, i64)> {
+                let mut c = Conv::new(&frames[0], tb, &spec, true).unwrap();
+                if split {
+                    c.split_channels().unwrap();
+                    let Conv::Native(n) = &c else {
+                        panic!("native conversion expected")
+                    };
+                    assert!(n.half.is_some(), "split for {ch} ch");
+                    splits += 1;
+                }
+                let mut out = Vec::new();
+                let mut f = Frame::new();
+                let mut grab = |c: &mut Conv, out: &mut Vec<_>| loop {
+                    match c.pull(&mut f).unwrap() {
+                        Recv::Got => {
+                            let mut b = Vec::new();
+                            f.append_packed_bytes(&mut b);
+                            out.push((b, f.nb_samples(), f.pts(), f.duration()));
+                            f.unref();
+                        }
+                        r => return r,
+                    }
+                };
+                for fr in &frames {
+                    let mut r = fr.new_ref().unwrap();
+                    c.push(Some(&mut r)).unwrap();
+                    let _ = grab(&mut c, &mut out);
+                }
+                c.push(None).unwrap();
+                assert!(matches!(grab(&mut c, &mut out), Recv::Eof));
+                out
+            };
+            let a = conv(false);
+            let b = conv(true);
+            assert!(!a.is_empty());
+            assert_eq!(a.len(), b.len(), "{ch} ch: frame count");
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert!(x == y, "{ch} ch @ {rate}: frame {i} differs");
+            }
+        }
+        assert_eq!(splits, 7);
     }
 
     #[test]

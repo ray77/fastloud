@@ -218,3 +218,18 @@ seinen Compiler-Shim effektiv mit `-Os` (der Shim ersetzt alle `-O*`). Entscheid
   Paketreihenfolge, gleich dem Stand vor A1b und der FFmpeg-CLI (Abnahme `b8c481d`).
 * Kosten: Speicher für bis zu einen Ringumlauf 192-kHz-Frames je Spur und für die zurückgehaltenen
   Video-/Untertitelpakete der Verzögerung (M11).
+
+## D16 – Aufwärts-Resampler nur in der Analyse auf zwei Threads (2026-12-15)
+* #6 teilt die Kanäle der Aufwärtswandlung (48 → 192 kHz) auf zwei Resampler in zwei Threads auf.
+  Bitgleich ohne Prüfung: Der Zustand eines Resamplers hängt nur von den Framegrößen ab, jeder Kanal
+  wird für sich gerechnet (M13).
+* Gewinn und Kosten (M13): Die Stufe wird 1,6–1,7× schneller, e2e aber nur 6 % bei 8–11 % mehr
+  CPU-Zeit. Die Mehrkosten sinken nur mit dem Gewinn (gebündelte Aufträge); vermutlich mehr Arbeit
+  auf den Effizienzkernen.
+* Entscheidung des Auftraggebers: Aufteilung nur, wenn hinter loudnorm keine Abwärtswandlung folgt,
+  also in der Analyse (Pass 1, `analyze`). In Pass 2 und im einstufigen Lauf begrenzen Encoder und
+  Abwärts-Resampler, dort bliebe nur die CPU-Zeit. Ergebnis: −4–5 % Wandzeit für +5 % CPU-Zeit
+  (gegen −6 % / +10 % in beiden Pässen). Maßstab wie D13: CPU-Zeit zählt mit.
+* `FASTLOUD_UP_SPLIT=0` schaltet die Aufteilung ganz ab; seriell (`FASTLOUD_THREADS=0`) ist sie aus.
+* Wiedervorlage: Abwärts-Resampler aufteilen erst, wenn der Encoder nicht mehr begrenzt; Pass 1 der
+  nächsten Spur neben Pass 2 der vorigen (Encoder-gebunden) statt mehr Threads je Stufe.

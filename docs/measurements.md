@@ -639,3 +639,109 @@ e2e (`fastloud IN OUT`, 2 Pässe, Spur für Spur), Wandzeit in s (Spanne), CPU-S
 * loudnorm von 99,6 % (M11) auf 45 % belegt; der Rest des Threads ist jetzt vor allem Kopieren
   (Chunk-Zusammenbau, Ring).
 * Kritischer Pfad ist der Aufwärts-Resampler – nächster Schritt #6 (Kanäle auf zwei Threads).
+
+## M13 – Stufe 5: Aufwärts-Resampler auf zwei Threads (#6) (2026-12-15)
+Was sich geändert hat (`chain.rs`): Bei planarer Eingabe (`fltp`/`dblp`) mit Ratenwechsel nach
+gepacktem `dbl` (die Aufwärtswandlung vor loudnorm in der Thread-Kette) bekommen die Kanäle ab
+⌈n/2⌉ einen eigenen Resampler in einem Hilfsthread. Der Zustand eines Resamplers (`index`/`frac`,
+Pufferfüllung, Ausgabegrößen, pts) hängt nur von den Framegrößen ab, jeder Kanal wird für sich
+gerechnet; beide Hälften liefern also dieselben Frames mit genau den Samples eines einzigen Resamplers.
+Die Hälften werden direkt in den gepackten `dbl`-Frame geschrieben (Cast wie `out_convert`).
+`FASTLOUD_UP_SPLIT=0` schaltet die Aufteilung ab; seriell (`FASTLOUD_THREADS=0`) bleibt sie aus.
+
+### Erster Stand `064149a`: Hälften im Gleichschritt – kein Gewinn
+Abnahme vollständig identisch (18 Prüfungen inkl. ganzer Filme und `FASTLOUD_UP_SPLIT=0`), Messung
+`work/bench/20261215-130529-m13` (Load beim Start 1,8, am Ende 4,1):
+
+| Median, s (CPU-s) | testmovie1 lim / split | testmovie2 lim / split | testmovie3 lim / split |
+|---|---|---|---|
+| up | 0,487 / 0,446 | 0,765¹ / 0,450 | 0,487 / 0,443 |
+| chain | 0,637 / 0,638 | 0,635 / 0,636 | 0,635 / 0,639 |
+| e2e | 1,417 (5,10) / 1,478 (5,28) | 2,763 (10,17) / 2,843 (10,53) | 2,911 (10,43) / 3,021 (10,84) |
+
+¹ ein Ausreißer (0,487–0,838 s).
+
+Die Stufe wurde nur 8 % schneller, e2e 3–4 % langsamer. Profil (`work/profile/20261215-131501-m13-tm2`):
+Haupt- und Hilfsthread je nur 51–66 % belegt. Ursache: Je Eingangsframe (~3 750 je 120 s) schickte der
+Aufrufer den Auftrag, rechnete seine Hälfte und wartete dann auf den Hilfsthread – jeder Frame zahlte
+ein Aufwecken. Die Kette blieb unverändert, weil sie nicht mehr am Aufwärts-Resampler hängt.
+
+### Zweiter Stand: Hälften versetzt
+Der Hilfsthread darf bis zu 8 Aufträge zurückliegen; seine Ergebnisse werden abgeholt, sobald sie da
+sind, und zusammengeführt, wenn beide Hälften eines Frames vorliegen (am Ende alle). Das Zusammenführen
+schreibt den gepackten Frame zeilenweise statt in einem Durchgang je Ebene. Erster A/B-Vergleich
+(testmovie2, `benchmark`, 2 Runden, Load ~3,5 durch Spotlight):
+
+| Median, s | lim `ffd1529` | Gleichschritt `064149a` | versetzt |
+|---|---|---|---|
+| up | 0,486 / 0,486 | 0,445 / 0,449 | **0,295 / 0,309** |
+| chain | 0,634 / 0,640 | 0,635 / 0,644 | 0,623 / 0,645 |
+| e2e | 2,760 / 2,769 | 2,844 / 2,891 | **2,593 / 2,590** |
+
+Profil eines einstufigen Laufs (testmovie2, `--passes 1`, `work/profile/20261215-131925-up2async-tm2-1pass`):
+Mit Encoder ist der kritische Thread der AC3-Encoder von libavcodec (99 % belegt), dahinter der
+Abwärts-Resampler 192 → 48 kHz (88 %, Kern `resample_common_double` 66 %, `swr_convert` 18 %); die
+beiden Hälften des Aufwärts-Resamplers sind zu 57–59 % belegt. Den Abwärts-Resampler ebenso
+aufzuteilen bringt daher erst etwas, wenn der Encoder nicht mehr begrenzt.
+
+Abnahme `9bb87c8` vollständig identisch (18 Prüfungen wie oben). Messung `work/bench/20261215-144846-m13b`
+(Load 1,9 → 3,0), `lim` = `ffd1529`, `up2` = `9bb87c8`, Aufteilung in beiden Pässen:
+
+| Median, s (CPU-s) | testmovie1 lim / up2 | testmovie2 lim / up2 | testmovie3 lim / up2 |
+|---|---|---|---|
+| up | 0,486 / 0,294 | 0,492 / 0,294 | 0,487 / 0,303 |
+| chain | 0,634 / 0,621 | 0,636 / 0,621 | 0,654 / 0,624 |
+| e2e | 1,420 (5,11) / 1,333 (5,54) | 2,755 (10,08) / 2,603 (11,18) | 2,899 (10,33) / 2,727 (11,43) |
+| ffmpeg e2e | 24,45 (25,64) | 26,15 (55,27) | 25,93 (54,78) |
+
+Die Stufe ist 1,6–1,7× schneller, e2e 6 % schneller – aber mit 8–11 % mehr CPU-Zeit.
+
+### Woher die zusätzliche CPU-Zeit kommt
+Gleiches Binary, nur `FASTLOUD_UP_SPLIT` umgeschaltet (testmovie2 e2e, je 2 Läufe): ohne Aufteilung
+2,78–2,81 s / 10,26–10,31 CPU-s, mit 2,63–2,67 s / 11,32–11,66 CPU-s. Die Rechenarbeit ist bis auf das
+Zusammenführen dieselbe; mehr Aufträge und Aufwecken allein erklären die Differenz nicht:
+
+| Versuch (testmovie2 e2e, Load ~4,5) | Wandzeit s | CPU-s |
+|---|---|---|
+| je Frame ein Auftrag, Vorsprung 8 (Stand `9bb87c8`) | 2,626 | 11,35 |
+| je Frame, Vorsprung 32 | 2,659 | 11,30 |
+| Aufträge zu ≥ 2 048 Samples gebündelt, Vorsprung 8 | 2,661 | 11,22 |
+| gebündelt ≥ 4 096, Vorsprung 4 / 8 | 3,002 / 2,967 | 11,70 / 11,42 |
+| gebündelt ≥ 8 192, Vorsprung 4 | 2,883 | 11,04 |
+| gebündelt ≥ 16 384, Vorsprung 2 (eigenes Binary, Load ~3,5) | 2,91 | 10,47 |
+
+Weniger CPU-Zeit gab es nur zusammen mit mehr Wandzeit: Sobald die Hälften seltener nebeneinander
+laufen, sinkt beides wieder auf den Stand ohne Aufteilung. Vermutung (auf dem M1 nicht direkt
+gemessen): Mit mehr gleichzeitig rechnenden Threads landet mehr Arbeit auf den Effizienzkernen, die je
+Arbeit mehr CPU-Sekunden brauchen. Das Bündeln wurde wieder entfernt.
+
+### Nur in Pass 1
+Mit Encoder ist der Aufwärts-Resampler nicht der kritische Thread (Profil oben); dort bringt die
+Aufteilung kaum Wandzeit, kostet aber dieselbe CPU-Zeit. Gegenmessung, je 2 Läufe, Load 5,5–6,7:
+
+| e2e, s (CPU-s) | testmovie1 | testmovie2 |
+|---|---|---|
+| ohne Aufteilung | 1,44–1,46 (5,15–5,21) | 2,80–2,84 (10,36–10,40) |
+| in beiden Pässen | 1,36–1,37 (5,65) | 2,64–2,66 (11,41–11,43) |
+| nur in Pass 1 | 1,37–1,39 (5,41–5,57) | 2,69–2,71 (10,82–10,92) |
+
+In beiden Pässen: −6 % Wandzeit für +10 % CPU-Zeit; nur in Pass 1: −4–5 % für +5 %. Entscheidung
+des Auftraggebers: nur in Pass 1 (D16).
+
+### Abnahme `cffa03f` (Aufteilung nur in Pass 1)
+Bitvergleich: Tests 120 bestanden (5 ignoriert), Synth-Suite 119 PASS / 6 XFAIL / 0 Abweichungen,
+alle Clips, Zusatzfälle (starkes Limitieren, `--tracks parallel`, `FASTLOUD_UP_SPLIT=0`) und die drei
+ganzen Filme identisch (18 von 18); Paketreihenfolge in 4 von 4 Läufen gleich.
+
+Geschwindigkeit (`work/bench/20261215-191346-m13c`), Median aus 3 Läufen, e2e 2 Pässe, s (CPU-s). Der
+Lauf startete unter Last (Load 3,2, am Ende 5,2), die absoluten Werte liegen deshalb über M13b; gilt
+nur der Vergleich innerhalb des Laufs:
+
+| e2e | ohne Aufteilung `ffd1529` | nur Pass 1 `cffa03f` | ffmpeg |
+|---|---|---|---|
+| testmovie1 | 1,436 (5,14) | 1,426 (5,61) | 27,15 (28,02) |
+| testmovie2 | 3,400 (11,20) | 3,109 (11,46) | 28,31 (58,05) |
+| testmovie3 | 3,103 (11,07) | 2,973 (11,46) | 26,99 (56,44) |
+
+−1 / −9 / −4 % Wandzeit bei +9 / +2 / +4 % CPU-Zeit; die ruhigere Gegenmessung oben (−4–5 % für +5 %)
+bleibt die Grundlage von D16.
