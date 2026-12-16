@@ -246,7 +246,10 @@ jobs:
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           set "DEPS_PREFIX=%VCPKG_INSTALLATION_ROOT%\installed\x64-windows-static-md"
-          C:\msys64\usr\bin\bash.exe -lc "scripts/build-ffmpeg.sh > ffmpeg-build.log 2>&1 || { tail -n 100 ffmpeg-build.log; tail -n 60 work/ffmpeg/build-n9.0.2-static/ffbuild/config.log; exit 1; }"
+          C:\msys64\usr\bin\bash.exe -lc "scripts/build-ffmpeg.sh > ffmpeg-build.log 2>&1 || { tail -n 100 ffmpeg-build.log; tail -n 60 work/ffmpeg/build-n9.0.2-static/ffbuild/config.log; exit 1; }" || exit /b 1
+          rem which math functions cl.exe really calls; native/libm.rs has to call the same
+          for %%o in (libavfilter\ebur128 libavfilter\af_loudnorm libswresample\resample) do dumpbin /nologo /symbols work\ffmpeg\build-n9.0.2-static\%%o.o | findstr UNDEF >> ffmpeg-symbols.log
+          type ffmpeg-symbols.log
 
       - name: Save FFmpeg 9.0.2
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
