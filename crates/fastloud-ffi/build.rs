@@ -26,7 +26,11 @@ const LIBS: &[(&str, &str)] = &[
 fn check_static(prefix: &Path) {
     let lib = prefix.join("lib");
     for (name, _) in LIBS {
-        let archive = lib.join(format!("{name}.a"));
+        let mut archive = lib.join(format!("{name}.a"));
+        let msvc = lib.join(format!("{}.lib", name.trim_start_matches("lib")));
+        if msvc.exists() {
+            archive = msvc;
+        }
         assert!(
             archive.exists(),
             "FASTLOUD_FFMPEG_STATIC: {} does not exist (an absolute path to the prefix of a \

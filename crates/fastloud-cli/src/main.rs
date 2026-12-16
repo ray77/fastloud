@@ -335,6 +335,10 @@ struct BenchArgs {
 }
 
 fn main() {
+    // The progress line is erased with an escape sequence, which the classic
+    // Windows console only understands when asked to.
+    #[cfg(windows)]
+    let _ = anstyle_query::windows::enable_ansi_colors();
     let mut args: Vec<String> = std::env::args().collect();
     // `fastloud IN OUT ...` is shorthand for `fastloud normalize IN OUT ...`.
     let mut known: Vec<String> = Cli::command()

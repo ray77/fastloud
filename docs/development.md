@@ -22,6 +22,8 @@ Measurements: [`measurements.md`](measurements.md). CLI reference analysis: [`ff
 * libclang for bindgen (macOS: Command Line Tools)
 * Python 3 for the scripts (standard library only)
 
+Windows needs other tools and always a static FFmpeg: see [library.md](library.md#windows).
+
 ```bash
 git clone --recurse-submodules https://github.com/ray77/fastloud.git
 cargo build --release
@@ -58,7 +60,7 @@ target/release/fastloud devices       # "FFmpeg license: LGPL version 2.1 or lat
   `MACOSX_DEPLOYMENT_TARGET` and pass its prefix as `OPUS_PREFIX`.
 * The scripts in [Validation](#validation) take the static program with `--fastloud PATH`; they still need an `ffmpeg` with
   libopus on the `PATH` to compare with. `cargo test` runs with the switch, too.
-* Not covered: Intel Macs, Linux, Windows, code signing and notarization.
+* Not covered: Intel Macs, Linux, code signing and notarization. Windows: [library.md](library.md#windows).
 
 ### What a release has to contain
 
@@ -335,19 +337,26 @@ Short test excerpts without re-encoding: `ffmpeg -ss 600 -t 120 -i Samples/X.mkv
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push (and on pull requests from forks) on two fixed images:
-macOS arm64 (`macos-26`) and Linux x86_64 (`ubuntu-24.04`). Every step is a gate on both: fmt, clippy
+`.github/workflows/ci.yml` runs on every push (and on pull requests from forks) on three fixed images:
+macOS arm64 (`macos-26`), Linux x86_64 (`ubuntu-24.04`) and Windows x86_64 (`windows-2025`, described at the end of
+this section). Every step is a gate on the first two: fmt, clippy
 `-D warnings`, `cargo test --release --workspace` and the synthetic suite with `--backend native`. Linux also
 runs the suite with `--backend reference`, which tells a deviation of the native engine from one of the
 platform. Another step checks that the reference objects call the same function for `pow(10, x)` as
 `native/libm.rs` (`__exp10` on macOS, `pow` on Linux).
 
-Both jobs build FFmpeg from the pinned submodule with `scripts/build-ffmpeg.sh` (plus libopus for the
+These two jobs build FFmpeg from the pinned submodule with `scripts/build-ffmpeg.sh` (plus libopus for the
 Opus case) and never use a packaged FFmpeg: package managers move on (Homebrew is at 9.1), and only
 9.0.2 is the reference (D2). The install prefix and the objects `ebur128.o` (oracle) and `af_loudnorm.o` are cached under the
 pinned commit, the runner image and the hash of the build script, the cargo target directory under the
 Rust version and `Cargo.lock`. The images and the Rust version are pinned on purpose: compiler and libm
 decide the bits (D9). The real test films are not available in CI; tests that need them skip themselves.
+
+The Windows job builds everything static with MSVC as in [library.md](library.md#windows), with zlib, bzip2 and opus from
+the vcpkg of the image. Gates are clippy, all tests except `native::*`, the synthetic suite with
+`--backend reference`, and an external program (the example `gui_worker.rs` as a crate of its own) that runs
+without FFmpeg on the `PATH`. The `native::*` tests and the suite with `--backend native` are reported, not gating,
+until they have run on Windows once.
 
 ### x86_64
 

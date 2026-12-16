@@ -1,0 +1,2 @@
+# Windows checkouts convert line ends by default; bash does not accept CRLF.
+*.sh text eol=lf

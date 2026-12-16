@@ -380,3 +380,17 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   CLI fails there. `scripts/synth.py` against the ffmpeg 9.0.2 CLI gives 141 PASS, 6 XFAIL and 0 MISMATCH for the static and
   for the dynamic program, `scripts/passthrough.py` passes with both. Wall and CPU time are the same within 1.5 % (medians of 9
   and 21 runs on two clips, on a busy machine).
+
+## D23 – Windows: MSVC and a static FFmpeg (2026-12-16)
+* Cross-checked on macOS only so far; the first CI run decides (library.md, "What was checked").
+* Intended way: Rust's MSVC toolchain with FFmpeg 9.0.2 built by `cl.exe` through FFmpeg's own `--toolchain=msvc`, static,
+  with the same parts as D22. Libraries made with mingw-w64 need its C runtime and libgcc and do not fit into an MSVC program.
+  vcpkg has an FFmpeg port, but it is at 9.1; only zlib, bzip2 and opus come from there.
+* `-O2` instead of `-Os`: `cl.exe` optimizes nothing with `-Os` alone, and `-O2` is FFmpeg's default for it. The reference is
+  the `ffmpeg` program of the same build, as on the other platforms.
+* `fastloud-ffi` reads the `.pc` files of the static prefix itself on Windows, because pkg-config is rarely installed there.
+* C enums are `int` for MSVC and `unsigned int` for clang elsewhere. The build script makes the bindings uniform; casts at every
+  place would be forgotten on the platforms that do not need them.
+* `sha2-asm` supports no Windows target. `sha2` without it uses the SHA instructions of the CPU if there are any.
+* Replacing an output: `std::fs::rename` replaces on Windows, too, but fails while another program has the old file open. The
+  check comes before the first pass, so that it costs nobody a finished run.

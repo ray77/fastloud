@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 #
-# Format, lints, tests and the synthetic bit-identity suite on macOS arm64 and
-# Linux x86_64, against an FFmpeg built from the pinned submodule (n9.0.2).
+# Format, lints, tests and the synthetic bit-identity suite on macOS arm64,
+# Linux x86_64 and Windows x86_64, against an FFmpeg built from the pinned
+# submodule (n9.0.2).
 # See docs/development.md, section "Continuous integration".
 name: CI
 
@@ -176,6 +177,145 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-${{ matrix.os }}
+          path: |
+            *.log
+            work/synth/summary.json
+          if-no-files-found: ignore
+
+  # Everything static and built with MSVC, the way docs/library.md describes it.
+  windows:
+    name: Windows x86_64
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-2025
+    timeout-minutes: 120
+
+    steps:
+      # FFmpeg's configure and the scripts do not survive CRLF line ends.
+      - name: Keep line ends
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up paths
+        id: ffmpeg
+        run: |
+          echo "commit=$(git rev-parse HEAD:third_party/FFmpeg)" >> "$GITHUB_OUTPUT"
+          work="$(cygpath -m "$PWD")/work/ffmpeg"
+          {
+            echo "FASTLOUD_FFMPEG_STATIC=$work/n9.0.2-static"
+            echo "FASTLOUD_FFMPEG_PREFIX=$work/n9.0.2-static"
+            echo "FASTLOUD_FFMPEG_BUILD=$work/build-n9.0.2-static"
+          } >> "$GITHUB_ENV"
+          echo "$work/n9.0.2-static/bin" >> "$GITHUB_PATH"
+
+      - name: Restore FFmpeg 9.0.2
+        id: ffmpeg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            work/ffmpeg/n9.0.2-static
+            work/ffmpeg/build-n9.0.2-static/libavfilter/ebur128.o
+          key: ffmpeg-n9.0.2-static-${{ steps.ffmpeg.outputs.commit }}-windows-2025-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
+      - name: Install build dependencies
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed make diffutils nasm pkgconf" || exit /b 1
+          "%VCPKG_INSTALLATION_ROOT%\vcpkg.exe" install zlib bzip2 opus --triplet x64-windows-static-md
+
+      - name: Fetch the FFmpeg source
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          git submodule update --init --depth 1 third_party/FFmpeg
+          git -C third_party/FFmpeg fetch --depth 1 origin refs/tags/n9.0.2:refs/tags/n9.0.2
+          test "$(git -C third_party/FFmpeg rev-parse 'n9.0.2^{commit}')" = "${{ steps.ffmpeg.outputs.commit }}"
+
+      - name: Build FFmpeg 9.0.2
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        env:
+          STATIC: "1"
+          MSYS2_PATH_TYPE: inherit
+          CHERE_INVOKING: "1"
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          set "DEPS_PREFIX=%VCPKG_INSTALLATION_ROOT%\installed\x64-windows-static-md"
+          C:\msys64\usr\bin\bash.exe -lc "scripts/build-ffmpeg.sh > ffmpeg-build.log 2>&1 || { tail -n 100 ffmpeg-build.log; tail -n 60 work/ffmpeg/build-n9.0.2-static/ffbuild/config.log; exit 1; }"
+
+      - name: Save FFmpeg 9.0.2
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            work/ffmpeg/n9.0.2-static
+            work/ffmpeg/build-n9.0.2-static/libavfilter/ebur128.o
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+
+      - name: Check that the ffmpeg on PATH is 9.0.2
+        run: |
+          version=$(ffmpeg -version)
+          echo "$version"
+          [[ $version == "ffmpeg version n9.0.2 "* ]]
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-windows-2025-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Tests without the native engine
+        run: |
+          cargo test --release --workspace -- --skip native::
+
+      - name: Synthetic suite, reference backend
+        run: |
+          python -I scripts/synth.py --backend reference | tee synth-reference.log
+          echo "Windows x86_64, reference: $(tail -n 1 synth-reference.log)" >> "$GITHUB_STEP_SUMMARY"
+
+      # A program of its own that depends on the crate, as docs/library.md has it.
+      - name: External program
+        run: |
+          dir="$RUNNER_TEMP/external"
+          mkdir -p "$dir/src"
+          cp crates/fastloud/examples/gui_worker.rs "$dir/src/main.rs"
+          printf '%s\n' '[package]' 'name = "external"' 'version = "0.0.0"' 'edition = "2024"' \
+            '[dependencies]' "fastloud = { path = \"$(cygpath -m "$PWD")/crates/fastloud\" }" > "$dir/Cargo.toml"
+          cargo build --release --manifest-path "$dir/Cargo.toml" --target-dir "$dir/target"
+          # without FFmpeg and the other tools on the PATH
+          PATH=/c/Windows/System32:/usr/bin "$dir/target/release/external.exe" \
+            work/synth/multi.mkv "$(cygpath -m "$RUNNER_TEMP")/Größe 漢字.mkv"
+          ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$(cygpath -m "$RUNNER_TEMP")/Größe 漢字.mkv"
+
+      - name: Native engine (reported, not gating yet)
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo test --release -p fastloud --lib --no-fail-fast -- native:: > native-tests.log 2>&1 || rc=1
+          echo "Windows x86_64, native tests: $(grep '^test result' native-tests.log)" | tee -a "$GITHUB_STEP_SUMMARY"
+          python -I scripts/synth.py --backend native | tee synth-native.log || rc=1
+          echo "Windows x86_64, native: $(tail -n 1 synth-native.log)" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-windows-2025
           path: |
             *.log
             work/synth/summary.json

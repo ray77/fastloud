@@ -228,6 +228,7 @@ def main():
     ap.add_argument("--backend", help="fastloud --backend passed to ffref.py")
     ap.add_argument("--tracks", choices=("sequential", "parallel"), help="fastloud --tracks passed to ffref.py")
     a = ap.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8")  # the ANSI code page on Windows
     OUT.mkdir(parents=True, exist_ok=True)
     cases = D
     if a.only:

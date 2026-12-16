@@ -178,6 +178,8 @@ def main():
     ap.add_argument("--skip-ffmpeg-container", action="store_true",
                     help="only compare stats + PCM hashes (no reference mkv)")
     a = ap.parse_args()
+    for f in (sys.stdout, sys.stderr):
+        f.reconfigure(encoding="utf-8")  # the ANSI code page on Windows
 
     # ffmpeg runs in the work directory: the names of the stats files stay free
     # of `:` and `\`, which are special in a filter description.

@@ -18,6 +18,9 @@ anyhow = "1"
 log = "0.4"
 fastloud-ffi = { path = "../fastloud-ffi" }
 
+[target.'cfg(windows)'.dependencies]
+anstyle-query = "1"
+
 [features]
 # Adds the diagnostic backend `native-cref`.
 cref = ["fastloud/cref"]
