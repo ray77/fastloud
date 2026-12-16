@@ -87,6 +87,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bindings"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bindgen",
+ "pkg-config",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -297,7 +306,6 @@ version = "0.1.0"
 name = "fastloud-ffi"
 version = "0.1.0"
 dependencies = [
- "bindgen",
  "pkg-config",
 ]
 

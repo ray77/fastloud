@@ -96,7 +96,8 @@ jobs:
           EXTRA_CONFIGURE: --enable-libopus
         run: |
           unset PKG_CONFIG_PATH
-          git submodule update --init --depth 1 third_party/FFmpeg
+          # --checkout: .gitmodules says `update = none`, for Cargo
+          git submodule update --init --checkout --depth 1 third_party/FFmpeg
           # the tag makes this build report its version as n9.0.2
           git -C third_party/FFmpeg fetch --depth 1 origin refs/tags/n9.0.2:refs/tags/n9.0.2
           test "$(git -C third_party/FFmpeg rev-parse 'n9.0.2^{commit}')" = "${{ steps.ffmpeg.outputs.commit }}"
@@ -138,6 +139,10 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The committed bindings are the same on every platform (D23).
+      - name: FFmpeg bindings are up to date
+        run: cargo run -p bindings -- --check
 
       - name: Tests
         if: matrix.native_identical

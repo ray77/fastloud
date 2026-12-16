@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/*"]
+# without tools/bindings, which needs libclang
+default-members = ["crates/*", "tools/pcmdiff"]
 
 [workspace.package]
 version = "0.1.0"

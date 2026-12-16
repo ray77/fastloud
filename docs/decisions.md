@@ -355,3 +355,28 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   CLI fails there. `scripts/synth.py` against the ffmpeg 9.0.2 CLI gives 141 PASS, 6 XFAIL and 0 MISMATCH for the static and
   for the dynamic program, `scripts/passthrough.py` passes with both. Wall and CPU time are the same within 1.5 % (medians of 9
   and 21 runs on two clips, on a busy machine).
+
+## D23 – Committed FFmpeg bindings, bindgen only as a tool (2026-12-16)
+* `crates/fastloud-ffi/src/bindings.rs` is generated from the headers of n9.0.2 by `tools/bindings` and committed.
+  Before, the build script ran bindgen. That made every program that uses the library need libclang, and it could fail in
+  the user's own dependency tree: bindgen 0.73 accepts `syn` 2 and 3 and `prettyplease` 0.2 and 0.3, and Cargo can pick
+  a pair that does not compile (E0277), because FastLoud's `Cargo.lock` does not apply there.
+* One file for all 64-bit targets. Generated for macOS arm64 and x86_64, Linux x86_64 and arm64 (glibc) and Windows x86_64
+  (mingw), it differed only in what comes from the system headers: `va_list`, `FILE`, the numbers of anonymous
+  enums, and `unsigned long` in `AVIOContext`. The functions with the first two are left out, the enums renumbered, and
+  `AVIOContext`, of which only pointers are used, is opaque. Not checked: the MSVC target. There C enums are `int`, i.e. other
+  aliases of the same size.
+* Safety net: the file checks size and field offsets of every struct at compile time, and CI compares it with a fresh one.
+* The build script now refuses FFmpeg libraries of another major version. Before, "63 or newer" was enough, because the
+  bindings always came from the same headers. Within a major version FFmpeg only appends to public structs, so 9.1
+  fits; it has not been tested, and bit-identity is only claimed for 9.0.2 (D2).
+* A Cargo feature that runs bindgen was not added: nobody needs it, and features add up over a whole program.
+
+## D24 – Cargo does not fetch the FFmpeg submodule (2026-12-16)
+* Cargo checks out the submodules of a git dependency. For FastLoud that was FFmpeg's whole repository, more than
+  400 MB, for a build that does not use it. With `update = none` in `.gitmodules` Cargo skips it.
+* Price: a plain `git submodule update --init` and `git clone --recurse-submodules` skip it, too. `--checkout` overrides that;
+  the CI job, `scripts/build-ffmpeg.sh` (message) and the docs say so.
+* A program that wants FFmpeg inside therefore cannot build it from Cargo's checkout. The guide uses a clone of its own,
+  whose result can be kept anywhere (`FASTLOUD_FFMPEG_STATIC`). Letting the build script of the crate download or build
+  FFmpeg was rejected: network access and minutes of C compilation do not belong into `cargo build`.

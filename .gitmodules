@@ -1,4 +1,8 @@
+# Only scripts/build-ffmpeg.sh needs FFmpeg's source. `update = none` keeps Cargo
+# from fetching it (hundreds of MB) for every program that uses the library from
+# git. To get it: git submodule update --init --checkout --depth 1
 [submodule "third_party/FFmpeg"]
 	path = third_party/FFmpeg
 	url = https://github.com/FFmpeg/FFmpeg.git
 	shallow = true
+	update = none
