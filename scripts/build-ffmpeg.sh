@@ -58,7 +58,11 @@ build="$root/work/ffmpeg/build-$name"
 prefix="$root/work/ffmpeg/$name"
 jobs="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}"
 
-[ -x "$src/configure" ] || { echo "missing $src/configure (git submodule update --init)" >&2; exit 1; }
+[ -x "$src/configure" ] || {
+  echo "missing $src/configure, get FFmpeg's source first:" >&2
+  echo "  git submodule update --init --checkout --depth 1 third_party/FFmpeg" >&2
+  exit 1
+}
 
 pc() { # NAME VERSION LIBRARY INCLUDE_DIR: a .pc file for a library in the prefix
   printf '%s\n' "prefix=$prefix" "Name: $1" "Description: $1 (static)" "Version: $2" \

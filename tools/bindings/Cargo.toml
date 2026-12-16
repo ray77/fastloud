@@ -1,0 +1,12 @@
+[package]
+name = "bindings"
+description = "Generates crates/fastloud-ffi/src/bindings.rs from the headers of the pinned FFmpeg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+bindgen = "0.73"
+pkg-config = "0.3"

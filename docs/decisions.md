@@ -381,7 +381,32 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   for the dynamic program, `scripts/passthrough.py` passes with both. Wall and CPU time are the same within 1.5 % (medians of 9
   and 21 runs on two clips, on a busy machine).
 
-## D23 – Windows: MSVC and a static FFmpeg (2026-12-16)
+## D23 – Committed FFmpeg bindings, bindgen only as a tool (2026-12-16)
+* `crates/fastloud-ffi/src/bindings.rs` is generated from the headers of n9.0.2 by `tools/bindings` and committed.
+  Before, the build script ran bindgen. That made every program that uses the library need libclang, and it could fail in
+  the user's own dependency tree: bindgen 0.73 accepts `syn` 2 and 3 and `prettyplease` 0.2 and 0.3, and Cargo can pick
+  a pair that does not compile (E0277), because FastLoud's `Cargo.lock` does not apply there.
+* One file for all 64-bit targets. Generated for macOS arm64 and x86_64, Linux x86_64 and arm64 (glibc) and Windows x86_64
+  (mingw), it differed only in what comes from the system headers: `va_list`, `FILE`, the numbers of anonymous
+  enums, and `unsigned long` in `AVIOContext`. The functions with the first two are left out, the enums renumbered, and
+  `AVIOContext`, of which only pointers are used, is opaque. Not checked: the MSVC target. There C enums are `int`, i.e. other
+  aliases of the same size.
+* Safety net: the file checks size and field offsets of every struct at compile time, and CI compares it with a fresh one.
+* The build script now refuses FFmpeg libraries of another major version. Before, "63 or newer" was enough, because the
+  bindings always came from the same headers. Within a major version FFmpeg only appends to public structs, so 9.1
+  fits; it has not been tested, and bit-identity is only claimed for 9.0.2 (D2).
+* A Cargo feature that runs bindgen was not added: nobody needs it, and features add up over a whole program.
+
+## D24 – Cargo does not fetch the FFmpeg submodule (2026-12-16)
+* Cargo checks out the submodules of a git dependency. For FastLoud that was FFmpeg's whole repository, more than
+  400 MB, for a build that does not use it. With `update = none` in `.gitmodules` Cargo skips it.
+* Price: a plain `git submodule update --init` and `git clone --recurse-submodules` skip it, too. `--checkout` overrides that;
+  the CI job, `scripts/build-ffmpeg.sh` (message) and the docs say so.
+* A program that wants FFmpeg inside therefore cannot build it from Cargo's checkout. The guide uses a clone of its own,
+  whose result can be kept anywhere (`FASTLOUD_FFMPEG_STATIC`). Letting the build script of the crate download or build
+  FFmpeg was rejected: network access and minutes of C compilation do not belong into `cargo build`.
+
+## D26 – Windows: MSVC and a static FFmpeg (2026-12-16)
 * Cross-checked on macOS only so far; the first CI run decides (library.md, "What was checked").
 * Intended way: Rust's MSVC toolchain with FFmpeg 9.0.2 built by `cl.exe` through FFmpeg's own `--toolchain=msvc`, static,
   with the same parts as D22. Libraries made with mingw-w64 need its C runtime and libgcc and do not fit into an MSVC program.
@@ -389,8 +414,9 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
 * `-O2` instead of `-Os`: `cl.exe` optimizes nothing with `-Os` alone, and `-O2` is FFmpeg's default for it. The reference is
   the `ffmpeg` program of the same build, as on the other platforms.
 * `fastloud-ffi` reads the `.pc` files of the static prefix itself on Windows, because pkg-config is rarely installed there.
-* C enums are `int` for MSVC and `unsigned int` for clang elsewhere. The build script makes the bindings uniform; casts at every
-  place would be forgotten on the platforms that do not need them.
+* The committed bindings (D23) fit the MSVC target. Compared with a set generated for it, only the enums differ: `int` for MSVC,
+  `unsigned int` for clang elsewhere, the same size and calling convention. Uniform aliases also keep code that was written on
+  one platform compiling on the other.
 * `sha2-asm` supports no Windows target. `sha2` without it uses the SHA instructions of the CPU if there are any.
 * Replacing an output: `std::fs::rename` replaces on Windows, too, but fails while another program has the old file open. The
   check comes before the first pass, so that it costs nobody a finished run.

@@ -26,7 +26,6 @@ Needed for building only:
 
 * Visual Studio or its Build Tools with the C++ workload
 * Rust for `x86_64-pc-windows-msvc`
-* LLVM, for the `libclang.dll` that bindgen uses
 * [MSYS2](https://www.msys2.org) with `pacman -S make diffutils nasm pkgconf`, for FFmpeg's build system
 * [vcpkg](https://vcpkg.io) with `vcpkg install zlib bzip2 opus --triplet x64-windows-static-md`
 * Python 3, only for the check scripts
@@ -34,7 +33,9 @@ Needed for building only:
 Clone without converting line ends, which FFmpeg's `configure` does not survive:
 
 ```bat
-git clone -c core.autocrlf=false --recurse-submodules https://github.com/ray77/fastloud.git
+git clone -c core.autocrlf=false https://github.com/ray77/fastloud.git
+cd fastloud
+git submodule update --init --checkout --depth 1
 ```
 
 Then, once, in the "x64 Native Tools Command Prompt" of Visual Studio and in the folder of the repository:
@@ -94,6 +95,6 @@ elsewhere is built with another compiler and C runtime and may differ in the las
 | Check | Where |
 |---|---|
 | Library, CLI, `pcmdiff`, all tests and an external program compile and link, `clippy` without warnings, GNU toolchain | cross-built on macOS |
-| The types of the bindings as MSVC sees the headers (C enums are signed there) | macOS, clang with the MSVC target |
+| The committed bindings fit: the same for the GNU toolchain, other names for the enum types (`int`) for MSVC | macOS, clang with both targets |
 | Static FFmpeg 9.0.2 with zlib and bzip2, licence "LGPL version 2.1 or later" | cross-built on macOS with mingw-w64 |
 | Build with MSVC, tests, synthetic suite, external program without FFmpeg on the `PATH` | CI job `Windows x86_64`, **not run yet** |
