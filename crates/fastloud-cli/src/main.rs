@@ -783,14 +783,16 @@ fn cmd_benchmark(a: BenchArgs, quiet: bool) -> Result<()> {
     }
     println!("input:  {} (a:{}: {})", r.input, r.audio_index, r.stream);
     println!(
-        "host:   {}, {} logical cores, {}/{}, load {:.2} {:.2} {:.2}",
+        "host:   {}, {} logical cores, {}/{}{}",
         r.host.cpu,
         r.host.logical_cores,
         r.host.os,
         r.host.arch,
-        r.host.load_average[0],
-        r.host.load_average[1],
-        r.host.load_average[2]
+        r.host
+            .load_average
+            .map_or(String::new(), |[a, b, c]| format!(
+                ", load {a:.2} {b:.2} {c:.2}"
+            ))
     );
     println!("params: {}", r.params);
     println!("backend: {}", r.backend.name());

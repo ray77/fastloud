@@ -13,6 +13,7 @@ pub mod error;
 pub mod graph;
 pub mod mux;
 pub mod native;
+mod os;
 pub mod params;
 pub mod pipeline;
 pub mod probe;

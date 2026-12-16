@@ -170,8 +170,9 @@ TIMEBASE=1/1000
 START=3000
 END=8000
 title=Two
-""")
-    SRT.write_text("1\n00:00:00,500 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nWorld\n")
+""", newline="\n")
+    SRT.write_text("1\n00:00:00,500 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nWorld\n",
+                   newline="\n")
 
 
 case("multi_stream", "multi.mkv",
@@ -190,7 +191,7 @@ case("video_plus_audio_mp4", "video_aac.mp4",
 
 
 def sh(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", **kw)
 
 
 def generate(c):

@@ -42,14 +42,14 @@ pub const fn averror(e: c_int) -> c_int {
     -e
 }
 pub const AVERROR_EOF: c_int = fferrtag(b'E', b'O', b'F', b' ');
-pub const AVERROR_EAGAIN: c_int = averror(35); // EAGAIN on Darwin/BSD
+pub const AVERROR_EAGAIN: c_int = averror(EAGAIN);
 pub const AVERROR_ENOMEM: c_int = averror(12);
 pub const AVERROR_EINVAL: c_int = averror(22);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub const EAGAIN: c_int = 11;
-#[cfg(not(target_os = "linux"))]
-pub const EAGAIN: c_int = 35;
+#[cfg(not(any(target_os = "linux", windows)))]
+pub const EAGAIN: c_int = 35; // Darwin/BSD
 
 /// `AVERROR(EAGAIN)` for the current platform.
 pub const fn averror_eagain() -> c_int {

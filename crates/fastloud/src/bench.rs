@@ -25,6 +25,7 @@ use crate::av::{self, ChannelLayout, Decoder, Frame, InputFile, Packet, Recv};
 use crate::chain::{Backend, Chain, Converter};
 use crate::error::{Error, Result, invalid};
 use crate::graph::{LoudnormGraph, SinkSpec};
+use crate::os;
 use crate::params::{LoudnormParams, Measured};
 use crate::pipeline::{self, AudioSelection, CommonOptions, EncodeOptions, stats_tmp_path};
 use crate::stats::LoudnormStats;
@@ -155,7 +156,8 @@ pub struct Skipped {
 pub struct Host {
     /// 1/5/15-minute load average when the benchmark started (> ~1 means
     /// other work competed for the CPU and the numbers are not clean).
-    pub load_average: [f64; 3],
+    /// `None` on Windows, which keeps none.
+    pub load_average: Option<[f64; 3]>,
     pub cpu: String,
     pub logical_cores: usize,
     pub os: String,
@@ -192,25 +194,13 @@ struct Cpu {
 }
 
 fn cpu_now() -> Cpu {
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    let t = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 * 1e-6;
-    Cpu {
-        user: t(ru.ru_utime),
-        sys: t(ru.ru_stime),
-    }
+    let (user, sys) = os::cpu_times();
+    Cpu { user, sys }
 }
 
 /// Peak RSS of this process in bytes.
 pub fn peak_rss() -> u64 {
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    let v = ru.ru_maxrss as u64;
-    if cfg!(target_os = "macos") {
-        v
-    } else {
-        v * 1024
-    }
+    os::peak_rss()
 }
 
 fn measure<T>(f: impl FnOnce() -> Result<T>) -> Result<(Run, T)> {
@@ -769,48 +759,13 @@ pub fn benchmark(
 // ------------------------------------------------------------- host info ---
 
 pub fn host_info() -> Host {
-    let mut load_average = [0.0f64; 3];
-    unsafe { libc::getloadavg(load_average.as_mut_ptr(), 3) };
     Host {
-        load_average,
-        cpu: cpu_brand(),
+        load_average: os::load_average(),
+        cpu: os::cpu_brand().unwrap_or_else(|| "unknown".into()),
         logical_cores: std::thread::available_parallelism().map_or(0, |n| n.get()),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
     }
-}
-
-#[cfg(target_os = "macos")]
-fn cpu_brand() -> String {
-    let name = c"machdep.cpu.brand_string";
-    let mut buf = [0u8; 256];
-    let mut len = buf.len();
-    let r = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr() as *mut _,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if r != 0 || len == 0 {
-        return "unknown".into();
-    }
-    String::from_utf8_lossy(&buf[..len.saturating_sub(1)]).into_owned()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn cpu_brand() -> String {
-    std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("model name"))
-                .and_then(|l| l.split(':').nth(1))
-                .map(|v| v.trim().to_string())
-        })
-        .unwrap_or_else(|| "unknown".into())
 }
 
 #[cfg(test)]

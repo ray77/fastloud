@@ -10,7 +10,7 @@ fastloud-ffi = { path = "../fastloud-ffi" }
 crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = { version = "0.10", features = ["asm"] }
+sha2 = "0.10"
 thiserror = "2"
 log = "0.4"
 libc = "0.2"
@@ -21,6 +21,18 @@ fastloud-cref = { path = "../fastloud-cref", optional = true }
 cref = ["dep:fastloud-cref"]
 # GPU feasibility probe (test only, macOS): `cargo test --features gpu-probe gpu_probe -- --ignored`
 gpu-probe = ["dep:metal"]
+
+# sha2-asm has no Windows support (neither MSVC syntax nor the Windows calling convention).
+[target.'cfg(not(windows))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = { version = "0.32", optional = true }

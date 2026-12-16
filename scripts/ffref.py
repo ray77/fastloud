@@ -40,6 +40,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+EXE = "fastloud.exe" if os.name == "nt" else "fastloud"
 # Reference encoder name per source codec where the CLI's default encoder for the
 # name differs from the one FastLoud selects by codec id (native `opus` is experimental).
 ENC_NAME = {"opus": "libopus", "dts": "dca"}
@@ -48,12 +49,14 @@ FALLBACK_ENC, FALLBACK_BIT_RATE, DOWNMIX = "ac3", "640000", "5.1(side)"
 # Raw PCM codec used to hash the encoder input in the sample format the encoder consumes.
 HASH_PCM = {"u8": "pcm_u8", "s16": "pcm_s16le", "s32": "pcm_s32le", "s64": "pcm_s64le",
             "flt": "pcm_f32le", "dbl": "pcm_f64le"}
+# Both programs print UTF-8 on every platform; Windows' Python would assume the ANSI code page.
+TEXT = dict(capture_output=True, text=True, encoding="utf-8")
 STALE = ("BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_")
 
 
 def run(cmd, **kw):
     t0 = time.monotonic()
-    p = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    p = subprocess.run(cmd, **TEXT, **kw)
     dt = time.monotonic() - t0
     if p.returncode != 0:
         sys.stderr.write(f"command failed ({p.returncode}): {' '.join(map(str, cmd))}\n{p.stderr[-4000:]}\n")
@@ -68,7 +71,7 @@ def ffprobe_json(path, *args):
 
 def encoder_info(name):
     """Capabilities of an ffmpeg encoder: experimental?, supported layouts (None = any)."""
-    p = subprocess.run(["ffmpeg", "-hide_banner", "-h", f"encoder={name}"], capture_output=True, text=True)
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-h", f"encoder={name}"], **TEXT)
     lines = (p.stdout + p.stderr).splitlines()
     if not lines or not lines[0].startswith("Encoder "):
         return None
@@ -81,7 +84,7 @@ def encoder_info(name):
 def guessed_layouts(path):
     """Layouts the ffmpeg CLI guesses for audio streams known only by channel count (by stream index)."""
     p = subprocess.run(["ffmpeg", "-hide_banner", "-v", "warning", "-i", str(path), "-map", "0:a", "-t", "0",
-                        "-f", "null", "-"], capture_output=True, text=True)
+                        "-f", "null", "-"], **TEXT)
     return {int(m.group(1)): m.group(2) for m in re.finditer(r"aist#0:(\d+)/\S+ @ \S+\] Guessed Channel Layout: (\S+)",
                                                               p.stderr)}
 
@@ -167,7 +170,7 @@ def main():
     ap.add_argument("--codec", help="fastloud --codec (default: source codec, D17 fallback)")
     ap.add_argument("--bitrate", help="fastloud --bitrate, e.g. 384k")
     ap.add_argument("--workdir", type=Path, default=ROOT / "work" / "ref")
-    ap.add_argument("--fastloud", type=Path, default=ROOT / "target" / "release" / "fastloud")
+    ap.add_argument("--fastloud", type=Path, default=ROOT / "target" / "release" / EXE)
     ap.add_argument("--keep", action="store_true", help="keep output media files")
     ap.add_argument("--backend", help="fastloud --backend (reference|native|auto)")
     ap.add_argument("--tracks", choices=("sequential", "parallel"),
@@ -176,6 +179,9 @@ def main():
                     help="only compare stats + PCM hashes (no reference mkv)")
     a = ap.parse_args()
 
+    # ffmpeg runs in the work directory: the names of the stats files stay free
+    # of `:` and `\`, which are special in a filter description.
+    a.input = a.input.resolve()
     if not a.fastloud.exists():
         sys.exit(f"{a.fastloud} not found: run `cargo build --release` first")
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -232,10 +238,10 @@ def main():
         for n in sel:
             cmd += ["-map", f"0:a:{n}", "-af",
                     pre[n] + loudnorm(a.lufs, a.lra, a.tp,
-                                      extra=f":print_format=json:stats_file={wd}/ff-pass1-a{n}.json"),
+                                      extra=f":print_format=json:stats_file=ff-pass1-a{n}.json"),
                     "-f", "null", "-"]
         print("ffmpeg pass 1 ...")
-        _, dt = run(cmd)
+        _, dt = run(cmd, cwd=wd)
         report["timings"]["ffmpeg_pass1"] = dt
         for n in sel:
             measured[n] = json.loads((wd / f"ff-pass1-a{n}.json").read_text())
@@ -260,11 +266,11 @@ def main():
         efmt = ffprobe_json(fl_out, "-show_entries", "stream=sample_fmt", "-select_streams", f"a:{n}")
         efmt = efmt["streams"][0]["sample_fmt"].rstrip("p") if efmt["streams"] else "flt"
         pcm_codec = HASH_PCM.get(efmt, "pcm_f32le")
-        cmd += ["-map", f"0:a:{n}", "-af", filters[n] + f":print_format=json:stats_file={wd}/ff-pass2-a{n}.json",
+        cmd += ["-map", f"0:a:{n}", "-af", filters[n] + f":print_format=json:stats_file=ff-pass2-a{n}.json",
                 "-ar", plans[n][3], "-c:a", pcm_codec, "-f", "hash", "-hash", "sha256",
                 str(wd / f"ff-pcm-a{n}.sha256")]
     print("ffmpeg pass 2 ...")
-    _, dt = run(cmd)
+    _, dt = run(cmd, cwd=wd)
     report["timings"]["ffmpeg_pass2_with_pcm_hash"] = dt
 
     # ----------------------------------------------------------- compare ---
