@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/*"]
-# without tools/bindings, which needs libclang
-default-members = ["crates/*", "tools/pcmdiff"]
+# what a plain `cargo build` needs: without tools/bindings (libclang) and without
+# crates/fastloud-cref, the oracle of the differential tests (FFmpeg reference build)
+default-members = ["crates/fastloud", "crates/fastloud-cli", "crates/fastloud-ffi", "tools/pcmdiff"]
 
 [workspace.package]
 version = "0.1.0"

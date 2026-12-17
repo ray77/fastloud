@@ -25,6 +25,7 @@ Windows needs other tools and always a static FFmpeg: see [library.md](library.m
 
 ```bash
 git clone https://github.com/ray77/fastloud.git
+cd fastloud
 cargo build --release
 ```
 

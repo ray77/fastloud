@@ -160,6 +160,16 @@ jobs:
       - name: Library as a git dependency of another program
         run: python3 -I scripts/external.py --git
 
+      # The commands of docs/development.md, without the FFmpeg reference build
+      # that this job has and a new user does not.
+      - name: Documented build in a fresh clone
+        run: |
+          git clone --quiet "file://$PWD" "$RUNNER_TEMP/fastloud"
+          cd "$RUNNER_TEMP/fastloud"
+          unset FASTLOUD_FFMPEG_BUILD FASTLOUD_FFMPEG_PREFIX
+          cargo build --release
+          target/release/fastloud --version
+
       - name: Tests
         # takes about 5 minutes; a hang must not use up the job's time
         timeout-minutes: 20
