@@ -134,7 +134,7 @@ The channel layout stays 5.1(side) everywhere (it is in the ac3 list; aac has no
 * `-c copy -c:a ac3` order: `-c copy` is the default for all streams, `-c:a` overrides audio only. Copy streams: `streamcopy_init` (`ffmpeg_mux_init.c:984-1110`) copies
   `ist->par` through a throwaway AVCodecContext (so `-codec` opts apply), copies `codec_tag` only if the muxer's tag table accepts it, `time_base` copied from the input stream (reduced via `av_add_q(.,{0,1})`),
   `avg_frame_rate`, `r_frame_rate`, SAR, **coded side data** (`:1052-1066`); `AC3 -> block_align = 0`. Packet timing in `of_streamcopy` (`ffmpeg_mux.c:455-495`): pts/dts shifted by `-of.start_time`
-  (0 here), non-key first packets skipped for copied video, audio copy uses `av_rescale_delta` (`mux_fixup_ts`; irrelevant to C/D because audio is re-encoded).
+  (0 here), non-key first packets skipped for copied video, audio copy uses `av_rescale_delta` (`mux_fixup_ts`; irrelevant to C/D because audio is re-encoded; FastLoud's port: D30).
 * Metadata (`copy_meta`, `ffmpeg_mux_init.c:2979-3050`): global metadata copied from input #0 (minus `creation_time`, `company_name`, `product_name`, `product_version`; and `duration` if `-t`);
   per-stream metadata copied with DONT_OVERWRITE; chapters copied from the first input that has them with `-ss` offset math (`copy_chapters` `:2850-2890`; start/end shifted by `ifile->ts_offset`, i.e. by
   `-ic->start_time`); chapter metadata copied. Dispositions copied from the input stream; if a media type has >1 stream and none is default, the first becomes default (`set_dispositions` `:3051-3135`).

@@ -139,10 +139,42 @@ def stream_hashes(path):
     return [line.strip() for line in p.stdout.splitlines() if line.strip()]
 
 
-def audio_ts_digest(path):
-    p, _ = run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
-                "packet=stream_index,pts,dts,duration", "-of", "csv=p=0", str(path)])
-    return hashlib.sha256(p.stdout.encode()).hexdigest()
+def packet_timestamps(path, stream=None):
+    """Yields (stream index, "pts,dts,duration") of every packet, read while ffprobe runs."""
+    cmd = ["ffprobe", "-v", "error", *([] if stream is None else ["-select_streams", str(stream)]),
+           "-show_entries", "packet=stream_index,pts,dts,duration", "-of", "csv=p=0", str(path)]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8") as p:
+        for line in p.stdout:
+            f = line.rstrip().split(",")  # side data adds empty fields or lines
+            if len(f) >= 4:
+                yield int(f[0]), ",".join(f[1:4])
+    if p.returncode != 0:
+        raise SystemExit(f"ffprobe failed ({p.returncode}): {path}")
+
+
+def timestamp_digests(path):
+    """Per stream index: number of packets and hash of their timestamps."""
+    count, digest = {}, {}
+    for i, ts in packet_timestamps(path):
+        count[i] = count.get(i, 0) + 1
+        digest.setdefault(i, hashlib.sha256()).update(f"{ts}\n".encode())
+    return {i: (n, digest[i].hexdigest()) for i, n in count.items()}
+
+
+def timestamp_differences(fastloud, ffmpeg):
+    """Per differing stream: packets in both files, packets that differ and the first of them."""
+    a, b = timestamp_digests(fastloud), timestamp_digests(ffmpeg)
+    out = {}
+    for i in sorted(a.keys() | b.keys()):
+        if a.get(i) == b.get(i):
+            continue
+        out[i] = {"packets": [a.get(i, (0,))[0], b.get(i, (0,))[0]], "different": 0}
+        pairs = zip(packet_timestamps(fastloud, i), packet_timestamps(ffmpeg, i))
+        for n, ((_, x), (_, y)) in enumerate(pairs):
+            if x != y:
+                out[i]["different"] += 1
+                out[i].setdefault("first", {"packet": n, "fastloud": x, "ffmpeg": y})
+    return out
 
 
 def container_summary(path):
@@ -169,6 +201,7 @@ def main():
     ap.add_argument("--audio", default="all")
     ap.add_argument("--codec", help="fastloud --codec (default: source codec, D17 fallback)")
     ap.add_argument("--bitrate", help="fastloud --bitrate, e.g. 384k")
+    ap.add_argument("--container", help="extension of the output files, e.g. mkv (default: that of the input)")
     ap.add_argument("--workdir", type=Path, default=ROOT / "work" / "ref")
     ap.add_argument("--fastloud", type=Path, default=ROOT / "target" / "release" / EXE)
     ap.add_argument("--keep", action="store_true", help="keep output media files")
@@ -197,7 +230,7 @@ def main():
             if s["index"] == idx and not s.get("channel_layout"):
                 s["channel_layout"] = lay
     sel = list(range(len(audio))) if a.audio == "all" else [int(x) for x in a.audio.split(",")]
-    ext = a.input.suffix
+    ext = f".{a.container}" if a.container else a.input.suffix
     report = {"input": str(a.input), "params": {"I": a.lufs, "LRA": a.lra, "TP": a.tp},
               "passes": a.passes, "audio": sel, "workdir": str(wd), "timings": {}, "checks": []}
 
@@ -294,7 +327,8 @@ def main():
     if not a.skip_ffmpeg_container:
         hf, hr = stream_hashes(fl_out), stream_hashes(ff_out)
         check("packet data of all output streams", hf == hr, {"fastloud": hf, "ffmpeg": hr})
-        check("audio packet timestamps", audio_ts_digest(fl_out) == audio_ts_digest(ff_out))
+        diff = timestamp_differences(fl_out, ff_out)
+        check("packet timestamps of all output streams", not diff, diff)
         cf, cr = container_summary(fl_out), container_summary(ff_out)
         check("stream dispositions/tags/codecs", cf["streams"] == cr["streams"],
               [(x, y) for x, y in zip(cf["streams"], cr["streams"]) if x != y])

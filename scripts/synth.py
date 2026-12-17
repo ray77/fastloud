@@ -7,7 +7,8 @@ Cases cover channel layouts / sample rates, codecs (ac3, eac3, aac, flac,
 pcm, opus, mp4/aac, and DTS / TrueHD with the AC3 fallback and downmix of
 D17), digital silence, very short files around loudnorm's 3 s
 lookahead, clipped / very quiet signals, a multi-stream file (video, 2 audio,
-SRT, chapters) and a signal that ends up in loudnorm's LINEAR mode.
+SRT, chapters), a signal that ends up in loudnorm's LINEAR mode and files with
+broken timestamps.
 
 Usage:
   scripts/synth.py [--only SUBSTR[,..]] [--no-generate] [--no-run] [--list]
@@ -22,6 +23,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # missing with python3 -I
+from ebml import shift_timestamps  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "work" / "synth"
@@ -56,12 +60,13 @@ def silence(layout, rate, dur=DUR):
 
 
 # Each case: name -> dict(gen=[ffmpeg args after -y, before output], out=filename,
-#                         runs=[ffref arg lists])
+#                         runs=[ffref arg lists], post=function called before generating,
+#                         patch=function that changes the generated file)
 D = []  # ordered list
 
 
-def case(name, out, gen, runs=None, post=None):
-    D.append(dict(name=name, out=out, gen=gen, runs=runs, post=post))
+def case(name, out, gen, runs=None, post=None, patch=None):
+    D.append(dict(name=name, out=out, gen=gen, runs=runs, post=post, patch=patch))
 
 
 PARAMS = {"def": [], "t16": ["--lufs", "-16", "--lra", "11", "--tp", "-1.5"]}
@@ -189,6 +194,40 @@ case("video_plus_audio_mp4", "video_aac.mp4",
      ["-f", "lavfi", "-i", f"testsrc=s=160x120:r=25:d={DUR}", *src("stereo", 2, 48000),
       "-c:v", "mpeg4", "-c:a", "aac", "-b:a", "128k"], [("def", 2)])
 
+# --- broken timestamps (D30): ffmpeg repairs them on the way to the muxer ------
+# Tracks of the Matroska files: 1 video with B-frames, 2 and 3 audio.
+VIDEO_2_AUDIO = ["-f", "lavfi", "-i", f"testsrc=s=160x120:r=25:d={DUR}", *src("stereo", 2, 48000),
+                 *src("mono", 1, 48000), "-map", "0", "-map", "1", "-map", "2", "-bf", "2", "-g", "25",
+                 "-c:a", "ac3", "-b:a", "192k"]
+PARAMS["one"] = ["--audio", "0"]  # the other track is copied
+PARAMS["mkv"] = ["--container", "mkv"]
+
+
+def broken(*shifts):
+    return lambda path: shift_timestamps(path, shifts)
+
+
+def clock_jump(path):
+    """Appends the file to itself with a clock that is 100 s ahead, then once more without."""
+    late = path.with_name("late.ts")
+    p = sh(FF + ["-i", str(path), "-map", "0", "-c", "copy", "-output_ts_offset", "100", str(late)])
+    if p.returncode != 0:
+        raise SystemExit(p.stderr)
+    first = path.read_bytes()
+    path.write_bytes(first + late.read_bytes() + first)
+    late.unlink()
+
+
+case("ts_video_jumps_back", "ts_video_jumps_back.mkv", VIDEO_2_AUDIO + ["-c:v", "mpeg4"], [("def", 1)],
+     patch=broken((1, 100, 30, -200)))
+case("ts_all_tracks_jump", "ts_all_tracks_jump.mkv", VIDEO_2_AUDIO + ["-c:v", "mpeg4"], [("def", 2), ("one", 1)],
+     patch=broken((1, 50, 40, -300), (2, 60, 20, -150), (3, 70, 30, 700), (3, 150, 10, -200)))
+case("ts_first_frame_late", "ts_first_frame_late.mkv", VIDEO_2_AUDIO + ["-c:v", "mpeg4"], [("def", 1), ("one", 1)],
+     patch=broken((1, 0, 1, 82), (2, 0, 10000, 90), (3, 0, 10000, 90)))
+case("ts_unknown", "ts_unknown.mkv", VIDEO_2_AUDIO + ["-c:v", "mpeg4"], [("def", 1)],
+     patch=broken((1, 1, 4, -600)))
+case("ts_clock_jumps", "ts_clock_jumps.ts", VIDEO_2_AUDIO + ["-c:v", "mpeg2video"], [("mkv", 1)], patch=clock_jump)
+
 
 def sh(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", **kw)
@@ -203,6 +242,8 @@ def generate(c):
     p = sh(cmd)
     if p.returncode != 0:
         return False, p.stderr[-800:]
+    if c["patch"]:
+        c["patch"](dest)
     return True, ""
 
 
@@ -215,6 +256,8 @@ XFAIL = {
                    "frame_size and flac rejects it (CLI exit 234)"),
     "clipped_loud": ("p2", "out of range",
                      "measured_I=+1.21 is outside loudnorm's range [-99, 0]; CLI pass 2 fails identically"),
+    "ts_unknown": ("*", "unknown timestamp",
+                   "Matroska cannot store packets without a timestamp, and the CLI only fills in the dts (CLI exit 234)"),
 }
 
 

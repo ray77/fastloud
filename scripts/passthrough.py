@@ -25,14 +25,12 @@ import tempfile
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # missing with python3 -I
+import ebml  # noqa: E402
+from ebml import element  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 STALE = ("BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_")
-
-# Matroska element IDs
-SEGMENT, SEEKHEAD, CUES, VOID, CRC = 0x18538067, 0x114D9B74, 0x1C53BB6B, 0xEC, 0xBF
-TRACKS, TRACK, TRACK_NUMBER = 0x1654AE6B, 0xAE, 0xD7
-CLUSTER, BLOCK_GROUP, BLOCK, SIMPLE_BLOCK = 0x1F43B675, 0xA0, 0xA1, 0xA3
-UNKNOWN_SIZE = (1 << 56) - 1
 
 
 def run(cmd):
@@ -42,37 +40,7 @@ def run(cmd):
     return p.stdout
 
 
-# --- just enough EBML to compress the packets of a track ---------------------
-
-def read_id(b, i):
-    n = 1
-    while not b[i] & (0x80 >> (n - 1)):
-        n += 1
-    return int.from_bytes(b[i:i + n], "big"), i + n
-
-
-def read_size(b, i):
-    n = 1
-    while not b[i] & (0x80 >> (n - 1)):
-        n += 1
-    v = int.from_bytes(b[i:i + n], "big") & ((1 << (7 * n)) - 1)
-    return (None if v == (1 << (7 * n)) - 1 else v), i + n
-
-
-def elements(b):
-    i = 0
-    while i < len(b):
-        ident, i = read_id(b, i)
-        size, i = read_size(b, i)
-        end = len(b) if size is None else i + size
-        yield ident, b[i:end]
-        i = end
-
-
-def element(ident, body):
-    return ident.to_bytes((ident.bit_length() + 7) // 8, "big") + (
-        (1 << 56) | len(body)).to_bytes(8, "big") + body
-
+# --- compressed tracks ---------------------------------------------------------
 
 def compress_track(entry, algo):
     """TrackEntry with a ContentEncoding: all frames compressed with `algo`."""
@@ -82,48 +50,27 @@ def compress_track(entry, algo):
 
 
 def compress_block(body, packers):
-    track, i = read_size(body, 0)
+    track, i = ebml.read_size(body, 0)
     pack = packers.get(track)
     return body if pack is None else body[:i + 3] + pack(body[i + 3:])
 
 
 def compress_tracks(src, dst, algos):
-    """Copies a Matroska file, compressing tracks: {track number: algorithm}.
-    Cues and seek head are left out, their positions would be wrong."""
+    """Copies a Matroska file, compressing tracks: {track number: algorithm}."""
     packers = {t: {0: zlib.compress, 1: bz2.compress}[a] for t, a in algos.items()}
-    out = b""
-    for ident, body in elements(src.read_bytes()):
-        if ident != SEGMENT:
-            out += element(ident, body)
-            continue
-        seg = b""
-        for sid, part in elements(body):
-            if sid in (SEEKHEAD, CUES, VOID, CRC):
-                continue
-            if sid == TRACKS:
-                tracks = b""
-                for tid, entry in elements(part):
-                    if tid == TRACK:
-                        number = int.from_bytes(dict(elements(entry))[TRACK_NUMBER], "big")
-                        if number in algos:
-                            entry = compress_track(entry, algos[number])
-                    if tid != CRC:
-                        tracks += element(tid, entry)
-                part = tracks
-            elif sid == CLUSTER:
-                cluster = b""
-                for cid, x in elements(part):
-                    if cid == SIMPLE_BLOCK:
-                        x = compress_block(x, packers)
-                    elif cid == BLOCK_GROUP:
-                        x = b"".join(element(g, compress_block(y, packers) if g == BLOCK else y)
-                                     for g, y in elements(x))
-                    if cid != CRC:
-                        cluster += element(cid, x)
-                part = cluster
-            seg += element(sid, part)
-        out += element(SEGMENT, seg)
-    dst.write_bytes(out)
+
+    def tracks(part):
+        out = b""
+        for tid, entry in ebml.elements(part):
+            if tid == ebml.TRACK:
+                number = int.from_bytes(dict(ebml.elements(entry))[ebml.TRACK_NUMBER], "big")
+                if number in algos:
+                    entry = compress_track(entry, algos[number])
+            if tid != ebml.CRC:
+                out += element(tid, entry)
+        return out
+
+    ebml.rewrite(src, dst, lambda body: compress_block(body, packers), tracks)
 
 
 # --- test file and comparison -------------------------------------------------

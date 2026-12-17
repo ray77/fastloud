@@ -78,13 +78,12 @@ Known deviations from the CLI (deliberate, without influence on the comparison c
 * Format change in the middle of the stream ⇒ error (the CLI rebuilds the graph and loses the loudnorm state in the process).
 * Downmix side data is not passed to `abuffer`; relevant only for channel remix, which FastLoud does not do.
 
-Known, still open deviation (found 2026-12-15, not investigated):
-* If an audio track ends well before the other streams (test file `work/clips/testmovie2-ashort.mkv`:
-  track a:0 truncated after 60 s, video 126 s), the check
-  `audio packet timestamps` (pts/dts/duration of the audio packets in file order) fails in ffref (2 passes), and the
-  FFmpeg CLI writes no channel layout for the shortened track (`channel_layout` empty instead of
-  `5.1(side)`). PCM, statistics and packet data of all streams are identical. It already occurs with the
-  state before A1b (`fd3e212`, `3c32a05`), so it is not a consequence of D15.
+Former deviation (found 2026-12-15, gone since D30): the audio timestamps differed if an audio track ends well before the other
+streams (test file `work/clips/testmovie2-ashort.mkv`: track a:0 truncated after 60 s, video 126 s). Since D30 packet data and
+timestamps of all streams are identical. What remains is how ffprobe describes the shortened track: no channel layout for the CLI's
+file, `5.1(side)` for FastLoud's. The CLI writes the first packet of that track only after 106 s of the other streams (byte 58 M of
+65 M), so ffprobe finds no frame of it at the start of the file. FastLoud writes the packets in dts order (D15). Why the CLI holds the
+track back so long was not looked into.
 
 Cases in which the CLI already fails and FastLoud fails identically (intended, 1:1):
 * Input < 3 s with FLAC: loudnorm outputs everything as one frame, FLAC rejects the block size.
@@ -92,7 +91,8 @@ Cases in which the CLI already fails and FastLoud fails identically (intended, 1
 
 ## D8 – Validation principle (2026-12-13)
 A result counts as correct only if `scripts/ffref.py` reports "identical" against the CLI
-(statistics strings, PCM SHA-256, packet data of all streams, audio timestamps, tags, chapters).
+(statistics strings, PCM SHA-256, packet data and timestamps of all streams, tags, chapters;
+since D30, before only the audio timestamps).
 For bit-exact localization of deviations: `fastloud pcm` + `pcmdiff`.
 
 ## D9 – Bit-exact means: as the reference build computed (2026-12-13)
@@ -499,3 +499,25 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   on the file size. The panic in a worker was only checked by hand. A test of a run that takes minutes now fails instead of holding
   up the others, and the test step of the CI ends after 20 minutes.
 * Checked on an Apple M1 under full load, with Ctrl-C at random moments: 21 of 116 runs hung before, none of 1334 now.
+
+## D30 – Broken timestamps are repaired like in the ffmpeg CLI (2026-12-17)
+* Error: FastLoud handed the timestamps of copied packets to libavformat as they came from the demuxer, only shifted to 0. The muxer rejects
+  a packet whose dts goes back or lies after its pts, so one video frame that jumps back by 200 ms ended the run with
+  `writing packet of stream 0: Invalid argument`. The CLI processes such files, because it repairs the timestamps on the way. Files whose
+  first frames have no dts came out with other start times than from the CLI and with missing pts.
+* Fix (`crates/fastloud/src/packet_ts.rs`): the same three steps as in the CLI.
+  * Every packet that is read (`ts_fixup`, `ts_discontinuity_process`, `ist_dts_update`): shift to 0, clock wrap, and jumps. In formats whose
+    clock may jump (MPEG-TS) jumps are closed up, in all others a timestamp that is off by more than 30 h is dropped. The dts is estimated along the way.
+  * Copied packets (`of_streamcopy`): a missing dts becomes the estimated one, audio gets pts = dts, and copying starts with a key packet.
+  * Every packet before the muxer, encoded ones included (`mux_fixup_ts`): `av_rescale_delta` for copied audio, a pts before the dts and a dts that
+    goes back are replaced. FastLoud warns once per stream where this happens.
+* Order at the muxer: libavformat chooses the offset that avoids negative timestamps when every stream has sent a packet, from the packets it has at that
+  moment. The muxer thread passed on the audio packet first and then the video packets that had waited for it, so libavformat did not know the negative ones yet. Now
+  the waiting packets go first.
+* Sequential tracks (D13): a pass that only encodes one track skips all other packets. For MPEG-TS it reads them, because a clock jump found in one stream moves
+  the others, too.
+* What the CLI cannot process fails here, too: Matroska does not store packets without a pts (`Can't write packet with unknown timestamp`).
+* Check: `ffref.py` now compares pts, dts and duration of all output streams; before it was the audio streams only, which is why this went unnoticed. `synth.py` has
+  five new files (video jumps back; all tracks jump; first frame late; no timestamps, where both fail; MPEG-TS with clock jumps). The version before the fix
+  fails or differs in the four that the CLI can process.
+

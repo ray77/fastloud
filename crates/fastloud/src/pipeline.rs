@@ -29,6 +29,7 @@ use crate::graph::SinkSpec;
 use crate::mux::OutputFile;
 use crate::native::loudnorm::InTrace;
 use crate::os;
+use crate::packet_ts::DemuxTs;
 use crate::params::{LoudnormParams, Measured};
 use crate::progress::{Clock, Overall, Prog, REPORT_EVERY};
 pub use crate::progress::{Phase, Progress, ProgressFn};
@@ -1282,7 +1283,6 @@ fn run_demux(
     mux: Option<MuxTarget>,
     mux_tx: Option<Sender<MuxMsg>>,
     mut feeds: Vec<SpoolFeed>,
-    ts_offset: i64,
     cancel: &CancelToken,
     progress: Option<Prog>,
 ) -> Result<(Vec<StreamResult>, Option<SpoolOut>)> {
@@ -1346,9 +1346,7 @@ fn run_demux(
             }
         }
 
-        let offsets: Vec<i64> = (0..input.nb_streams())
-            .map(|i| rescale(ts_offset, ff::AV_TIME_BASE_Q, input.stream_time_base(i)))
-            .collect();
+        let mut demux_ts = DemuxTs::new(&input);
         let mut pkt = Packet::new();
         let mut complete = false;
         'demux: loop {
@@ -1371,19 +1369,17 @@ fn run_demux(
                 pkt.unref();
                 continue;
             }
-            pkt.shift_ts(offsets[si]);
+            demux_ts.demuxed(&input, &mut pkt);
             if !feeds.is_empty() {
-                let ts = packet_ts(&pkt);
-                if ts != ff::AV_NOPTS_VALUE {
-                    let tx = mux_tx.as_ref().expect("spool feed without muxer");
-                    for f in &mut feeds {
-                        match f.send_until(Some((ts, input.stream_time_base(si))), tx) {
-                            Ok(true) => {}
-                            Ok(false) => break 'demux,
-                            Err(e) => {
-                                demux_err = Some(e);
-                                break 'demux;
-                            }
+                let ts = demux_ts.dts(si);
+                let tx = mux_tx.as_ref().expect("spool feed without muxer");
+                for f in &mut feeds {
+                    match f.send_until(Some((ts, ff::AV_TIME_BASE_Q)), tx) {
+                        Ok(true) => {}
+                        Ok(false) => break 'demux,
+                        Err(e) => {
+                            demux_err = Some(e);
+                            break 'demux;
                         }
                     }
                 }
@@ -1399,32 +1395,28 @@ fn run_demux(
                     prog.tick();
                 }
             }
+            let send_copy = |ts: &mut DemuxTs, out_index, mut pkt: Packet| {
+                if !ts.copied(si, &mut pkt) {
+                    return true;
+                }
+                let tx = mux_tx.as_ref().expect("copy route without muxer");
+                tx.send(MuxMsg::Packet {
+                    out_index,
+                    pkt,
+                    time_base: input.stream_time_base(si),
+                })
+                .is_ok()
+            };
             let ok = match routes[si] {
                 Route::Drop => {
                     pkt.unref();
                     true
                 }
                 Route::Audio(w) => worker_tx[w].send(pkt.take()).is_ok(),
-                Route::Copy(out_index) => mux_tx
-                    .as_ref()
-                    .expect("copy route without muxer")
-                    .send(MuxMsg::Packet {
-                        out_index,
-                        pkt: pkt.take(),
-                        time_base: input.stream_time_base(si),
-                    })
-                    .is_ok(),
+                Route::Copy(out_index) => send_copy(&mut demux_ts, out_index, pkt.take()),
                 Route::Both { worker, copy } => match pkt.new_ref() {
                     Ok(dup) => {
-                        mux_tx
-                            .as_ref()
-                            .expect("copy route without muxer")
-                            .send(MuxMsg::Packet {
-                                out_index: copy,
-                                pkt: dup,
-                                time_base: input.stream_time_base(si),
-                            })
-                            .is_ok()
+                        send_copy(&mut demux_ts, copy, dup)
                             && worker_tx[worker].send(pkt.take()).is_ok()
                     }
                     Err(e) => {
@@ -1594,7 +1586,8 @@ impl Holdback {
         self.live.iter().any(|l| l.out_index == out_index)
     }
 
-    /// Takes a packet; returns it when it can go to the muxer right away.
+    /// Takes a packet. One of a live stream comes back: it goes to the muxer
+    /// after those that [`release`](Self::release) returns now.
     fn packet(
         &mut self,
         out_index: usize,
@@ -1756,23 +1749,28 @@ fn run_mux(
     // Packets wait in `buffered` until every encoded stream has its
     // parameters and the header is written.
     let step = |out: &mut OutputFile, hb: &mut Holdback, msg: MuxMsg| -> Result<()> {
-        match msg {
-            MuxMsg::Ready { .. } => {}
+        let live = match msg {
+            MuxMsg::Ready { .. } => None,
             MuxMsg::Packet {
                 out_index,
                 pkt,
                 time_base,
-            } => {
-                if let Some((i, p, tb)) = hb.packet(out_index, pkt, time_base) {
-                    out.write(i, p, tb)?;
-                }
+            } => hb.packet(out_index, pkt, time_base),
+            MuxMsg::Done { out_index } => {
+                hb.done(out_index);
+                None
             }
-            MuxMsg::Done { out_index } => hb.done(out_index),
-        }
+        };
+        // The live packet goes last. libavformat derives the offset that
+        // avoids negative timestamps from the packets it has when every
+        // stream has sent one; this way it has seen all earlier ones.
         while let Some((i, p, tb)) = hb.release() {
             out.write(i, p, tb)?;
         }
-        Ok(())
+        match live {
+            Some((i, p, tb)) => out.write(i, p, tb),
+            None => Ok(()),
+        }
     };
     for msg in rx.iter() {
         cancel.check()?;
@@ -1822,8 +1820,9 @@ fn run_mux(
     out.finish()
 }
 
-fn ts_offset_of(input: &InputFile) -> i64 {
-    // Like the ffmpeg CLI without -copyts: shift everything so the file starts at 0.
+fn chapter_offset(input: &InputFile) -> i64 {
+    // Like the ffmpeg CLI without -copyts: the file starts at 0. Packets have
+    // their own offset (`DemuxTs`); it only differs where the clock may jump.
     input.start_time().map_or(0, |s| -s)
 }
 
@@ -1962,7 +1961,6 @@ fn analyze_impl(
             1,
         )?);
     }
-    let ts = ts_offset_of(&input);
     let (streams, _) = run_demux(
         input,
         routes,
@@ -1970,7 +1968,6 @@ fn analyze_impl(
         None,
         None,
         Vec::new(),
-        ts,
         &common.cancel,
         progress,
     )?;
@@ -2189,7 +2186,10 @@ fn normalize_pass_ex(
     let t0 = Instant::now();
     let mut input = InputFile::open_cancellable(input_path, &common.cancel)?;
     let selected = common.audio.resolve(&input)?;
-    if let PassTarget::Spool { w, .. } = target {
+    // Where the clock may jump, a jump in one stream moves the others, too.
+    if let PassTarget::Spool { w, .. } = target
+        && !input.may_jump()
+    {
         input.discard_all_except(&[selected[*w]]);
     }
     let audio_all: Vec<usize> = (0..input.nb_streams())
@@ -2199,7 +2199,6 @@ fn normalize_pass_ex(
     let mut out = OutputFile::create(output_path, enc.format.as_deref())?;
     let global_header = out.wants_global_header();
     let (mux_tx, mux_rx) = bounded::<MuxMsg>(MUX_QUEUE);
-    let ts = ts_offset_of(&input);
 
     let mut routes: Vec<Route> = (0..input.nb_streams()).map(|_| Route::Drop).collect();
     let mut workers = Vec::new();
@@ -2319,7 +2318,7 @@ fn normalize_pass_ex(
     }
     let mux = match target {
         PassTarget::Output { .. } => {
-            out.copy_global(&input, ts)?;
+            out.copy_global(&input, chapter_offset(&input))?;
             let pending = workers.len() + feeds.len();
             MuxTarget::File {
                 out,
@@ -2339,7 +2338,6 @@ fn normalize_pass_ex(
         Some(mux),
         Some(mux_tx),
         feeds,
-        ts,
         &common.cancel,
         progress,
     )?;
@@ -2611,7 +2609,6 @@ pub fn render_pcm_traced(
         common,
         1,
     )?;
-    let ts = ts_offset_of(&input);
     let (streams, _) = run_demux(
         input,
         routes,
@@ -2619,7 +2616,6 @@ pub fn render_pcm_traced(
         None,
         None,
         Vec::new(),
-        ts,
         &common.cancel,
         None,
     )?;

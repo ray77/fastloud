@@ -131,15 +131,13 @@ impl Packet {
     pub fn unref(&mut self) {
         unsafe { ff::av_packet_unref(self.0) }
     }
-    /// Shift pts/dts by `offset` (same time base as the packet).
-    pub fn shift_ts(&mut self, offset: i64) {
+    pub fn is_key(&self) -> bool {
+        unsafe { (*self.0).flags & ff::AV_PKT_FLAG_KEY as i32 != 0 }
+    }
+    pub fn set_ts(&mut self, pts: i64, dts: i64) {
         unsafe {
-            if (*self.0).pts != ff::AV_NOPTS_VALUE {
-                (*self.0).pts += offset;
-            }
-            if (*self.0).dts != ff::AV_NOPTS_VALUE {
-                (*self.0).dts += offset;
-            }
+            (*self.0).pts = pts;
+            (*self.0).dts = dts;
         }
     }
 }
@@ -679,6 +677,10 @@ impl InputFile {
     }
     pub fn format_name(&self) -> String {
         unsafe { cstr_opt((*(*self.ctx).iformat).name) }.unwrap_or_default()
+    }
+    /// Whether timestamps may jump within a file of this format (MPEG-TS).
+    pub fn may_jump(&self) -> bool {
+        unsafe { (*(*self.ctx).iformat).flags & ff::AVFMT_TS_DISCONT as i32 != 0 }
     }
     pub fn discard_all_except(&mut self, keep: &[usize]) {
         for i in 0..self.nb_streams() {

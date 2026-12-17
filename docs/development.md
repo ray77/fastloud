@@ -89,6 +89,7 @@ tools/pcmdiff         bitwise PCM comparison (streaming, SHA-256, localization o
 scripts/ffref.py      reference comparison FastLoud vs. ffmpeg CLI
 scripts/synth.py      synthetic edge-case suite (calls ffref.py)
 scripts/passthrough.py  streams that are not normalized vs. ffmpeg -c copy (attachments, compressed subtitles, chapters)
+scripts/ebml.py       rewrites Matroska files for the two suites above
 scripts/external.py   builds and runs the example of docs/library.md as a program of its own
 scripts/bench.py      benchmark harness: variants vs. ffmpeg CLI, history
 scripts/profile.py    sampling profile (macOS sample / Linux perf) by library/function
@@ -195,7 +196,7 @@ python3 -I scripts/external.py --static work/ffmpeg/n9.0.2-static
 python3 -I scripts/ffref.py work/clips/clip.mkv --lufs -16 --lra 11 --tp -1.5 --passes 2
 ```
 
-Compares statistics (pass 1 and 2), PCM SHA-256, packet data of all output streams, audio timestamps,
+Compares statistics (pass 1 and 2), PCM SHA-256, packet data and timestamps of all output streams,
 tags/dispositions and chapters against the ffmpeg CLI. Report under `work/ref/<name>-<time>/report.json`.
 
 Longer checks and measurements never run against `target/`, but against a frozen copy

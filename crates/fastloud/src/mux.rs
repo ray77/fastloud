@@ -4,6 +4,7 @@
 
 use crate::av::{CodecParams, InputFile, Packet, cstr_opt, cstring, path_cstring};
 use crate::error::{Result, check, invalid};
+use crate::packet_ts::MuxTs;
 use fastloud_ffi as ff;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -22,6 +23,8 @@ const STALE_STAT_TAGS: &[&str] = &[
 pub struct OutputFile {
     ctx: *mut ff::AVFormatContext,
     path: PathBuf,
+    /// Timestamp state per stream.
+    ts: Vec<MuxTs>,
     header_written: bool,
     trailer_written: bool,
 }
@@ -46,6 +49,7 @@ impl OutputFile {
         Ok(OutputFile {
             ctx,
             path: path.to_path_buf(),
+            ts: Vec::new(),
             header_written: false,
             trailer_written: false,
         })
@@ -67,11 +71,12 @@ impl OutputFile {
         }
     }
 
-    fn new_stream(&mut self) -> Result<*mut ff::AVStream> {
+    fn new_stream(&mut self, copied: bool) -> Result<*mut ff::AVStream> {
         let st = unsafe { ff::avformat_new_stream(self.ctx, ptr::null()) };
         if st.is_null() {
             return invalid("avformat_new_stream failed");
         }
+        self.ts.push(MuxTs::new(copied));
         Ok(st)
     }
 
@@ -105,7 +110,7 @@ impl OutputFile {
     /// Adds a stream that receives packets of `ist` unchanged.
     pub(crate) fn add_copy_stream(&mut self, ist: *const ff::AVStream) -> Result<usize> {
         unsafe {
-            let st = self.new_stream()?;
+            let st = self.new_stream(true)?;
             let ipar = (*ist).codecpar;
             check(ff::avcodec_parameters_copy((*st).codecpar, ipar), || {
                 "avcodec_parameters_copy".into()
@@ -144,7 +149,7 @@ impl OutputFile {
         added: Option<(&str, bool)>,
     ) -> Result<usize> {
         unsafe {
-            let st = self.new_stream()?;
+            let st = self.new_stream(false)?;
             (*st).disposition = (*ist).disposition;
             if let Some((_, default)) = added {
                 (*st).disposition &=
@@ -186,7 +191,7 @@ impl OutputFile {
     #[cfg(test)]
     pub(crate) fn add_attachment(&mut self, name: &str, mime: &str, data: &[u8]) {
         unsafe {
-            let st = self.new_stream().unwrap();
+            let st = self.new_stream(true).unwrap();
             let par = (*st).codecpar;
             (*par).codec_type = ff::AVMEDIA_TYPE_ATTACHMENT;
             let padded = data.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize;
@@ -321,8 +326,8 @@ impl OutputFile {
         unsafe {
             let st = self.stream(idx);
             let p = pkt.as_mut_ptr();
-            ff::av_packet_rescale_ts(p, tb, (*st).time_base);
             (*p).stream_index = idx as i32;
+            self.ts[idx].fixup(&mut pkt, tb, st, (*self.ctx).oformat);
             (*p).pos = -1;
             check(ff::av_interleaved_write_frame(self.ctx, p), || {
                 format!("writing packet of stream {idx}")
