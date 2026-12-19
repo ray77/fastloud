@@ -263,6 +263,7 @@ fn start_time(input: &InputFile) -> (i64, i64) {
 pub struct MuxTs {
     copied: bool,
     last_dts: i64,
+    /// Where the next packet of copied audio should start (in samples).
     rescale_last: i64,
     warned: bool,
 }
@@ -272,7 +273,9 @@ impl MuxTs {
         MuxTs {
             copied,
             last_dts: NOPTS,
-            rescale_last: NOPTS,
+            // not NOPTS: the CLI leaves it at 0, which moves a first packet
+            // that starts within a fraction of a frame after 0
+            rescale_last: 0,
             warned: false,
         }
     }

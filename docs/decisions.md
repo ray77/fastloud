@@ -521,3 +521,22 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   five new files (video jumps back; all tracks jump; first frame late; no timestamps, where both fail; MPEG-TS with clock jumps). The version before the fix
   fails or differs in the four that the CLI can process.
 
+## D31 – MPEG-TS and MPEG-PS as output (2026-12-19)
+* Error: `.ts` and `.m2ts` were refused with `mpegts cannot store ac3`, `.mpg` and `.vob` likewise. With MP2 audio a `.mpg` was written, but
+  without its video, after a warning (`dropping stream`).
+* Cause: FastLoud asks libavformat whether a muxer can store a codec (`avformat_query_codec`) and took only 1 for a yes. The MPEG muxers have no
+  list of codecs. For them libavformat says yes to the default codec and answers with an error code for every other one. Now only 0, a
+  definite no, rules a codec out. If it does not work after all, writing the header fails, like in the CLI, which does not ask at all.
+* `max_delay`: the CLI sets it to 0.7 s (`-muxdelay`), FastLoud had left it unset, which means 0 for MPEG-TS. Then the clock starts together with the
+  first packet, and a player has no time to fill its buffers. The timestamps were 1.4 s lower than the CLI's. Only the MPEG, HLS and RTP
+  muxers read the value.
+* Copied audio: the CLI's `av_rescale_delta` state starts at 0, that of the port (D30) started as unknown. A copied track that starts within a
+  fraction of a frame from 0 then came out 0.5 ms off, for its first packets or as a whole. It only shows where the output clock is finer than
+  milliseconds.
+* Text subtitles (SRT, ASS) end up in MPEG files as data that no player recognizes, also with the CLI. FastLoud copies them like the CLI does and warns.
+* Check: `ffref.py` identical for TS (MPEG-2, H.264 and H.265 video; AC3, E-AC3 and AAC audio), M2TS (H.264, AC3), MPG and VOB (MPEG-2, AC3). In
+  `synth.py` there are four more runs: the file with clock jumps as TS, and one whose timestamps go back as TS and MPG, whose muxers do not
+  even take two packets with the same dts, also with a copied audio track. Two real excerpts (testmovie1 and 4) are identical as TS, too;
+  the second one, with a copied TrueHD track, showed the 0.5 ms. 23 output formats were tried before and after with AC3 audio: only TS,
+  M2TS, MPG and VOB went from refused to written.
+* Not comparable: MPEG-4 Part 2 video in TS. ffmpeg cannot read back the hashes of its own file there, so `ffref.py` stops.

@@ -20,6 +20,10 @@ const STALE_STAT_TAGS: &[&str] = &[
     "_STATISTICS_",
 ];
 
+/// The ffmpeg CLI's default for `-muxdelay`. Only MPEG formats use it: how far
+/// the packets run ahead of the clock, so that a player can fill its buffers.
+const MAX_DELAY_US: i32 = 700_000;
+
 pub struct OutputFile {
     ctx: *mut ff::AVFormatContext,
     path: PathBuf,
@@ -46,6 +50,7 @@ impl OutputFile {
             },
             || format!("cannot determine output format for {}", path.display()),
         )?;
+        unsafe { (*ctx).max_delay = MAX_DELAY_US };
         Ok(OutputFile {
             ctx,
             path: path.to_path_buf(),
@@ -80,11 +85,28 @@ impl OutputFile {
         Ok(st)
     }
 
-    /// Whether the muxer can store this codec at all.
+    /// Whether the muxer can store this codec, as far as libavformat knows:
+    /// `false` is a definite no. Some muxers (MPEG-TS) have no list of codecs;
+    /// libavformat then answers with an error instead of 0 or 1, and whether
+    /// it works shows when the header is written.
     pub fn supports_codec(&self, id: ff::AVCodecID) -> bool {
+        self.query_codec(id) != 0
+    }
+
+    fn query_codec(&self, id: ff::AVCodecID) -> i32 {
         unsafe {
-            ff::avformat_query_codec((*self.ctx).oformat, id, ff::FF_COMPLIANCE_NORMAL as i32) == 1
+            ff::avformat_query_codec((*self.ctx).oformat, id, ff::FF_COMPLIANCE_NORMAL as i32)
         }
+    }
+
+    /// Whether a subtitle stream goes into the file, but as data that players
+    /// do not recognize: text (SRT, ASS, ...) in MPEG formats.
+    pub fn hides_subtitles(&self, id: ff::AVCodecID) -> bool {
+        let text = unsafe {
+            let desc = ff::avcodec_descriptor_get(id);
+            !desc.is_null() && (*desc).props & ff::AV_CODEC_PROP_TEXT_SUB as i32 != 0
+        };
+        self.query_codec(id) < 0 && text && id != ff::AV_CODEC_ID_HDMV_TEXT_SUBTITLE
     }
 
     /// Whether the muxer can take a copy of a stream, as far as that is known
@@ -362,5 +384,45 @@ impl Drop for OutputFile {
             // incomplete output: do not leave a broken file behind
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_definite_no_rules_a_codec_out() {
+        let out = |name: &str| OutputFile::create(Path::new(name), None).unwrap();
+        let (h264, aac, ac3) = (
+            ff::AV_CODEC_ID_H264,
+            ff::AV_CODEC_ID_AAC,
+            ff::AV_CODEC_ID_AC3,
+        );
+        // these muxers have a list of codecs
+        assert!(out("a.mkv").supports_codec(ac3));
+        assert!(out("a.mp4").supports_codec(ac3));
+        assert!(!out("a.webm").supports_codec(ac3));
+        // MPEG formats have none, only a default codec
+        for name in ["a.ts", "a.m2ts", "a.mpg", "a.vob"] {
+            let out = out(name);
+            for id in [h264, aac, ac3, ff::AV_CODEC_ID_MP2] {
+                assert!(out.supports_codec(id), "{name} {id}");
+            }
+            assert!(out.can_copy(ff::AVMEDIA_TYPE_VIDEO, h264), "{name}");
+        }
+    }
+
+    #[test]
+    fn text_subtitles_are_hidden_in_mpeg_formats() {
+        let out = |name: &str| OutputFile::create(Path::new(name), None).unwrap();
+        let (srt, pgs) = (ff::AV_CODEC_ID_SUBRIP, ff::AV_CODEC_ID_HDMV_PGS_SUBTITLE);
+        assert!(out("a.ts").hides_subtitles(srt));
+        assert!(out("a.mpg").hides_subtitles(srt));
+        assert!(!out("a.ts").hides_subtitles(pgs));
+        assert!(!out("a.mkv").hides_subtitles(srt));
+        // not stored at all, so there is nothing to hide
+        assert!(!out("a.mp4").can_copy(ff::AVMEDIA_TYPE_SUBTITLE, srt));
+        assert!(!out("a.mp4").hides_subtitles(srt));
     }
 }

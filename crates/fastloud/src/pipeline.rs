@@ -2305,6 +2305,13 @@ fn normalize_pass_ex(
                 }
                 if to_file {
                     routes[si] = Route::Copy(out_index);
+                    if out.hides_subtitles(id) {
+                        log::warn!(
+                            "stream {si} (subtitle {}): players will not show it, {} has no text subtitles",
+                            codec_name(id),
+                            out.format_name()
+                        );
+                    }
                 }
             } else if to_file {
                 log::warn!(

@@ -201,6 +201,9 @@ VIDEO_2_AUDIO = ["-f", "lavfi", "-i", f"testsrc=s=160x120:r=25:d={DUR}", *src("s
                  "-c:a", "ac3", "-b:a", "192k"]
 PARAMS["one"] = ["--audio", "0"]  # the other track is copied
 PARAMS["mkv"] = ["--container", "mkv"]
+PARAMS["ts"] = ["--container", "ts"]
+PARAMS["mpg"] = ["--container", "mpg"]
+PARAMS["onets"] = PARAMS["one"] + PARAMS["ts"]
 
 
 def broken(*shifts):
@@ -226,7 +229,12 @@ case("ts_first_frame_late", "ts_first_frame_late.mkv", VIDEO_2_AUDIO + ["-c:v", 
      patch=broken((1, 0, 1, 82), (2, 0, 10000, 90), (3, 0, 10000, 90)))
 case("ts_unknown", "ts_unknown.mkv", VIDEO_2_AUDIO + ["-c:v", "mpeg4"], [("def", 1)],
      patch=broken((1, 1, 4, -600)))
-case("ts_clock_jumps", "ts_clock_jumps.ts", VIDEO_2_AUDIO + ["-c:v", "mpeg2video"], [("mkv", 1)], patch=clock_jump)
+case("ts_clock_jumps", "ts_clock_jumps.ts", VIDEO_2_AUDIO + ["-c:v", "mpeg2video"], [("mkv", 1), ("ts", 2)],
+     patch=clock_jump)
+# MPEG muxers take no two packets with the same dts, unlike Matroska and MP4, and their clock is finer than
+# Matroska's: the copied track 3 starts 1 ms before 0, where the CLI does not round to the nearest tick
+case("ts_mpeg_output", "ts_mpeg_output.mkv", VIDEO_2_AUDIO + ["-c:v", "mpeg2video"],
+     [("ts", 1), ("mpg", 1), ("onets", 1)], patch=broken((1, 50, 40, -300), (2, 60, 20, -150), (3, 0, 10000, 4)))
 
 
 def sh(cmd, **kw):
