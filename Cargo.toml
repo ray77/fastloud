@@ -6,7 +6,7 @@ members = ["crates/*", "tools/*"]
 default-members = ["crates/fastloud", "crates/fastloud-cli", "crates/fastloud-ffi", "tools/pcmdiff"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "LGPL-2.1-or-later"
 repository = "https://github.com/ray77/fastloud"
