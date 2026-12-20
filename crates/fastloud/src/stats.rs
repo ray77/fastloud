@@ -27,7 +27,8 @@ pub struct LoudnormStats {
     pub output_lra: String,
     /// Gating threshold of the output, LUFS.
     pub output_thresh: String,
-    /// `linear` (one gain for the whole stream) or `dynamic`.
+    /// `linear` (one gain for the whole stream) or `dynamic`; `film` for
+    /// [`normalize_film`](crate::normalize_film).
     pub normalization_type: String,
     /// What is still missing to the target loudness, LU.
     pub target_offset: String,
@@ -37,6 +38,11 @@ pub struct LoudnormStats {
     #[serde(skip)]
     #[doc(hidden)]
     pub trace: Option<std::sync::Arc<crate::native::loudnorm::InTrace>>,
+    /// The gain over time that the film mode's first pass worked out, or the
+    /// one its second pass used. Moved out of the statistics like `trace`.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub film: Option<std::sync::Arc<crate::film::FilmPlan>>,
 }
 
 impl LoudnormStats {

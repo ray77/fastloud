@@ -43,6 +43,7 @@ pub const fn averror(e: c_int) -> c_int {
     -e
 }
 pub const AVERROR_EOF: c_int = fferrtag(b'E', b'O', b'F', b' ');
+pub const AVERROR_OPTION_NOT_FOUND: c_int = fferrtag(0xF8, b'O', b'P', b'T');
 pub const AVERROR_EAGAIN: c_int = averror(EAGAIN);
 pub const AVERROR_ENOMEM: c_int = averror(12);
 pub const AVERROR_EINVAL: c_int = averror(22);

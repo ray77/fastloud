@@ -108,7 +108,6 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
     }
     std::fs::create_dir_all(&a.out_dir)
         .with_context(|| format!("cannot create {}", a.out_dir.display()))?;
-    let params = a.run.ln.params();
     let enc = a.run.encode(None)?;
     let common = a.run.common()?;
 
@@ -120,7 +119,7 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
     std::thread::scope(|s| {
         for slot in 0..threads {
             let (jobs, next, done, outcomes, status) = (&jobs, &next, &done, &outcomes, &status);
-            let (params, enc, common, run) = (&params, &enc, &common, &a.run);
+            let (enc, common, run) = (&enc, &common, &a.run);
             s.spawn(move || {
                 while !common.cancel.is_cancelled() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -130,7 +129,7 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
                     } else {
                         let progress = status.progress(slot, i, job);
                         crate::set_log_context(Some(job.name.clone()));
-                        let o = process(job, params, run.passes, enc, common, progress.as_deref());
+                        let o = process(job, run, enc, common, progress.as_deref());
                         crate::set_log_context(None);
                         o
                     };
@@ -160,7 +159,7 @@ pub fn cmd_batch(a: BatchArgs, display: Display) -> Result<()> {
         .sum();
     if a.json {
         let j = serde_json::json!({
-            "backend": common.backend, "params": params, "passes": a.run.passes,
+            "backend": common.backend, "params": a.run.params_json(), "passes": a.run.passes,
             "tracks": common.tracks, "jobs": threads, "seconds": wall, "media_seconds": media,
             "ok": ok, "skipped": skipped, "failed": failed, "cancelled": cancelled,
             "files": outcomes,
@@ -208,8 +207,7 @@ impl Outcome {
 
 fn process(
     job: &Job,
-    params: &fastloud::LoudnormParams,
-    passes: u32,
+    run: &RunArgs,
     enc: &EncodeOptions,
     common: &CommonOptions,
     progress: Option<&pipeline::ProgressFn>,
@@ -221,16 +219,8 @@ fn process(
     let r = std::fs::create_dir_all(job.output.parent().unwrap_or(Path::new(".")))
         .context("cannot create the output folder")
         .and_then(|()| {
-            pipeline::normalize(
-                &job.input,
-                &job.output,
-                params,
-                passes,
-                enc,
-                common,
-                progress,
-            )
-            .map_err(anyhow::Error::from)
+            run.normalize(&job.input, &job.output, enc, common, progress)
+                .map_err(anyhow::Error::from)
         });
     let (status, error, reports) = match r {
         Ok(reports) => ("ok", None, reports),

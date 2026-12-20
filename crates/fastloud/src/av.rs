@@ -721,6 +721,16 @@ pub enum Recv {
 
 impl Decoder {
     pub fn new(par: &CodecParams, pkt_timebase: ff::AVRational) -> Result<Self> {
+        Self::open(par, pkt_timebase, true)
+    }
+
+    /// A decoder that leaves out the dynamic range compression that AC3 and
+    /// E-AC3 streams may ask for, which FFmpeg applies by default.
+    pub fn without_drc(par: &CodecParams, pkt_timebase: ff::AVRational) -> Result<Self> {
+        Self::open(par, pkt_timebase, false)
+    }
+
+    fn open(par: &CodecParams, pkt_timebase: ff::AVRational, drc: bool) -> Result<Self> {
         unsafe {
             let codec = ff::avcodec_find_decoder(par.codec_id());
             if codec.is_null() {
@@ -737,6 +747,18 @@ impl Decoder {
             })?;
             (*ctx).pkt_timebase = pkt_timebase;
             (*ctx).thread_count = 0; // "auto", as the ffmpeg CLI sets it
+            if !drc {
+                let r = ff::av_opt_set_double(
+                    ctx as *mut _,
+                    c"drc_scale".as_ptr(),
+                    0.0,
+                    ff::AV_OPT_SEARCH_CHILDREN as i32,
+                );
+                // the other decoders do not know the option
+                if r != ff::AVERROR_OPTION_NOT_FOUND {
+                    check(r, || "cannot set drc_scale".into())?;
+                }
+            }
             check(ff::avcodec_open2(ctx, codec, ptr::null_mut()), || {
                 format!("cannot open decoder {}", codec_name(par.codec_id()))
             })?;
@@ -981,6 +1003,38 @@ mod tests {
     fn fill(f: &mut Frame, v: f64) {
         for x in unsafe { f.dbl_samples_mut() } {
             *x = v;
+        }
+    }
+
+    #[test]
+    fn decoder_without_dynamic_range_compression() {
+        let scale = |d: &Decoder| {
+            let mut v = -1.0;
+            let flags = ff::AV_OPT_SEARCH_CHILDREN as i32;
+            let ctx = d.as_ptr() as *mut std::os::raw::c_void;
+            let r = unsafe { ff::av_opt_get_double(ctx, c"drc_scale".as_ptr(), flags, &mut v) };
+            (r >= 0).then_some(v)
+        };
+        let tb = ff::av_make_q(1, 48000);
+        for (id, has_it) in [
+            (ff::AV_CODEC_ID_AC3, true),
+            (ff::AV_CODEC_ID_EAC3, true),
+            (ff::AV_CODEC_ID_FLAC, false),
+            (ff::AV_CODEC_ID_TRUEHD, false),
+        ] {
+            let par = unsafe {
+                let p = ff::avcodec_parameters_alloc();
+                (*p).codec_type = ff::AVMEDIA_TYPE_AUDIO;
+                (*p).codec_id = id;
+                CodecParams(p)
+            };
+            // the default is the ffmpeg CLI's
+            assert_eq!(
+                scale(&Decoder::new(&par, tb).unwrap()),
+                has_it.then_some(1.0)
+            );
+            let d = Decoder::without_drc(&par, tb).unwrap();
+            assert_eq!(scale(&d), has_it.then_some(0.0));
         }
     }
 

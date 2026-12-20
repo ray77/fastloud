@@ -43,6 +43,7 @@
 
 mod cancel;
 mod error;
+mod film;
 mod os;
 mod params;
 pub mod probe;
@@ -87,10 +88,11 @@ mod guide {}
 pub use cancel::CancelToken;
 pub use chain::Backend;
 pub use error::{Error, Result};
+pub use film::{DialogueSource, FilmParams, FilmStats};
 pub use params::{LoudnormParams, Measured};
 pub use pipeline::{
     AddedTrack, AudioSelection, AudioTrack, CommonOptions, EncodeOptions, PassReport, StreamResult,
-    TrackMode, analyze, normalize,
+    TrackMode, analyze, normalize, normalize_film,
 };
 #[doc(hidden)]
 pub use pipeline::{PassTrace, analyze_traced, render_pcm, render_pcm_traced, replay_enabled};

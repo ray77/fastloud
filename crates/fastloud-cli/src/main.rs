@@ -7,7 +7,7 @@ use fastloud::pipeline::{
     self, AddedTrack, AudioSelection, CommonOptions, EncodeOptions, PassReport, PassTrace, Phase,
     Progress, TrackMode,
 };
-use fastloud::{Backend, LoudnormParams, Measured};
+use fastloud::{Backend, DialogueSource, FilmParams, FilmStats, LoudnormParams, Measured};
 use serde::Serialize;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -118,6 +118,24 @@ impl LoudnormArgs {
     }
 }
 
+/// The film mode instead of loudnorm. Its options and loudnorm's exclude each
+/// other, except `--true-peak`.
+#[derive(Args, Clone)]
+struct FilmArgs {
+    /// Film mode instead of loudnorm, for films on loudspeakers: one gain for the whole film
+    /// that brings the dialogue to `--dialogue`; loud scenes are turned down and quiet ones
+    /// lifted slowly, without pumping.
+    #[arg(long, conflicts_with_all = ["lufs", "lra", "linear", "dual_mono", "offset", "passes", "backend"])]
+    film: bool,
+    /// Film mode: loudness of the dialogue in LUFS.
+    #[arg(long, value_name = "LUFS", requires = "film", allow_negative_numbers = true,
+          default_value_t = FilmParams::default().dialogue)]
+    dialogue: f64,
+    /// Film mode: lift quiet scenes by at most this much, in dB (0 = not at all).
+    #[arg(long, value_name = "DB", requires = "film", default_value_t = FilmParams::default().lift)]
+    lift: f64,
+}
+
 /// Manually supplied measurements (like loudnorm's measured_* options).
 #[derive(Args, Clone)]
 struct MeasuredArgs {
@@ -178,6 +196,8 @@ struct NormalizeArgs {
 struct RunArgs {
     #[command(flatten)]
     ln: LoudnormArgs,
+    #[command(flatten)]
+    film: FilmArgs,
     /// Audio streams to normalize: `all`, or a list with one stream per entry: an index (`0` =
     /// a:0), a language (`ger`, `de`; its first stream) or `default` (the stream marked as
     /// default, else the first). Default: `all`; with `--add-track`: `default`.
@@ -208,10 +228,9 @@ struct RunArgs {
     /// Keep the original audio tracks and add the normalized one after all other streams
     /// instead of replacing it: one track, made from the default audio track or the one
     /// chosen with `--audio` (several or `all` = one added track each). It gets the title
-    /// given here (`--add-track="Night"`).
-    #[arg(long, value_name = "TITLE", num_args = 0..=1, require_equals = true,
-          default_missing_value = "Night mode")]
-    add_track: Option<String>,
+    /// given here (`--add-track="Night"`), else "Night mode" or "Film mode".
+    #[arg(long, value_name = "TITLE", num_args = 0..=1, require_equals = true)]
+    add_track: Option<Option<String>>,
     /// Make the added track the default audio track (first one if several are added).
     #[arg(long, requires = "add_track")]
     add_default: bool,
@@ -234,10 +253,44 @@ impl RunArgs {
             sample_rate: self.sample_rate,
             format,
             add_track: self.add_track.clone().map(|title| AddedTrack {
-                title,
+                title: title.unwrap_or_else(|| {
+                    let mode = if self.film.film { "Film" } else { "Night" };
+                    format!("{mode} mode")
+                }),
                 default: self.add_default,
             }),
         })
+    }
+    fn film_params(&self) -> Option<FilmParams> {
+        self.film.film.then_some(FilmParams {
+            dialogue: self.film.dialogue,
+            true_peak: self.ln.true_peak,
+            lift: self.film.lift,
+        })
+    }
+    /// The parameters of the chosen mode for the JSON report.
+    fn params_json(&self) -> serde_json::Value {
+        match self.film_params() {
+            Some(p) => serde_json::json!({ "film": p }),
+            None => serde_json::json!(self.ln.params()),
+        }
+    }
+    /// Normalizes one file in the chosen mode.
+    fn normalize(
+        &self,
+        input: &Path,
+        output: &Path,
+        enc: &EncodeOptions,
+        common: &CommonOptions,
+        progress: Option<&pipeline::ProgressFn>,
+    ) -> fastloud::Result<Vec<PassReport>> {
+        match self.film_params() {
+            Some(p) => fastloud::normalize_film(input, output, &p, enc, common, progress),
+            None => {
+                let p = self.ln.params();
+                fastloud::normalize(input, output, &p, self.passes, enc, common, progress)
+            }
+        }
     }
     fn common(&self) -> Result<CommonOptions> {
         let audio = match (&self.audio, &self.add_track) {
@@ -612,10 +665,13 @@ fn print_stats_table(reports: &[PassReport], duration: Option<f64>) {
                 "    output: I {:>7} LUFS  TP {:>6} dBTP  LRA {:>6} LU  thresh {:>7} LUFS",
                 st.output_i, st.output_tp, st.output_lra, st.output_thresh
             );
-            println!(
-                "    mode  : {}  target offset {} LU",
-                st.normalization_type, st.target_offset
-            );
+            match &s.film {
+                Some(f) => print_film(f),
+                None => println!(
+                    "    mode  : {}  target offset {} LU",
+                    st.normalization_type, st.target_offset
+                ),
+            }
             if let Some(e) = &s.encoder {
                 println!(
                     "    encode: {} {} kbit/s from {}",
@@ -634,12 +690,36 @@ fn print_stats_table(reports: &[PassReport], duration: Option<f64>) {
     }
 }
 
+fn print_film(f: &FilmStats) {
+    let Some(level) = f.dialogue else {
+        println!("    film  : silence, left as it is");
+        return;
+    };
+    let from = match f.dialogue_source {
+        DialogueSource::Centre => "from the centre",
+        DialogueSource::Mid => "from the middle of left and right",
+        _ => "taken from the whole programme",
+    };
+    println!(
+        "    film  : dialogue {level:.1} LUFS ({from})  gain {:+.1} dB  quiet scenes up to {:+.1} dB  loud scenes down to {:+.1} dB",
+        f.gain,
+        f.max_lift,
+        0.0 - f.max_cut
+    );
+    if let (Some(max), Some(share)) = (f.limiter_max, f.limiter_share) {
+        println!(
+            "    limiter: at most {:+.1} dB, active {:.1} % of the time",
+            0.0 - max,
+            100.0 * share
+        );
+    }
+}
+
 fn cmd_normalize(a: NormalizeArgs, display: Display) -> Result<()> {
     a.run.check_strict()?;
     if a.output.exists() && !a.overwrite {
         bail!("{} exists (use -y to overwrite)", a.output.display());
     }
-    let params = a.run.ln.params();
     let enc = a.run.encode(a.format.clone())?;
     let common = CommonOptions {
         hash_pcm: a.hash_pcm,
@@ -650,22 +730,16 @@ fn cmd_normalize(a: NormalizeArgs, display: Display) -> Result<()> {
         .ok()
         .and_then(|m| m.duration);
     let progress = progress_for(display, &a.input);
-    let reports = pipeline::normalize(
-        &a.input,
-        &a.output,
-        &params,
-        a.run.passes,
-        &enc,
-        &common,
-        progress.as_deref(),
-    );
+    let reports = a
+        .run
+        .normalize(&a.input, &a.output, &enc, &common, progress.as_deref());
     end_progress(display);
     let reports = reports?;
     if a.json {
         let j = serde_json::json!({
             "input": a.input, "output": a.output, "backend": common.backend, "strict": true,
-            "params": params, "passes": a.run.passes, "tracks": common.tracks, "duration": duration,
-            "reports": reports,
+            "params": a.run.params_json(), "passes": a.run.passes, "tracks": common.tracks,
+            "duration": duration, "reports": reports,
         });
         println!("{}", serde_json::to_string_pretty(&j)?);
     } else {
@@ -997,6 +1071,35 @@ mod tests {
                 .collect();
             assert_eq!(first_after_globals(&args), want, "{line}");
         }
+    }
+
+    #[test]
+    fn film_mode_options() {
+        let parse = |line: &str| {
+            let args = "fastloud normalize in out ".to_string() + line;
+            match Cli::try_parse_from(args.split_whitespace()).map(|c| c.cmd) {
+                Ok(Cmd::Normalize(a)) => Ok(a.run),
+                Ok(_) => unreachable!(),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        let title = |line| {
+            let e = parse(line).unwrap().encode(None).unwrap();
+            e.add_track.unwrap().title
+        };
+        assert_eq!(parse("--lufs -16").unwrap().film_params(), None);
+        let film = |line| parse(line).unwrap().film_params().unwrap();
+        assert_eq!(film("--film"), FilmParams::default());
+        let p = film("--film --dialogue -21.5 --lift 0 --true-peak -1");
+        assert_eq!((p.dialogue, p.lift, p.true_peak), (-21.5, 0.0, -1.0));
+        for other in ["--lufs -16", "--lra 7", "--passes 1", "--backend native"] {
+            let e = parse(&format!("--film {other}")).err();
+            assert_eq!(e, Some(clap::error::ErrorKind::ArgumentConflict), "{other}");
+        }
+        assert!(parse("--dialogue -20").is_err(), "needs --film");
+        assert_eq!(title("--add-track"), "Night mode");
+        assert_eq!(title("--film --add-track"), "Film mode");
+        assert_eq!(title("--film --add-track=Kino"), "Kino");
     }
 
     #[test]

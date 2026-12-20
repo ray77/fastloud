@@ -37,7 +37,10 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
+mod film;
 mod pipe;
+
+pub(crate) use film::FilmChain;
 
 /// Which loudnorm implementation runs. All give the same output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -110,6 +113,8 @@ pub enum Chain {
     Native(Box<NativeChain<crate::native::ebur128::Ebur128>>),
     #[cfg(feature = "cref")]
     NativeCRef(Box<NativeChain<crate::native::cref_impl::CRef>>),
+    /// The film mode instead of loudnorm (D32).
+    Film(FilmChain),
 }
 
 impl Chain {
@@ -185,7 +190,7 @@ impl Chain {
     /// ([`InTraceMode::Replay`]) instead of measuring.
     pub fn replaying(&self) -> bool {
         match self {
-            Chain::Reference(_) => false,
+            Chain::Reference(_) | Chain::Film(_) => false,
             Chain::Native(c) => c.replaying,
             #[cfg(feature = "cref")]
             Chain::NativeCRef(c) => c.replaying,
@@ -196,6 +201,7 @@ impl Chain {
         match self {
             Chain::Reference(g) => g.sink_format(),
             Chain::Native(c) => c.sink_format(),
+            Chain::Film(c) => c.sink_format(),
             #[cfg(feature = "cref")]
             Chain::NativeCRef(c) => c.sink_format(),
         }
@@ -206,6 +212,7 @@ impl Chain {
         match self {
             Chain::Reference(g) => g.push(frame),
             Chain::Native(c) => c.push(frame),
+            Chain::Film(c) => c.push(frame),
             #[cfg(feature = "cref")]
             Chain::NativeCRef(c) => c.push(frame),
         }
@@ -215,6 +222,7 @@ impl Chain {
         match self {
             Chain::Reference(g) => g.pull(frame),
             Chain::Native(c) => c.pull(frame),
+            Chain::Film(c) => c.pull(frame),
             #[cfg(feature = "cref")]
             Chain::NativeCRef(c) => c.pull(frame),
         }
@@ -224,6 +232,7 @@ impl Chain {
         match self {
             Chain::Reference(g) => g.finish(),
             Chain::Native(c) => c.finish(),
+            Chain::Film(c) => c.finish(),
             #[cfg(feature = "cref")]
             Chain::NativeCRef(c) => c.finish(),
         }

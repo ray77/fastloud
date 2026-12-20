@@ -2140,6 +2140,7 @@ impl<E: Ebur128Api + Send + 'static> Loudnorm<E> {
             .to_string(),
             target_offset: c_format("%.2f", self.target_i - i_out),
             trace: recorded,
+            film: None,
         })
     }
 }

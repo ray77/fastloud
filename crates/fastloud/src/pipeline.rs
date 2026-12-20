@@ -23,8 +23,9 @@ use crate::av::{
     encoder_name, rescale,
 };
 use crate::cancel::CancelToken;
-use crate::chain::{Backend, Chain, InTraceMode};
+use crate::chain::{Backend, Chain, FilmChain, InTraceMode};
 use crate::error::{Error, Result, invalid};
+use crate::film::{FilmParams, FilmPlan, FilmStats};
 use crate::graph::SinkSpec;
 use crate::mux::OutputFile;
 use crate::native::loudnorm::InTrace;
@@ -437,6 +438,11 @@ pub struct StreamResult {
     pub downmix: Option<String>,
     /// Loudness before and after.
     pub stats: LoudnormStats,
+    /// What the film mode did ([`normalize_film`] only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film: Option<FilmStats>,
+    #[serde(skip)]
+    film_plan: Option<Arc<FilmPlan>>,
     /// Samples per channel that were decoded.
     pub samples_in: u64,
     /// Samples per channel that loudnorm delivered.
@@ -495,6 +501,41 @@ enum MuxMsg {
     Done { out_index: usize },
 }
 
+/// What a run does with the sound.
+#[derive(Clone)]
+pub(crate) enum Job {
+    Loudnorm(LoudnormParams),
+    /// Film mode (D32): measure, or with a plan apply it.
+    Film(FilmParams, Option<Arc<FilmPlan>>),
+}
+
+impl Job {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Job::Loudnorm(p) => p.validate(),
+            Job::Film(p, _) => p.validate(),
+        }
+    }
+
+    /// The job of pass 2 for a stream that pass 1 analyzed.
+    fn after(&self, analysis: &StreamResult) -> Job {
+        match self {
+            Job::Loudnorm(p) => {
+                let mut p = p.clone();
+                match Measured::from_stats(&analysis.stats) {
+                    Some(m) => p.measured = Some(m),
+                    None => log::warn!(
+                        "stream {}: analysis gave non-finite values (silence?); using single-pass dynamic mode",
+                        analysis.input_index
+                    ),
+                }
+                Job::Loudnorm(p)
+            }
+            Job::Film(p, _) => Job::Film(p.clone(), analysis.film_plan.clone()),
+        }
+    }
+}
+
 enum Sink {
     /// Analysis: output frames are discarded.
     Discard,
@@ -531,7 +572,7 @@ struct Worker {
     clock: Clock,
     input_index: usize,
     audio_index: usize,
-    params: LoudnormParams,
+    job: Job,
     /// Mix down to this layout before loudnorm (D17).
     downmix: Option<String>,
     decoder: Decoder,
@@ -678,6 +719,7 @@ impl Worker {
             _ => None,
         };
         stats.trace = None;
+        let film_plan = stats.film.take();
         if let Some(d) = self.dump.as_mut() {
             d.flush()?;
         }
@@ -694,6 +736,8 @@ impl Worker {
             input_sample_rate: rate,
             downmix: self.downmix.clone(),
             stats,
+            film: film_plan.as_ref().map(|p| p.stats.clone()),
+            film_plan,
             samples_in: self.samples_in,
             samples_out: self.samples_out,
             decode_errors: self.decode_errors,
@@ -813,15 +857,18 @@ impl Worker {
             (_, true) => InTraceMode::Record,
             _ => InTraceMode::Off,
         };
-        let graph = Chain::new_traced(
-            self.backend,
-            first,
-            tb,
-            &self.params,
-            &spec,
-            Some(&self.stats_path),
-            mode,
-        )?;
+        let graph = match &self.job {
+            Job::Loudnorm(p) => Chain::new_traced(
+                self.backend,
+                first,
+                tb,
+                p,
+                &spec,
+                Some(&self.stats_path),
+                mode,
+            )?,
+            Job::Film(p, plan) => Chain::Film(FilmChain::new(first, tb, p, plan.clone(), &spec)?),
+        };
         if graph.replaying()
             && let Some(t) = self.replay.take()
         {
@@ -1101,7 +1148,7 @@ fn hex(b: &[u8]) -> String {
 struct WorkerSpec {
     input_index: usize,
     audio_index: usize,
-    params: LoudnormParams,
+    job: Job,
     /// Mix down to this layout before loudnorm (D17).
     downmix: Option<String>,
     sink: Sink,
@@ -1124,7 +1171,11 @@ fn make_worker(
         log::debug!("stream {}: guessed channel layout {l}", spec.input_index);
     }
     let pkt_tb = input.stream_time_base(spec.input_index);
-    let decoder = Decoder::new(&par, pkt_tb)?;
+    let decoder = match spec.job {
+        Job::Loudnorm(_) => Decoder::new(&par, pkt_tb)?,
+        // two dynamic range compressions on top of each other pump
+        Job::Film(..) => Decoder::without_drc(&par, pkt_tb)?,
+    };
     let dump = match &common.dump_pcm {
         Some(dir) => {
             std::fs::create_dir_all(dir)?;
@@ -1150,7 +1201,7 @@ fn make_worker(
         clock,
         input_index: spec.input_index,
         audio_index: spec.audio_index,
-        params: spec.params,
+        job: spec.job,
         downmix: spec.downmix,
         decoder,
         pkt_tb,
@@ -1839,7 +1890,8 @@ pub fn analyze(
 ) -> Result<PassReport> {
     let overall = Overall::default();
     let prog = Prog::new(progress, &overall);
-    let r = analyze_impl(input_path, params, common, prog, false, None)?;
+    let job = Job::Loudnorm(params.clone());
+    let r = analyze_impl(input_path, &job, common, prog, false, None)?;
     if let Some(prog) = prog {
         prog.done();
     }
@@ -1856,7 +1908,8 @@ pub fn analyze_traced(
 ) -> Result<(PassReport, PassTrace)> {
     let overall = Overall::default();
     let prog = Prog::new(progress, &overall);
-    let r = analyze_traced_for(input_path, params, common, prog, None)?;
+    let job = Job::Loudnorm(params.clone());
+    let r = analyze_traced_for(input_path, &job, common, prog, None)?;
     if let Some(prog) = prog {
         prog.done();
     }
@@ -1867,14 +1920,14 @@ pub fn analyze_traced(
 /// mixed down first where its encoder needs that (D17).
 fn analyze_traced_for(
     input_path: &Path,
-    params: &LoudnormParams,
+    job: &Job,
     common: &CommonOptions,
     progress: Option<Prog>,
     enc: Option<&EncodeOptions>,
 ) -> Result<(PassReport, PassTrace)> {
     let mut r = analyze_impl(
         input_path,
-        params,
+        job,
         common,
         progress,
         common.backend != Backend::Reference,
@@ -1896,13 +1949,13 @@ fn analyze_traced_for(
 
 fn analyze_impl(
     input_path: &Path,
-    params: &LoudnormParams,
+    job: &Job,
     common: &CommonOptions,
     progress: Option<Prog>,
     record: bool,
     enc: Option<&EncodeOptions>,
 ) -> Result<PassReport> {
-    params.validate()?;
+    job.validate()?;
     let t0 = Instant::now();
     let mut input = InputFile::open_cancellable(input_path, &common.cancel)?;
     let selected = common.audio.resolve(&input)?;
@@ -1922,7 +1975,7 @@ fn analyze_impl(
                 ..common.clone()
             };
             let prog = progress.map(|p| p.track(k as u32 + 1, n));
-            streams.extend(analyze_impl(input_path, params, &c, prog, record, enc)?.streams);
+            streams.extend(analyze_impl(input_path, job, &c, prog, record, enc)?.streams);
         }
         return Ok(PassReport {
             pass: 1,
@@ -1950,7 +2003,7 @@ fn analyze_impl(
             WorkerSpec {
                 input_index: si,
                 audio_index,
-                params: params.clone(),
+                job: job.clone(),
                 downmix,
                 sink: Sink::Discard,
                 record,
@@ -2133,12 +2186,13 @@ pub fn normalize_pass(
     replay: Option<&PassTrace>,
 ) -> Result<PassReport> {
     let target = PassTarget::Output { spooled: &[] };
+    let per_stream = |w: usize| Job::Loudnorm(per_stream(w));
     let overall = Overall::default();
     let prog = Prog::new(progress, &overall);
     let (r, _) = normalize_pass_ex(
         input_path,
         output_path,
-        per_stream,
+        &per_stream,
         enc,
         common,
         pass,
@@ -2175,7 +2229,7 @@ struct SpooledStream {
 fn normalize_pass_ex(
     input_path: &Path,
     output_path: &Path,
-    per_stream: &dyn Fn(usize) -> LoudnormParams,
+    per_stream: &dyn Fn(usize) -> Job,
     enc: &EncodeOptions,
     common: &CommonOptions,
     pass: u32,
@@ -2270,7 +2324,7 @@ fn normalize_pass_ex(
                 WorkerSpec {
                     input_index: si,
                     audio_index,
-                    params: per_stream(w),
+                    job: per_stream(w),
                     downmix: plan.downmix.clone(),
                     sink: Sink::Encode {
                         codec,
@@ -2436,7 +2490,50 @@ pub(crate) fn normalize_with(
     replay: bool,
     tweak: impl FnOnce(PassTrace) -> PassTrace,
 ) -> Result<(Vec<PassReport>, bool)> {
-    params.validate()?;
+    let job = Job::Loudnorm(params.clone());
+    run_passes(
+        input, output, &job, passes, enc, common, progress, replay, tweak,
+    )
+}
+
+/// Normalizes the selected audio streams for films on loudspeakers, as an
+/// alternative to loudnorm: one gain for the whole film that brings the
+/// dialogue to [`FilmParams::dialogue`], on top of it slow changes that turn
+/// loud scenes down and lift quiet ones a little, and a true peak limiter.
+/// This is the command `fastloud IN OUT --film`.
+///
+/// Everything else is as in [`normalize`] with two passes: the options, the
+/// progress, the reports (with [`StreamResult::film`]; their loudness values
+/// after pass 1 are a forecast) and what happens to the files.
+/// [`CommonOptions::backend`] has no effect. Dynamic range compression that an
+/// AC3 or E-AC3 source asks for is left out.
+pub fn normalize_film(
+    input: &Path,
+    output: &Path,
+    params: &FilmParams,
+    enc: &EncodeOptions,
+    common: &CommonOptions,
+    progress: Option<&ProgressFn>,
+) -> Result<Vec<PassReport>> {
+    let job = Job::Film(params.clone(), None);
+    run_passes(input, output, &job, 2, enc, common, progress, false, |t| t)
+        .map(|(reports, _)| reports)
+}
+
+/// The passes of [`normalize_with`] and [`normalize_film`].
+#[allow(clippy::too_many_arguments)]
+fn run_passes(
+    input: &Path,
+    output: &Path,
+    job: &Job,
+    passes: u32,
+    enc: &EncodeOptions,
+    common: &CommonOptions,
+    progress: Option<&ProgressFn>,
+    replay: bool,
+    tweak: impl FnOnce(PassTrace) -> PassTrace,
+) -> Result<(Vec<PassReport>, bool)> {
+    job.validate()?;
     if !(1..=2).contains(&passes) {
         return invalid("passes must be 1 or 2");
     }
@@ -2454,7 +2551,7 @@ pub(crate) fn normalize_with(
     let final_output = output;
     let output = part.path.as_path();
     let mut reports = Vec::new();
-    let mut per: Vec<LoudnormParams> = Vec::new();
+    let mut per: Vec<Job> = Vec::new();
     let mut trace = None;
     if passes == 2 {
         let c = CommonOptions {
@@ -2463,26 +2560,16 @@ pub(crate) fn normalize_with(
             ..common.clone()
         };
         let a = if replay {
-            let (a, t) = analyze_traced_for(input, params, &c, prog(1), Some(enc))?;
+            let (a, t) = analyze_traced_for(input, job, &c, prog(1), Some(enc))?;
             trace = Some(tweak(t));
             a
         } else {
-            analyze_impl(input, params, &c, prog(1), false, Some(enc))?
+            analyze_impl(input, job, &c, prog(1), false, Some(enc))?
         };
-        for s in &a.streams {
-            let mut p = params.clone();
-            match Measured::from_stats(&s.stats) {
-                Some(m) => p.measured = Some(m),
-                None => log::warn!(
-                    "stream {}: analysis gave non-finite values (silence?); using single-pass dynamic mode",
-                    s.input_index
-                ),
-            }
-            per.push(p);
-        }
+        per.extend(a.streams.iter().map(|s| job.after(s)));
         reports.push(a);
     }
-    let per_stream = |w: usize| per.get(w).cloned().unwrap_or_else(|| params.clone());
+    let per_stream = |w: usize| per.get(w).cloned().unwrap_or_else(|| job.clone());
     let pass = passes;
     let probe = InputFile::open_cancellable(input, &common.cancel)?;
     let n = common.audio.resolve(&probe)?.len();
@@ -2602,7 +2689,7 @@ pub fn render_pcm_traced(
         WorkerSpec {
             input_index: si,
             audio_index,
-            params: params.clone(),
+            job: Job::Loudnorm(params.clone()),
             downmix: None,
             sink: Sink::Pcm {
                 sample_fmt,
@@ -3337,6 +3424,69 @@ mod tests {
         let e = run("fre", false).unwrap_err().to_string();
         assert!(e.contains("'fre'") && e.contains("a:1 ger"), "{e}");
         assert!(run("ger,1", false).is_err(), "same stream twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The film mode end to end: reports, files, track modes, added tracks.
+    #[test]
+    fn film_mode_writes_the_tracks() {
+        let dir = test_dir("film");
+        let wavs: Vec<PathBuf> = [(6, 48000, 9.3), (2, 44100, 7.1), (1, 48000, 8.0)]
+            .iter()
+            .enumerate()
+            .map(|(k, &(ch, rate, secs))| {
+                let w = dir.join(format!("t{k}.wav"));
+                write_wav(&w, ch, rate, secs, 70 + k as u64);
+                w
+            })
+            .collect();
+        let input = dir.join("in.mkv");
+        mux_tracks(&wavs, &input);
+        let p = FilmParams::default();
+        let run = |name: &str, enc: &EncodeOptions, tracks, audio: &str| {
+            let out = dir.join(name);
+            let c = CommonOptions {
+                audio: AudioSelection::parse(audio).unwrap(),
+                tracks,
+                ..common()
+            };
+            let r = normalize_film(&input, &out, &p, enc, &c, None).unwrap();
+            assert_eq!(r.len(), 2);
+            (r, packets(&out))
+        };
+        let enc = EncodeOptions::default();
+        let (a, pa) = run("a.mkv", &enc, TrackMode::Sequential, "all");
+        let (b, pb) = run("b.mkv", &enc, TrackMode::Parallel, "all");
+        assert_eq!(essence(&a), essence(&b));
+        assert!(pa == pb, "track modes differ");
+        for (one, two) in a[0].streams.iter().zip(&a[1].streams) {
+            let (f, g) = (one.film.as_ref().unwrap(), two.film.as_ref().unwrap());
+            assert_eq!((f.dialogue, f.gain), (g.dialogue, g.gain));
+            assert!(f.limiter_max.is_none() && g.limiter_max.is_some());
+            assert_eq!(two.samples_in, two.samples_out);
+            assert_eq!(two.stats.input_i, one.stats.input_i);
+            // the forecast of pass 1 leaves out the limiter only
+            let (want, got) = (one.stats.values(), two.stats.values());
+            let off = want.output_i - got.output_i;
+            assert!((-0.1..1.0).contains(&off), "{off}");
+            assert!(got.output_tp <= p.true_peak + 0.05, "{}", got.output_tp);
+        }
+        // an added track at another rate in another codec
+        let enc = EncodeOptions {
+            codec: Some("flac".into()),
+            sample_rate: Some(96000),
+            add_track: Some(AddedTrack {
+                title: "Film".into(),
+                default: false,
+            }),
+            ..Default::default()
+        };
+        let (r, _) = run("c.mkv", &enc, TrackMode::Sequential, "0");
+        let s = &r[1].streams[0];
+        assert_eq!(s.output_index, Some(3));
+        assert!(s.output_pcm.as_deref().unwrap().ends_with("@96000"));
+        assert!(s.samples_out.abs_diff(2 * s.samples_in) < 64);
+        assert!(s.stats.values().output_tp <= p.true_peak + 0.05);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
