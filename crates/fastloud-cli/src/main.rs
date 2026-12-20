@@ -123,8 +123,8 @@ impl LoudnormArgs {
 #[derive(Args, Clone)]
 struct FilmArgs {
     /// Film mode instead of loudnorm, for films on loudspeakers: one gain for the whole film
-    /// that brings the dialogue to `--dialogue`; loud scenes are turned down and quiet ones
-    /// lifted slowly, without pumping.
+    /// that brings the dialogue to `--dialogue`; on top of it loud scenes are turned down and
+    /// quiet ones lifted a little, slowly and ahead of time. Always two passes.
     #[arg(long, conflicts_with_all = ["lufs", "lra", "linear", "dual_mono", "offset", "passes", "backend"])]
     film: bool,
     /// Film mode: loudness of the dialogue in LUFS.

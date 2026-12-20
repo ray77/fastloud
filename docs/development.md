@@ -81,6 +81,7 @@ go to clang, to see whether another platform gets the same file.
 crates/fastloud-ffi   bindings (generated, committed) to libavformat/-codec/-util/-filter/swresample
 crates/fastloud       library: pipeline, backends (chain.rs), mux, probe, progress, cancelling, benchmark
   examples/           gui_worker.rs: how a GUI runs the library
+  src/film/           film mode: loudness per 100 ms, gain over time, limiter (D32)
   src/native/         own engine: ebur128, loudnorm (+ libavfilter framing), resample (aresample/swresample)
 crates/fastloud-cref  sub-stage oracle: FFmpeg's compiled ebur128.o from work/ffmpeg (tests/diagnostics only)
 crates/fastloud-cli   program `fastloud`
@@ -103,6 +104,7 @@ Samples/              original test films (not versioned, never modify)
 ```bash
 fastloud input.mkv output.mkv --lufs -16 --true-peak -1.5 --lra 11   # 2 passes, source codec
 fastloud input.mkv output.mkv --codec aac --bitrate 384k --passes 1
+fastloud input.mkv output.mkv --film                                 # film mode instead of loudnorm (D32)
 fastloud analyze input.mkv --lufs -16 --json
 fastloud probe input.mkv
 fastloud devices

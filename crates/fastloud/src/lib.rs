@@ -4,7 +4,8 @@
 //!
 //! [`normalize`] reads a file, normalizes its audio tracks and writes a new
 //! file in which everything else (video, subtitles, chapters, attachments) is
-//! copied. [`analyze`] only measures, and [`probe::probe`] lists the streams.
+//! copied. [`normalize_film`] is an alternative for films that does not follow
+//! loudnorm. [`analyze`] only measures, and [`probe::probe`] lists the streams.
 //!
 //! ```no_run
 //! use fastloud::{CommonOptions, EncodeOptions, LoudnormParams};

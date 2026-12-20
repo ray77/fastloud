@@ -5,7 +5,7 @@ The crate `fastloud` normalizes the loudness of audio and video files. Its outpu
 Everything the command line program does comes from this crate. FFmpeg's libraries do the reading, decoding, encoding
 and writing, so a program that uses the crate needs them, installed or [built in](#ffmpeg-inside-your-program).
 
-Contents: [Set up](#set-up) · [Complete example](#complete-example) · [Options](#options) ·
+Contents: [Set up](#set-up) · [Complete example](#complete-example) · [Options](#options) · [Film mode](#film-mode) ·
 [Progress](#progress) · [Cancelling, threads, errors](#cancelling-threads-errors) · [Results](#results) ·
 [FFmpeg inside your program](#ffmpeg-inside-your-program) · [Windows](#windows) · [Platforms](#platforms) · [Versions](#versions) ·
 [Problems](#problems) · [Giving a binary to others](#giving-a-binary-to-others)
@@ -156,7 +156,8 @@ fn main() -> ExitCode {
 }
 ```
 
-Besides `normalize` there are `analyze`, which only measures, and `probe::probe`, which lists the streams of a file.
+Besides `normalize` there are `normalize_film`, the [film mode](#film-mode), `analyze`, which only measures, and
+`probe::probe`, which lists the streams of a file.
 
 ## Options
 
@@ -186,6 +187,31 @@ Fields that are left out get their default through `..Default::default()`. Alway
 | `tracks` | `Sequential` | Several tracks one after the other, or `Parallel` |
 | `cancel` | new token | Keep a clone to stop the run |
 | `hash_pcm`, `dump_pcm` | off | For tests: hash or file of the audio before encoding |
+
+## Film mode
+
+loudnorm was made for streams and programmes. With films it turns the gain up in a quiet scene and has to take it back
+when the next one is loud, which can be heard. `normalize_film` works differently: one gain for the whole film brings the
+dialogue to a target; on top of it loud scenes are turned down and quiet ones lifted a little, slowly and
+ahead of time. A true peak limiter catches the rest. There is no FFmpeg filter it could be compared with.
+
+```rust,ignore
+let params = fastloud::FilmParams::default();
+let reports = fastloud::normalize_film(&input, &output, &params, &encode, &common, Some(&progress))?;
+```
+
+It takes the same `EncodeOptions`, `CommonOptions` and callback as `normalize`, reports two passes, and cancels in the
+same way.
+
+| `FilmParams` | Default | Meaning |
+|---|---|---|
+| `dialogue` | -19 | Loudness of the dialogue, LUFS (-40 to -10). The default is about as loud as loudnorm with `target_i: -16.0` |
+| `true_peak` | -2 | Highest true peak, dBTP (-9 to 0) |
+| `lift` | 6 | How much quiet scenes are lifted at most, dB (0 to 20); 0 = not at all |
+
+What it did with a track is in `StreamResult::film` (`None` after `normalize`): the dialogue loudness it found and where it
+found it, the gain, the largest lift and cut, and in the report of the second pass how much the limiter did.
+`stats` has the loudness before and after as usual; after the first pass the values of the output are a forecast.
 
 ## Progress
 

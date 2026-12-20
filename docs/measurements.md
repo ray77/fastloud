@@ -831,3 +831,47 @@ tracks, two of them TrueHD 7.1 (decoding alone takes 1.03 s per 120 s and track)
 alone takes 9.9 s. Two jobs trade 22% wall time for 21% more CPU time – the same trade as D13,
 where CPU time was given the greater weight; the default is therefore one job (`-j 0` = one per
 four cores).
+
+## Film mode (2026-12-20)
+
+Commit `46dad89`, D32. Apple M1, FFmpeg 9.0.2. Whole films, first audio track, default values (dialogue -19 LUFS, lift 6 dB, true peak -2 dBTP).
+
+| Film | dialogue found | gain | quiet scenes up to | loud scenes down to | limiter, at most | limiter over 0.5 dB | integrated before → after | LRA before → after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| testmovie1 | -25.1 LUFS | +6.1 dB | +6.0 dB | -12.2 dB | -10.2 dB | 2.3 % | -17.7 → -17.6 LUFS | 22.1 → 12.4 LU |
+| testmovie2 | -30.4 LUFS | +11.4 dB | +6.0 dB | -9.7 dB | -6.8 dB | 2.4 % | -24.5 → -16.5 LUFS | 16.6 → 9.8 LU |
+| testmovie3 | -24.6 LUFS | +5.6 dB | +6.0 dB | -8.4 dB | -11.3 dB | 1.8 % | -18.6 → -17.4 LUFS | 23.3 → 15.1 LU |
+| testmovie4 | -22.5 LUFS | +3.5 dB | +6.0 dB | -4.5 dB | -6.3 dB | 1.0 % | -20.3 → -17.8 LUFS | 14.4 → 9.8 LU |
+| testmovie5 | -21.7 LUFS | +2.7 dB | +6.0 dB | -5.6 dB | -8.3 dB | 3.8 % | -20.1 → -18.0 LUFS | 15.7 → 14.2 LU |
+
+The dialogue came from the centre channel in all five. The true peak of the output was -2.00 dBTP everywhere; after AC3 at the source's bit rate the
+highest samples of testmovie1, 2 and 5 were at -0.6, -1.2 and -1.9 dBFS.
+
+How far the gain moves within 5 s, measured as the energy of output against input (loudnorm: -16 LUFS, LRA 11, -1.5 dBTP):
+
+| Film | loudnorm: most, more than 3 dB, more than 6 dB | film mode: most, more than 3 dB, more than 6 dB |
+|---|---|---|
+| testmovie1 | 15.2 dB, 23 %, 5.3 % of the time | 12.2 dB, 10 %, 2.2 % |
+| testmovie2 | 9.2 dB, 12 %, 0.2 % | 9.8 dB, 5 %, 0.6 % |
+| testmovie5 | 13.9 dB, 25 %, 7.0 % | 6.7 dB, 2 %, 0.0 % |
+
+So the gain moves much less often, but a jump from quiet to loud can still take it down as far as with loudnorm (testmovie2).
+
+Checks:
+* Against the draft script (Python, loudness from FFmpeg's `ebur128` filter, given the same dialogue level): the gain measured in the finished files is
+  0.00 dB off in the median for testmovie1, 2 and 5. It differs by more than 0.3 dB in 4 to 8 % of the 100 ms blocks, nearly always
+  downwards, which is the limiter.
+* Dialogue without a centre channel: the five films mixed down to stereo, the level from the mid signal (share 96.5 %) against the
+  loudness of the parts found by the centre: 0.5 dB off at most.
+* Input loudness against loudnorm's own measurement: testmovie1 -17.67 and -17.68 LUFS, LRA 22.05 and 21.90 LU, true peak 3.82 and 3.81 dBTP.
+* loudnorm is unchanged: synthetic suite 151 PASS, 7 XFAIL, 0 MISMATCH; 120 s of each of the five films identical in `ffref.py`; `passthrough.py` passes.
+* The tests of the film mode also pass as an x86_64 program under Rosetta.
+
+Time for testmovie1 (2 h 9 min, one AC3 5.1 track, audio only), median of 3 runs, load at start 8.3 and 5.7 and falling, so the numbers only compare the two:
+
+| | pass 1 | pass 2 | total | CPU time |
+|---|---:|---:|---:|---:|
+| film mode | 9.4 s | 44.6 s | 54.1 s | 105 s |
+| loudnorm | 31.3 s | 49.5 s | 80.9 s | 328 s |
+
+In pass 2 the AC3 encoder sets the pace. The film mode has no conversion to 192 kHz.

@@ -217,7 +217,7 @@ track is added, made from the default audio track; everything about it can be ch
 | Option | Effect on the added track |
 |---|---|
 | `--audio 1`, `--audio ger` | source track (several or `all`: one added track each) |
-| `--add-track="Night"` | title (default "Night mode") |
+| `--add-track="Night"` | title (default "Night mode", with `--film` "Film mode") |
 | `--add-default` | becomes the default track instead of the original |
 | `--codec`, `--bitrate`, `--sample-rate` | encoding (default as above) |
 | `--lufs`, `--lra`, `--true-peak`, `--passes` | loudness targets and passes |
@@ -225,6 +225,24 @@ track is added, made from the default audio track; everything about it can be ch
 ```bash
 fastloud normalize film.mkv film-night.mkv --add-track="Night" --audio ger --lufs -16 --lra 7
 ```
+
+`--film` is an alternative to loudnorm for films on loudspeakers, also in batch mode. loudnorm follows the loudness of the
+last seconds, which can be heard as pumping when a quiet scene turns loud. The film mode gives the whole film one gain that
+brings the dialogue to a target, turns loud scenes down and lifts quiet ones a little, slowly and ahead of time, and limits the
+true peak. It always takes two passes. Its result has no counterpart in FFmpeg; without `--film` nothing changes.
+
+| Option | Effect |
+|---|---|
+| `--dialogue -19` | loudness of the dialogue in LUFS (default -19, about as loud as loudnorm with `--lufs -16`) |
+| `--lift 6` | lift quiet scenes by at most 6 dB (default; `0` = not at all) |
+| `--true-peak -2` | maximum true peak in dBTP (default -2) |
+
+```bash
+fastloud film.mkv film-mode.mkv --film                  # replaces the audio tracks
+fastloud film.mkv film-mode.mkv --film --add-track      # keeps them and adds the track "Film mode"
+```
+
+How it works and what it was tested with: D32 in [`docs/decisions.md`](docs/decisions.md).
 
 Batch mode normalizes many files with the same options. Folders contribute their media files
 (`-r` also searches sub-folders, which are mirrored below the output folder):

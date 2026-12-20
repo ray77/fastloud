@@ -540,3 +540,30 @@ its compiler shim effectively with `-Os` (the shim replaces all `-O*`). Decision
   the second one, with a copied TrueHD track, showed the 0.5 ms. 23 output formats were tried before and after with AC3 audio: only TS,
   M2TS, MPG and VOB went from refused to written.
 * Not comparable: MPEG-4 Part 2 video in TS. ffmpeg cannot read back the hashes of its own file there, so `ffref.py` stops.
+
+## D32 – Film mode: an alternative to loudnorm (2026-12-20)
+* Reason: loudnorm was written for streams and files at streaming level. Films exceed its `LRA` target, so it runs in dynamic mode: every 100 ms a
+  new gain from the loudness of the last 3 s. A quiet scene is lifted by 10 dB and more, and when the next one is loud, the gain has to
+  fall by as much within a moment. That can be heard, with FFmpeg as well as here, since both do the same bit for bit. It is how loudnorm
+  works and stays as it is; the film mode (`normalize_film`, `--film`) is a second way next to it, with code of its own (`film.rs`, `film/`, `chain/film.rs`).
+* Pass 1 measures loudness (BS.1770) in blocks of 100 ms, and the energy of the centre channel against all channels but the LFE. Then the gain of
+  the whole film is worked out:
+  * Dialogue: the loudness of the parts in which the centre has more than 80 % of the energy over 3 s, gated like a programme. This is an estimate:
+    no speech is recognized, and an effect that only comes from the centre counts, too. Without a centre channel the mid signal of left and right
+    takes its place, with 96.5 %. If such parts are less than 5 % of the audible time, and for mono, the loudness of the whole programme counts.
+  * One gain brings the dialogue to the target. The default of -19 LUFS is close to where loudnorm puts the dialogue of testmovie1, 2 and 5
+    with a target of -16 LUFS (-19.4, -20.1 and -17.9).
+  * Scenes more than 3 LU above the dialogue keep a third of what is above that. Scenes more than 2 LU below it are lifted by 60 % of the rest, by 6 dB at most.
+    What lies more than 25 LU below it is background noise and takes over the lift around it.
+  * The loudness is that of the 3 s around a block, and the gain is smoothed (standard deviation 1 s for the cut, 4 s for the lift), so it is already
+    halfway down when a loud scene begins.
+* Pass 2 applies this gain and limits the true peak (fourfold oversampling, default -2 dBTP). The limiter works on all channels together in
+  steps of 1 ms and looks 38 ms ahead. The frames keep their sizes and timestamps.
+* The decoder leaves out the dynamic range compression stored in AC3 and E-AC3 tracks (`drc_scale` 0). FFmpeg applies it by default, and loudnorm
+  mode does so, too, to match the CLI. Two compressions on top of each other would pump again.
+* Own meter instead of the ported one: the film mode needs the blocks and the share of the centre, and there is no reference to match bit by bit. A test
+  keeps it within 0.05 LU of the port.
+* The values were chosen by ear on excerpts of testmovie1, 2 and 5 from several variants, then put into the program. Not adjustable so far: the 3 LU,
+  the 3:1 and the smoothing. Fields can be added to `FilmParams` without breaking programs.
+* Limits: it cannot run in one pass, and `--backend` does not apply. Short jumps from quiet to loud still cause large changes, only earlier and more
+  evenly. Measurements: [`measurements.md`](measurements.md#film-mode-2026-12-20).
